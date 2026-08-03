@@ -39,9 +39,11 @@
 //!
 //! - **Reduction to collision resistance.** Because we bind `H(m)` rather than `m`, the binding is
 //!   only as strong as the collision resistance of `H = HashSuite::LeafHash`. If an adversary finds
-//!   `m != m'` with `H(m) = H(m')`, a signature on `m` also verifies for `m'`. The leaf hashes used
-//!   by the shipped suites (SHA-256) are collision resistant, so this is not a practical concern;
-//!   it is the same assumption the Merkle commitment already relies on.
+//!   `m != m'` with `H(m) = H(m')`, a signature on `m` also verifies for `m'`. This is the same
+//!   assumption the Merkle commitment already relies on, so it adds nothing new — but it inherits
+//!   the suite's digest width: the shipped suites give 128 bits of collision resistance for SHA-256
+//!   and Blake3 (32-byte digests) and 256 bits for SHA-512 (64-byte digests). A signature is
+//!   therefore no stronger than the suite the verifier was configured with.
 //!
 //! - **Knowledge soundness is preserved.** Observing extra public data at the start of the
 //!   transcript does not weaken the soundness of the underlying argument: it is equivalent to
