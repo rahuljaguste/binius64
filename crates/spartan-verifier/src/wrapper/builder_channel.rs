@@ -106,6 +106,22 @@ impl<F: Field> IPVerifierChannel<F> for IronSpartanBuilderChannel<F> {
 	}
 
 	fn compute_public_value(&mut self, inputs: &[Self::Elem], f: impl FieldFn<F>) -> Self::Elem {
+		// SOUNDNESS: the output is a hint, which emits no constraint. If any input is not
+		// public-derivable, the resulting value is one the constraint system never pins, and a
+		// prover could choose it to satisfy an enforced check downstream. The contract is
+		// documented on `IPVerifierChannel::compute_public_value`; this is what enforces it.
+		// A full assertion rather than `debug_assert!`: it guards soundness, and at three call
+		// sites per proof the cost is not measurable.
+		assert!(
+			inputs.iter().all(|elem| match elem {
+				CircuitElem::Constant(_) => true,
+				CircuitElem::Wire { wire, .. } =>
+					<ConstraintBuilder<F> as CircuitBuilder>::is_public_wire(*wire),
+			}),
+			"compute_public_value inputs must be public-channel-derived (constants, or wires from \
+			 sample_*/observe_*/compute_public_value); a recv_*-derived input would become an \
+			 unconstrained value"
+		);
 		// The function is an arbitrary native computation the constraint system cannot replay, so
 		// its result enters as a single derived public wire (a one-output `hint_varsize`,
 		// computed from the public inputs, emitting no constraints) rather than a sub-circuit's

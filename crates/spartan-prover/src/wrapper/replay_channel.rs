@@ -127,6 +127,21 @@ impl<F: Field> IPVerifierChannel<F> for ReplayChannel<F> {
 	}
 
 	fn compute_public_value(&mut self, inputs: &[Self::Elem], f: impl FieldFn<F>) -> Self::Elem {
+		// SOUNDNESS: same contract as the verifier-side channels — the output is a hint and emits
+		// no constraint, so an input that is not public-derivable yields a value the constraint
+		// system never pins. Asserted here too so the prover cannot construct a witness for a
+		// wrapper the verifier would reject, or worse, one it would wrongly accept.
+		assert!(
+			inputs.iter().all(|elem| match elem {
+				CircuitElem::Constant(_) => true,
+				CircuitElem::Wire { wire, .. } =>
+					<WitnessGenerator<F> as CircuitBuilder>::is_public_wire(*wire),
+			}),
+			"compute_public_value inputs must be public-channel-derived (constants, or wires from \
+			 sample_*/observe_*/compute_public_value); a recv_*-derived input would become an \
+			 unconstrained value"
+		);
+
 		// The function's result enters as a single derived public wire (matching the symbolic
 		// builder's `hint_varsize`), whose value the prover computes natively from the
 		// public-derived inputs. See `IronSpartanBuilderChannel::compute_public_value`.

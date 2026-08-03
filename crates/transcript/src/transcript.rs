@@ -55,6 +55,16 @@ impl<Challenger_: Challenger> VerifierTranscript<Challenger_> {
 }
 
 impl<Challenger_: Challenger> VerifierTranscript<Challenger_> {
+	/// Number of proof bytes the verifier has not read.
+	///
+	/// A verifier that accepts while this is nonzero has either skipped checks or accepted
+	/// trailing data that never entered the Fiat-Shamir state — two distinct byte strings would
+	/// then verify against the same statement. [`Self::finalize`] is the consuming form; this
+	/// exists so a `verify` that only borrows the transcript can make the same check.
+	pub fn unread_len(&self) -> usize {
+		self.combined.buffer.remaining()
+	}
+
 	pub fn finalize(self) -> Result<(), Error> {
 		if self.combined.buffer.has_remaining() {
 			return Err(Error::TranscriptNotEmpty {

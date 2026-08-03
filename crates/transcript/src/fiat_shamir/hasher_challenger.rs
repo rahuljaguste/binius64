@@ -51,12 +51,24 @@ where
 	}
 }
 
+/// Domain separation tag for the Fiat-Shamir state.
+///
+/// The initial state is the digest of this tag rather than of the empty string, so a transcript
+/// produced here cannot coincide with one from an unrelated protocol that happens to use the same
+/// hash. The version suffix exists because changing this invalidates every previously produced
+/// proof: bump it deliberately, never incidentally.
+///
+/// Note this separates Binius from other protocols, but not Binius64 from Iron Spartan from M4 —
+/// they share this seed. Distinguishing those would need a per-protocol tag threaded through
+/// challenger construction.
+const FIAT_SHAMIR_DOMAIN: &[u8] = b"BINIUS FIAT-SHAMIR v1";
+
 impl<H> Default for HasherChallenger<H>
 where
 	H: Digest + BlockSizeUser + FixedOutputReset,
 {
 	fn default() -> Self {
-		Self::new(H::digest([]))
+		Self::new(H::digest(FIAT_SHAMIR_DOMAIN))
 	}
 }
 
@@ -208,11 +220,13 @@ mod tests {
 
 	#[test]
 	fn test_starting_sampler() {
-		let empty_string_digest = Sha256::digest([]);
+		// The challenger seeds from the domain tag, not the empty string; these tests check the
+		// duplex construction relative to whatever that seed is.
+		let seed_digest = Sha256::digest(FIAT_SHAMIR_DOMAIN);
 
 		let mut hasher = {
 			let mut hasher = Sha256::default();
-			Digest::update(&mut hasher, empty_string_digest);
+			Digest::update(&mut hasher, seed_digest);
 			hasher
 		};
 
@@ -222,7 +236,7 @@ mod tests {
 		let mut out = [0u8; 8];
 		challenger.sampler().copy_to_slice(&mut out);
 
-		let first_hash_out = empty_string_digest;
+		let first_hash_out = seed_digest;
 
 		assert_eq!(first_hash_out[0..8], out);
 
@@ -247,11 +261,13 @@ mod tests {
 
 	#[test]
 	fn test_starting_observer() {
-		let empty_string_digest = Sha256::digest([]);
+		// The challenger seeds from the domain tag, not the empty string; these tests check the
+		// duplex construction relative to whatever that seed is.
+		let seed_digest = Sha256::digest(FIAT_SHAMIR_DOMAIN);
 
 		let mut hasher = {
 			let mut hasher = Sha256::default();
-			Digest::update(&mut hasher, empty_string_digest);
+			Digest::update(&mut hasher, seed_digest);
 			hasher
 		};
 

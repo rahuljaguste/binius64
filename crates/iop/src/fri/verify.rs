@@ -191,6 +191,16 @@ where
 		Channel: MerkleIPVerifierChannel<F, Commitment = C>,
 	{
 		// Sample all query indices up front to facilitate batched Merkle openings.
+		// SOUNDNESS: `sample_bits` silently clamps its width to 32, so a codeword longer than
+		// 2^32 elements would draw query indices from a strict subset of its positions, weakening
+		// the query phase without any error. Unreachable at practical sizes; fail loudly rather
+		// than sample a biased index if it ever is.
+		assert!(
+			self.params.index_bits() <= 32,
+			"FRI index_bits {} exceeds the 32-bit sampler; query indices would be drawn from a \
+			 subset of the codeword",
+			self.params.index_bits()
+		);
 		let mut indices = repeat_with(|| channel.sample_bits(self.params.index_bits()))
 			.take(self.params.n_test_queries())
 			.collect::<Vec<_>>();
