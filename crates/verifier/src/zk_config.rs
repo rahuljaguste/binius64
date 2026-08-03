@@ -16,7 +16,7 @@
 use std::{marker::PhantomData, sync::Arc};
 
 use binius_core::{constraint_system::ConstraintSystem, word::Word};
-use binius_field::BinaryField128bGhash as B128;
+use binius_field::{AESTowerField8b as B8, BinaryField, ExtensionField, PackedField};
 use binius_hash::binary_merkle_tree::HashSuite;
 use binius_iop::{
 	basefold::compiler::BaseFoldVerifierCompiler,
@@ -39,7 +39,7 @@ use bytes::{Buf, BufMut};
 use digest::Output;
 
 use crate::{
-	config::LOG_WORDS_PER_ELEM,
+	config::{B1, log_words_per_elem},
 	verify::{IOPVerifier, SECURITY_BITS},
 };
 
@@ -48,22 +48,39 @@ use crate::{
 /// Wraps the Binius64 IOP verifier with a Spartan-based ZK wrapper. Call [`Self::setup`] with
 /// a constraint system, then [`Self::verify`] with public inputs and a proof transcript.
 #[derive(Clone)]
-pub struct ZKVerifier<H: HashSuite> {
+pub struct ZKVerifier<F: BinaryField, H: HashSuite> {
 	inner_iop_verifier: IOPVerifier,
-	outer_iop_verifier: IronSpartanIOPVerifier<B128>,
-	outer_layout: Arc<WitnessLayout<B128>>,
-	basefold_compiler: BaseFoldVerifierCompiler<B128>,
+	outer_iop_verifier: IronSpartanIOPVerifier<F>,
+	outer_layout: Arc<WitnessLayout<F>>,
+	basefold_compiler: BaseFoldVerifierCompiler<F>,
 	/// The verifier creates its Merkle transcript channels with the hash suite `H`.
 	_hash_marker: PhantomData<H>,
 }
 
-impl<H> ZKVerifier<H>
+impl<F, H> ZKVerifier<F, H>
 where
+	F: BinaryField + From<B8> + PackedField<Scalar = F> + ExtensionField<B1>,
 	H: HashSuite,
 	Output<H::LeafHash>: DeserializeBytes,
 {
 	/// Constructs a ZK verifier for a constraint system.
 	pub fn setup(constraint_system: ConstraintSystem, log_inv_rate: usize) -> Result<Self, Error> {
+		Self::setup_with_security_bits(constraint_system, log_inv_rate, SECURITY_BITS)
+	}
+
+	/// Constructs a ZK verifier with an explicit FRI query-phase target.
+	///
+	/// The inner Binius64 oracles and the outer Spartan oracles share one BaseFold commitment, so
+	/// this budget covers both. A configuration on `GF(2^256)` challenges with SHA-512
+	/// commitments should pass [`SECURITY_BITS_WIDE`]; leaving it at [`SECURITY_BITS`] makes the
+	/// query phase the binding term regardless of how wide the field and hash are.
+	///
+	/// [`SECURITY_BITS_WIDE`]: crate::SECURITY_BITS_WIDE
+	pub fn setup_with_security_bits(
+		constraint_system: ConstraintSystem,
+		log_inv_rate: usize,
+		security_bits: usize,
+	) -> Result<Self, Error> {
 		let _setup_guard = tracing::debug_span!("Setup ZK verifier").entered();
 
 		constraint_system.validate()?;
@@ -71,7 +88,7 @@ where
 		// The validated layout guarantees a power-of-two public segment of at least one full
 		// element.
 		let log_public_words = constraint_system.log_public_words();
-		assert!(log_public_words >= LOG_WORDS_PER_ELEM);
+		assert!(log_public_words >= log_words_per_elem::<F>());
 
 		let inner_iop_verifier = IOPVerifier::new(constraint_system, log_public_words);
 
@@ -83,7 +100,7 @@ where
 			let _guard = tracing::debug_span!("Build ZK wrapper circuit").entered();
 			let mut builder_channel = IronSpartanBuilderChannel::new();
 			inner_iop_verifier
-				.verify(&dummy_public_words, &mut builder_channel)
+				.verify::<F, _>(&dummy_public_words, &mut builder_channel)
 				.expect("symbolic verify should not fail");
 			builder_channel.finish()
 		};
@@ -101,7 +118,7 @@ where
 		);
 
 		// Pad the outer constraint system for zero-knowledge.
-		let n_test_queries = fri::calculate_n_test_queries(SECURITY_BITS, log_inv_rate);
+		let n_test_queries = fri::calculate_n_test_queries(security_bits, log_inv_rate);
 		let blinding_info = BlindingInfo {
 			n_dummy_wires: n_test_queries,
 			n_dummy_constraints: 2,
@@ -115,12 +132,12 @@ where
 		let outer_oracle_specs = outer_iop_verifier.oracle_specs();
 		let oracle_specs: Vec<OracleSpec> = [
 			vec![outer_oracle_specs[0]],
-			inner_iop_verifier.oracle_specs(true),
+			inner_iop_verifier.oracle_specs::<F>(true),
 			outer_oracle_specs[1..].to_vec(),
 		]
 		.concat();
 
-		let merkle_scheme = BinaryMerkleTreeScheme::<B128, H>::new();
+		let merkle_scheme = BinaryMerkleTreeScheme::<F, H>::new();
 		let basefold_compiler = BaseFoldVerifierCompiler::new(
 			&merkle_scheme,
 			oracle_specs,
@@ -144,26 +161,26 @@ where
 	}
 
 	/// Returns a reference to the outer spartan IOP verifier.
-	pub const fn outer_iop_verifier(&self) -> &IronSpartanIOPVerifier<B128> {
+	pub const fn outer_iop_verifier(&self) -> &IronSpartanIOPVerifier<F> {
 		&self.outer_iop_verifier
 	}
 
 	/// Returns the witness layout of the outer Spartan constraint system.
 	///
 	/// The layout maps each logical wire to its position in the witness vector.
-	pub fn outer_layout(&self) -> &WitnessLayout<B128> {
+	pub fn outer_layout(&self) -> &WitnessLayout<F> {
 		&self.outer_layout
 	}
 
 	/// Returns the shared handle to the outer witness layout.
 	///
 	/// The prover clones this `Arc` to share the layout instead of deep-cloning it.
-	pub fn outer_layout_arc(&self) -> Arc<WitnessLayout<B128>> {
+	pub fn outer_layout_arc(&self) -> Arc<WitnessLayout<F>> {
 		Arc::clone(&self.outer_layout)
 	}
 
 	/// Returns the BaseFold ZK verifier compiler.
-	pub const fn basefold_compiler(&self) -> &BaseFoldVerifierCompiler<B128> {
+	pub const fn basefold_compiler(&self) -> &BaseFoldVerifierCompiler<F> {
 		&self.basefold_compiler
 	}
 
@@ -191,7 +208,7 @@ where
 		// Create BaseFold channel and wrap with outer verifier.
 		let channel = self
 			.basefold_compiler
-			.create_channel_from_transcript::<H, Challenger_, _>(transcript);
+			.create_channel_from_transcript::<H, Challenger_, _>(&mut *transcript);
 		let mut wrapped_channel = ZKWrappedVerifierChannel::new(
 			channel,
 			&self.outer_iop_verifier,
@@ -210,7 +227,7 @@ where
 			.entered();
 
 			self.inner_iop_verifier
-				.verify(public, &mut wrapped_channel)?;
+				.verify::<F, _>(public, &mut wrapped_channel)?;
 		};
 
 		// Finish runs the outer spartan verification.
@@ -226,6 +243,15 @@ where
 			wrapped_channel.finish()?;
 		}
 
+		// Defence in depth, not the primary guard: unlike the transparent path, this one already
+		// rejects an unconsumed transcript before reaching here (removing this check does not make
+		// `malformed_proofs_are_rejected` fail). Kept so the two verify entry points state the
+		// same postcondition explicitly, and so a refactor of the outer verification cannot
+		// silently drop it.
+		let unread = transcript.unread_len();
+		if unread != 0 {
+			return Err(binius_transcript::Error::TranscriptNotEmpty { remaining: unread }.into());
+		}
 		Ok(())
 	}
 
@@ -247,8 +273,9 @@ where
 /// Serializes the seed a [`ZKVerifier`] is built from — its constraint system and
 /// `log_inv_rate`. The derived state (outer constraint system, oracle specs, BaseFold compiler)
 /// is recomputed on [`DeserializeBytes::deserialize`], which is cheap relative to proving.
-impl<H> SerializeBytes for ZKVerifier<H>
+impl<F, H> SerializeBytes for ZKVerifier<F, H>
 where
+	F: BinaryField + From<B8> + PackedField<Scalar = F> + ExtensionField<B1>,
 	H: HashSuite,
 	Output<H::LeafHash>: DeserializeBytes,
 {
@@ -260,8 +287,9 @@ where
 	}
 }
 
-impl<H> DeserializeBytes for ZKVerifier<H>
+impl<F, H> DeserializeBytes for ZKVerifier<F, H>
 where
+	F: BinaryField + From<B8> + PackedField<Scalar = F> + ExtensionField<B1>,
 	H: HashSuite,
 	Output<H::LeafHash>: DeserializeBytes,
 {
@@ -289,4 +317,6 @@ pub enum Error {
 	OuterVerification(#[from] binius_spartan_verifier::Error),
 	#[error("constraint system error: {0}")]
 	ConstraintSystem(#[from] binius_core::ConstraintSystemError),
+	#[error("transcript error: {0}")]
+	Transcript(#[from] binius_transcript::Error),
 }

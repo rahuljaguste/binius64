@@ -542,6 +542,32 @@ where
 	}
 }
 
+/// Target for the FRI query phase's soundness error, as `-log2(ε)`.
+///
+/// This bounds *only* the query phase — see [`calculate_n_test_queries`], which is the sole
+/// consumer, and [DP24] Section 5.2 for its concrete analysis.
+///
+/// Raising it past what the rest of the configuration delivers buys nothing, because total
+/// soundness is the sum over all reductions. At this setting the query phase is the binding term;
+/// raising it meets the logUp* term at 2^-112 and goes no further. See `SOUNDNESS.md` for the
+/// per-reduction accounting and its epistemic status — it is a working reference, not a reviewed
+/// security proof.
+///
+/// [DP24]: <https://eprint.iacr.org/2024/504>
+pub const SECURITY_BITS: usize = 96;
+
+/// Query-phase target for the wide configuration: GF(2^256) challenges with SHA-512 commitments
+/// and Fiat-Shamir.
+///
+/// That configuration lifts the challenge-field and digest-width terms, which is why a larger
+/// query budget can pay for itself there and not at the default. It costs roughly 2.66x the
+/// queries of [`SECURITY_BITS`], so it is deliberately not the default.
+///
+/// Note this over-provisions: at this setting the query phase reaches 2^-256 but logUp* holds the
+/// total at 2^-240, so the configuration delivers ~240 bits classical and ~120 quantum rather than
+/// 256/128. See `SOUNDNESS.md`.
+pub const SECURITY_BITS_WIDE: usize = 256;
+
 /// Calculates the number of test queries required to achieve a target soundness error.
 ///
 /// This chooses a number of test queries so that the soundness error of the FRI query phase is

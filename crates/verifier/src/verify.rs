@@ -4,8 +4,9 @@
 use std::marker::PhantomData;
 
 use binius_core::{constraint_system::ConstraintSystem, word::Word};
-use binius_field::{AESTowerField8b as B8, BinaryField, ExtensionField, FieldOps};
+use binius_field::{AESTowerField8b as B8, BinaryField, ExtensionField, FieldOps, PackedField};
 use binius_hash::binary_merkle_tree::HashSuite;
+pub use binius_iop::fri::{SECURITY_BITS, SECURITY_BITS_WIDE};
 use binius_iop::{
 	basefold::compiler::BaseFoldVerifierCompiler,
 	channel::{
@@ -23,7 +24,10 @@ use itertools::chain;
 
 use super::error::Error;
 use crate::{
-	config::{B1, B128, LOG_WORDS_PER_ELEM, PROVER_SMALL_FIELD_ZEROCHECK_CHALLENGES},
+	config::{
+		B1, LOG_WORDS_PER_ELEM, PROVER_SMALL_FIELD_ZEROCHECK_CHALLENGES, log_words_per_elem,
+		pack_words_into_elem,
+	},
 	fri::{ConstantArityStrategy, FRIParams, calculate_n_test_queries},
 	merkle_tree::BinaryMerkleTreeScheme,
 	protocols::{
@@ -35,8 +39,6 @@ use crate::{
 	},
 	ring_switch,
 };
-
-pub const SECURITY_BITS: usize = 96;
 
 /// IOP verifier for a particular constraint system.
 ///
@@ -89,6 +91,15 @@ impl IOPVerifier {
 		self.log_witness_elems() + LOG_WORDS_PER_ELEM
 	}
 
+	/// Returns log2 of the committed trace's element count when the trace is packed into `F`.
+	///
+	/// [`Self::log_witness_elems`] answers the same question for `B128` only. Every site that
+	/// depends on the challenge field must use this one, or the prover and verifier disagree on
+	/// the oracle length.
+	pub fn log_witness_elems_for<F: BinaryField>(&self) -> usize {
+		self.constraint_system.log_witness_words() - log_words_per_elem::<F>()
+	}
+
 	/// Returns the oracle specs for the IOP channel.
 	///
 	/// These describe the oracles (the witness) that the prover commits to.
@@ -101,12 +112,17 @@ impl IOPVerifier {
 	/// records each oracle received (via `recv_oracle`) without performing any real verification.
 	/// This keeps the spec sequence automatically in lockstep with the `recv_oracle` calls in
 	/// `verify`, rather than duplicating it here.
-	pub fn oracle_specs(&self, is_zk: bool) -> Vec<OracleSpec> {
+	///
+	/// The specs depend on the challenge field `F`, since the trace is packed into `F` elements.
+	pub fn oracle_specs<F>(&self, is_zk: bool) -> Vec<OracleSpec>
+	where
+		F: BinaryField + From<B8> + PackedField<Scalar = F> + ExtensionField<B1>,
+	{
 		let mut channel = OracleSetupChannel::new(is_zk);
 		let public = vec![Word::ZERO; 1 << self.log_public_words()];
 		// The result is discarded: the setup channel performs no real verification (all `recv_*`
 		// return zero, `assert_zero` is a no-op), so we only read back the recorded oracle specs.
-		let _ = self.verify(&public, &mut channel);
+		let _ = self.verify::<F, _>(&public, &mut channel);
 		channel.into_oracle_specs()
 	}
 
@@ -114,10 +130,11 @@ impl IOPVerifier {
 	///
 	/// This is the core verification logic, independent of the specific IOP compilation strategy.
 	/// For most users, [`Verifier::verify`] is the simpler interface.
-	pub fn verify<Channel>(&self, public: &[Word], channel: &mut Channel) -> Result<(), Error>
+	pub fn verify<F, Channel>(&self, public: &[Word], channel: &mut Channel) -> Result<(), Error>
 	where
-		Channel: IOPVerifierChannel<B128>,
-		Channel::Elem: FieldOps<Scalar = B128> + From<B128>,
+		F: BinaryField + From<B8> + PackedField<Scalar = F> + ExtensionField<B1>,
+		Channel: IOPVerifierChannel<F>,
+		Channel::Elem: FieldOps<Scalar = F> + From<F>,
 	{
 		// Check that the public input length is correct
 		if public.len() != 1 << self.log_public_words() {
@@ -128,7 +145,7 @@ impl IOPVerifier {
 		}
 
 		// Verifier observes the public input (includes it in Fiat-Shamir).
-		channel.observe_many(&encode_public(public));
+		channel.observe_many(&encode_public::<F>(public));
 
 		let _verify_guard =
 			tracing::info_span!("Verify", operation = "verify", perfetto_category = "operation")
@@ -140,7 +157,9 @@ impl IOPVerifier {
 
 		// Receive the trace oracle commitment via channel. The trace is the witness, so it is
 		// witness-dependent (masked in a ZK proof).
-		let trace_oracle = channel.recv_oracle(self.log_witness_elems(), true)?;
+		// The trace is packed into `F` elements, so the committed element count depends on the
+		// challenge field's width, not on the B128-derived `LOG_WORDS_PER_ELEM`.
+		let trace_oracle = channel.recv_oracle(self.log_witness_elems_for::<F>(), true)?;
 
 		// SOUNDNESS: the IntMul reduction must run *before* the BitAnd reduction. The BitAnd
 		// reduction samples the univariate challenge `r_zhat_prime` (the `channel.sample()` in
@@ -165,7 +184,7 @@ impl IOPVerifier {
 					n_constraints = self.constraint_system.n_imul_constraints()
 				)
 				.entered();
-				let intmul_output = verify_intmul_reduction::<B128, _>(log_n_constraints, channel)?;
+				let intmul_output = verify_intmul_reduction::<F, _>(log_n_constraints, channel)?;
 				drop(intmul_guard);
 				Some(intmul_output)
 			} else {
@@ -187,7 +206,7 @@ impl IOPVerifier {
 					n_constraints = self.constraint_system.n_bmul_constraints()
 				)
 				.entered();
-				let binmul_output = verify_binmul_reduction::<B128, _>(log_n_constraints, channel)?;
+				let binmul_output = verify_binmul_reduction::<F, _>(log_n_constraints, channel)?;
 				drop(binmul_guard);
 				Some(binmul_output)
 			} else {
@@ -345,7 +364,7 @@ impl IOPVerifier {
 			sumcheck_claim,
 		} = ring_switch::verify(shift_output.witness_eval().clone(), &eval_point, channel)?;
 
-		let log_packing = <B128 as ExtensionField<B1>>::LOG_DEGREE;
+		let log_packing = <F as ExtensionField<B1>>::LOG_DEGREE;
 		let eval_point_high = eval_point[log_packing..].to_vec();
 
 		let transparent = Box::new(move |point: &[Channel::Elem]| {
@@ -372,15 +391,16 @@ impl IOPVerifier {
 /// The [`Self::setup`] constructor determines public parameters for proving instances of the given
 /// constraint system. Then [`Self::verify`] is called one or more times with individual instances.
 #[derive(Clone)]
-pub struct Verifier<H: HashSuite> {
+pub struct Verifier<F: BinaryField, H: HashSuite> {
 	iop_verifier: IOPVerifier,
-	iop_compiler: BaseFoldVerifierCompiler<B128>,
+	iop_compiler: BaseFoldVerifierCompiler<F>,
 	/// The verifier creates its Merkle transcript channels with the hash suite `H`.
 	_hash_marker: PhantomData<H>,
 }
 
-impl<H> Verifier<H>
+impl<F, H> Verifier<F, H>
 where
+	F: BinaryField + From<B8> + PackedField<Scalar = F> + ExtensionField<B1>,
 	H: HashSuite,
 	Output<H::LeafHash>: DeserializeBytes,
 {
@@ -388,27 +408,41 @@ where
 	///
 	/// See [`Verifier`] struct documentation for details.
 	pub fn setup(constraint_system: ConstraintSystem, log_inv_rate: usize) -> Result<Self, Error> {
+		Self::setup_with_security_bits(constraint_system, log_inv_rate, SECURITY_BITS)
+	}
+
+	/// Constructs a verifier with an explicit FRI query-phase target.
+	///
+	/// [`Self::setup`] uses [`SECURITY_BITS`], which is sized for the `B128` + SHA-256
+	/// configuration. A configuration that lifts both the field and hash terms — GF(2^256)
+	/// challenges with SHA-512 commitments — should pass [`SECURITY_BITS_WIDE`] instead, or the
+	/// query phase remains the binding term.
+	pub fn setup_with_security_bits(
+		constraint_system: ConstraintSystem,
+		log_inv_rate: usize,
+		security_bits: usize,
+	) -> Result<Self, Error> {
 		constraint_system.validate()?;
 
 		// The validated layout guarantees a power-of-two public segment of at least one full
-		// element.
+		// element. The threshold follows the challenge field's width: a 256-bit element needs
+		// four words where a 128-bit one needs two.
 		let log_public_words = constraint_system.log_public_words();
-		assert!(log_public_words >= LOG_WORDS_PER_ELEM);
+		assert!(log_public_words >= log_words_per_elem::<F>());
 
 		let iop_verifier = IOPVerifier::new(constraint_system, log_public_words);
 
-		let log_witness_elems = iop_verifier.log_witness_elems();
+		let log_witness_elems = iop_verifier.log_witness_elems_for::<F>();
 		// A plain `Verifier` produces a transparent (non-ZK) proof, so the witness oracle is not
 		// masked.
-		let oracle_specs = iop_verifier.oracle_specs(false);
+		let oracle_specs = iop_verifier.oracle_specs::<F>(false);
 
 		let log_code_len = log_witness_elems + log_inv_rate;
-		let merkle_scheme = BinaryMerkleTreeScheme::<B128, H>::new();
+		let merkle_scheme = BinaryMerkleTreeScheme::<F, H>::new();
 		let fri_arity =
-			ConstantArityStrategy::with_optimal_arity::<B128, _>(&merkle_scheme, log_code_len)
-				.arity;
+			ConstantArityStrategy::with_optimal_arity::<F, _>(&merkle_scheme, log_code_len).arity;
 
-		let n_test_queries = calculate_n_test_queries(SECURITY_BITS, log_inv_rate);
+		let n_test_queries = calculate_n_test_queries(security_bits, log_inv_rate);
 
 		let iop_compiler = BaseFoldVerifierCompiler::new(
 			&merkle_scheme,
@@ -451,7 +485,7 @@ where
 	}
 
 	/// Returns the chosen FRI parameters.
-	pub const fn fri_params(&self) -> &FRIParams<B128> {
+	pub const fn fri_params(&self) -> &FRIParams<F> {
 		self.iop_compiler.fri_params()
 	}
 
@@ -461,7 +495,7 @@ where
 	}
 
 	/// Returns the IOP compiler for creating verifier channels.
-	pub const fn iop_compiler(&self) -> &BaseFoldVerifierCompiler<B128> {
+	pub const fn iop_compiler(&self) -> &BaseFoldVerifierCompiler<F> {
 		&self.iop_compiler
 	}
 
@@ -480,12 +514,23 @@ where
 		)
 		.entered();
 
-		// Create channel, delegate to IOPVerifier::verify, then finish it.
-		let mut channel = self
-			.iop_compiler
-			.create_channel_from_transcript::<H, Challenger_, _>(transcript);
-		self.iop_verifier.verify(public, &mut channel)?;
-		channel.finish()?;
+		// Create channel, delegate to IOPVerifier::verify, then finish it. Scoped so the channel's
+		// borrow of the transcript ends before the consumed-in-full check below.
+		{
+			let mut channel = self
+				.iop_compiler
+				.create_channel_from_transcript::<H, Challenger_, _>(&mut *transcript);
+			self.iop_verifier.verify::<F, _>(public, &mut channel)?;
+			channel.finish()?;
+		}
+
+		// SOUNDNESS: reject a proof the verifier did not fully consume. Trailing bytes never enter
+		// the Fiat-Shamir state, so without this two distinct byte strings verify against the same
+		// statement — and a verifier that stopped early would look identical to one that passed.
+		let unread = transcript.unread_len();
+		if unread != 0 {
+			return Err(binius_transcript::Error::TranscriptNotEmpty { remaining: unread }.into());
+		}
 		Ok(())
 	}
 }
@@ -534,15 +579,49 @@ where
 	verify_with_channel(&zerocheck_challenges, channel, eval_domain)
 }
 
-/// Encode public input words as B128 elements, for compliance with the IOP interface.
-fn encode_public(public: &[Word]) -> Vec<B128> {
-	let (word_pairs, remaining) = public.as_chunks::<2>();
+/// Encode public input words as `F` elements, for compliance with the IOP interface.
+///
+/// Words are packed little-endian into each element: word `k` of a chunk occupies bits
+/// `[64k, 64k+64)` of the element's `BinaryField1b` basis expansion. At `F = B128` this packs two
+/// words per element and reproduces the `(w1 << 64) | w0` layout; a wider `F` packs
+/// proportionally more.
+fn encode_public<F>(public: &[Word]) -> Vec<F>
+where
+	F: BinaryField + ExtensionField<B1>,
+{
+	let words_per_elem = 1 << log_words_per_elem::<F>();
 	assert!(
-		remaining.is_empty(),
-		"ValueVecLayout ensures the public section has a multiple of two number of words"
+		public.len().is_multiple_of(words_per_elem),
+		"ValueVecLayout ensures the public section is a multiple of the words per element"
 	);
-	word_pairs
-		.iter()
-		.map(|[w0, w1]| B128::new(((w1.as_u64() as u128) << 64) | w0.as_u64() as u128))
+	public
+		.chunks(words_per_elem)
+		.map(pack_words_into_elem::<F>)
 		.collect()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	// Only the regression test pins a concrete field; the module itself is field-generic.
+	use crate::config::B128;
+
+	/// [`encode_public`] was rewritten from a `u128` bit-packing into a `BinaryField1b` basis
+	/// expansion so it could be generic over the challenge field. At `B128` it must still produce
+	/// exactly the old `(w1 << 64) | w0` layout, or every existing proof would break.
+	#[test]
+	fn encode_public_b128_matches_word_pair_packing() {
+		let words: Vec<Word> = (0..8u64)
+			.map(|i| Word(0x0123_4567_89AB_CDEFu64 ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+			.collect();
+
+		let (pairs, rest) = words.as_chunks::<2>();
+		assert!(rest.is_empty());
+		let expected: Vec<B128> = pairs
+			.iter()
+			.map(|[w0, w1]| B128::new(((w1.as_u64() as u128) << 64) | w0.as_u64() as u128))
+			.collect();
+
+		assert_eq!(encode_public::<B128>(&words), expected);
+	}
 }

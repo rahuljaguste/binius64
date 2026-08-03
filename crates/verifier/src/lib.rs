@@ -3,9 +3,11 @@
 
 //! High-level proof verification for Binius64 constraint systems.
 //!
-//! This crate provides the main [`Verifier`] struct for verifying zero-knowledge proofs
-//! that a witness satisfies a constraint system. It is the verifier-side counterpart to
-//! `binius_prover`.
+//! This crate provides the main [`Verifier`] struct for verifying proofs that a witness
+//! satisfies a constraint system. It is the verifier-side counterpart to `binius_prover`.
+//!
+//! [`Verifier`] verifies *transparent* proofs, which are not zero-knowledge. For zero-knowledge,
+//! use [`zk_config::ZKVerifier`], which wraps the same IOP verifier in an Iron Spartan proof.
 //!
 //! # When to use this crate
 //!
@@ -14,10 +16,14 @@
 //!
 //! # Key types
 //!
-//! - [`Verifier`] - Main verification interface; call [`Verifier::setup`] with a constraint system,
-//!   then [`Verifier::verify`] with a proof and public inputs
+//! - [`Verifier`] - Transparent verification interface; call [`Verifier::setup`] with a constraint
+//!   system, then [`Verifier::verify`] with a proof and public inputs
+//! - [`zk_config::ZKVerifier`] - Zero-knowledge counterpart, same interface
 //! - [`IOPVerifier`] - Core IOP verification logic, independent of the compilation strategy
 //! - [`VerificationError`] - Error type returned when proof verification fails
+//!
+//! Both are generic over the challenge field and hash suite. `SOUNDNESS.md` in the repository root
+//! records what each configuration delivers.
 //!
 //! # Design philosophy
 //!
@@ -29,7 +35,8 @@
 //!
 //! - `binius_prover` - Proving counterpart
 //! - `binius_core` - Constraint system definitions
-//! - `binius_spartan_verifier` - Spartan-based verification (alternative backend)
+//! - `binius_spartan_verifier` - Iron Spartan verification; also supplies this crate's
+//!   zero-knowledge wrapper rather than being an alternative backend
 
 #![warn(rustdoc::missing_crate_level_docs)]
 

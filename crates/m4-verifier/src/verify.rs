@@ -9,7 +9,7 @@ use binius_iop::{
 	channel::{
 		IOPVerifierChannel, OracleLinearRelation, OracleSpec, oracle_setup::OracleSetupChannel,
 	},
-	fri::{ConstantArityStrategy, calculate_n_test_queries},
+	fri::{ConstantArityStrategy, SECURITY_BITS, calculate_n_test_queries},
 	merkle_tree::BinaryMerkleTreeScheme,
 };
 use binius_ip::{
@@ -38,12 +38,6 @@ use binius_verifier::{
 };
 
 use crate::commit::BatchCommitLayout;
-
-/// The target soundness, in bits.
-///
-/// This matches the Binius64 verifier's target.
-/// It only sets the FRI query count.
-const SECURITY_BITS: usize = 96;
 
 /// The Merkle commitment scheme over the committed field.
 type Scheme = BinaryMerkleTreeScheme<B128, StdHashSuite>;
@@ -284,6 +278,16 @@ impl IOPVerifier {
 /// A later verification checks one proof against that fixed setup.
 ///
 /// The prover is built from this verifier, so both sides share one set of FRI parameters.
+/// # Configuration
+///
+/// M4 is fixed to `B128` challenges, SHA-256 commitments and [`SECURITY_BITS`]. It has *not* been
+/// evaluated for the wide configuration that `binius-verifier` and `binius-prover` support
+/// (`GF(2^256)` challenges with SHA-512 commitments and `SECURITY_BITS_WIDE`), so despite sharing
+/// the Binius64 reductions it does not inherit those parameters.
+///
+/// Nothing couples the two: M4 builds its own BaseFold commitment rather than sharing one, unlike
+/// the zero-knowledge wrapper, whose inner and outer oracles sit under a single commitment and so
+/// must move together. Widening M4 is therefore a self-contained change if it is ever wanted.
 pub struct Verifier {
 	/// The IOP verifier, holding the constraint system and the committed shape.
 	iop_verifier: IOPVerifier,
@@ -317,7 +321,8 @@ impl Verifier {
 			ConstantArityStrategy::with_optimal_arity::<B128, _>(&merkle_scheme, log_code_len)
 				.arity;
 
-		// The query count is fixed by the rate and the soundness target.
+		// The query count is fixed by the rate and the soundness target. [`SECURITY_BITS`] is the
+		// `B128` + SHA-256 target; see the type-level note on why M4 does not take the wide one.
 		let n_test_queries = calculate_n_test_queries(SECURITY_BITS, log_inv_rate);
 
 		let iop_compiler = BaseFoldVerifierCompiler::new(
@@ -373,12 +378,22 @@ impl Verifier {
 	where
 		Challenger_: Challenger,
 	{
-		let mut channel = self
-			.iop_compiler
-			.create_channel_from_transcript::<StdHashSuite, Challenger_, _>(transcript);
-		self.iop_verifier.verify(&mut channel)?;
-		channel.finish()?;
+		{
+			let mut channel = self
+				.iop_compiler
+				.create_channel_from_transcript::<StdHashSuite, Challenger_, _>(&mut *transcript);
+			self.iop_verifier.verify(&mut channel)?;
+			channel.finish()?;
+		}
 
+		// SOUNDNESS: reject a proof the verifier did not fully consume. Trailing bytes never enter
+		// the Fiat-Shamir state, so without this two distinct byte strings verify against the same
+		// statement. M4 is otherwise out of scope for the wide configuration, but this is a
+		// field-independent property and applies here identically.
+		let unread = transcript.unread_len();
+		if unread != 0 {
+			return Err(binius_transcript::Error::TranscriptNotEmpty { remaining: unread }.into());
+		}
 		Ok(())
 	}
 }

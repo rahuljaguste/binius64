@@ -37,6 +37,7 @@ use std::{marker::PhantomData, rc::Rc, slice};
 
 use binius_field::{BinaryField, Field, field::FieldOps};
 use binius_hash::binary_merkle_tree::HashSuite;
+pub use binius_iop::fri::{SECURITY_BITS, SECURITY_BITS_WIDE};
 use binius_iop::{
 	basefold,
 	basefold::compiler::BaseFoldVerifierCompiler,
@@ -55,8 +56,6 @@ use binius_utils::{DeserializeBytes, checked_arithmetics::checked_log_2};
 use digest::Output;
 
 use crate::constraint_system::{BlindingInfo, ConstraintSystemPadded};
-
-pub const SECURITY_BITS: usize = 96;
 
 /// Output of the multiplication constraint check verification.
 #[derive(Debug, Clone)]
@@ -271,8 +270,19 @@ where
 		constraint_system: ConstraintSystem<F>,
 		log_inv_rate: usize,
 	) -> Result<Self, Error> {
+		Self::setup_with_security_bits(constraint_system, log_inv_rate, SECURITY_BITS)
+	}
+
+	/// Constructs a verifier with an explicit FRI query-phase target.
+	///
+	/// See [`SECURITY_BITS`] for why the default is not the widest available setting.
+	pub fn setup_with_security_bits(
+		constraint_system: ConstraintSystem<F>,
+		log_inv_rate: usize,
+		security_bits: usize,
+	) -> Result<Self, Error> {
 		// Modify the constraint system for zero-knowledge.
-		let n_test_queries = fri::calculate_n_test_queries(SECURITY_BITS, log_inv_rate);
+		let n_test_queries = fri::calculate_n_test_queries(security_bits, log_inv_rate);
 		let blinding_info = BlindingInfo {
 			n_dummy_wires: n_test_queries,
 			// TODO: Document why these are necessary
@@ -335,14 +345,25 @@ where
 
 		// Create channel, receive the precommit oracle, and delegate to IOPVerifier::verify. The
 		// IOP verifier only queues the oracle relations; `finish` runs the single combined opening.
-		let mut channel = self
-			.basefold_compiler
-			.create_channel_from_transcript::<H, Challenger_, _>(transcript);
-		let precommit_oracle =
-			channel.recv_oracle(self.constraint_system().log_precommit() as usize, true)?;
-		self.iop_verifier
-			.verify(precommit_oracle, public, &mut channel)?;
-		Ok(channel.finish()?)
+		{
+			let mut channel = self
+				.basefold_compiler
+				.create_channel_from_transcript::<H, Challenger_, _>(&mut *transcript);
+			let precommit_oracle =
+				channel.recv_oracle(self.constraint_system().log_precommit() as usize, true)?;
+			self.iop_verifier
+				.verify(precommit_oracle, public, &mut channel)?;
+			channel.finish()?;
+		}
+
+		// SOUNDNESS: reject a proof the verifier did not fully consume. Trailing bytes never enter
+		// the Fiat-Shamir state, so without this two distinct byte strings verify against the same
+		// statement. Mirrors the same check in `binius_verifier::Verifier::verify`.
+		let unread = transcript.unread_len();
+		if unread != 0 {
+			return Err(binius_transcript::Error::TranscriptNotEmpty { remaining: unread }.into());
+		}
+		Ok(())
 	}
 }
 
