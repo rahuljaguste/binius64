@@ -70,6 +70,32 @@ documentation. If it is short, the consequence is a zero-knowledge leak rather t
 failure, so it does not appear in the table above, but it should be settled before the ZK path
 carries anything sensitive.
 
+## Measured cost of the wide configuration
+
+Measured on aarch64, single-threaded (no `rayon` feature), each configuration using its own query
+budget. Ratios are wide over narrow.
+
+| path | prove | verify | proof |
+|---|---|---|---|
+| transparent (~512 AND + 64 IMUL) | 2.17x | 3.55x | 3.91x |
+| zero-knowledge (64 AND) | 8.51x | 6.80x | 5.37x |
+
+Component measurements, at fixed query count, isolating each variable:
+
+| component | wide cost |
+|---|---|
+| BaseFold prover | 1.16–1.23x |
+| ring-switch fold kernel | 1.27x |
+| SHA-512 vs SHA-256 (prover) | 1.02x |
+| Binius64 recursive circuit (constraints) | 3.66x |
+
+The ZK path is disproportionate because the recursive circuit grows 3.66x in constraint count —
+the Binius64 verifier does bit-level work tied to field width, so the synthesized outer Spartan
+circuit grows with it — and each of those constraints is then over a 2x wider field.
+
+Absolute figures worth noting rather than ratios: ZK verification took 328 ms for a 64-gate
+circuit. That is the number to check against a verification budget, not the ratio.
+
 ## Status of these figures
 
 **Derived from the source:** the logUp\* bound and its correction (see `ip/logup_star/mod.rs`), the
