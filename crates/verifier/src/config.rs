@@ -47,7 +47,7 @@ pub const LOG_WORDS_PER_ELEM: usize = checked_log_2(B128::N_BITS) - Word::LOG_BI
 /// length all depend on this. They must agree exactly — a mismatch produces a malformed proof
 /// rather than a failed check — so every site derives it from here rather than recomputing it.
 #[inline]
-pub fn log_words_per_elem<F: BinaryField>() -> usize {
+pub const fn log_words_per_elem<F: BinaryField>() -> usize {
 	// Guard the subtraction: a field narrower than one word would underflow into a huge value
 	// rather than fail, and every packing site derives its chunk size from this.
 	assert!(F::N_BITS >= 1 << Word::LOG_BITS, "the challenge field must be at least one word wide");

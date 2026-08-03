@@ -96,7 +96,7 @@ impl IOPVerifier {
 	/// [`Self::log_witness_elems`] answers the same question for `B128` only. Every site that
 	/// depends on the challenge field must use this one, or the prover and verifier disagree on
 	/// the oracle length.
-	pub fn log_witness_elems_for<F: BinaryField>(&self) -> usize {
+	pub const fn log_witness_elems_for<F: BinaryField>(&self) -> usize {
 		self.constraint_system.log_witness_words() - log_words_per_elem::<F>()
 	}
 
@@ -475,8 +475,12 @@ where
 	}
 
 	/// Returns log2 of the number of field elements in the packed trace.
+	///
+	/// The trace is packed into `F`, so this forwards to
+	/// [`IOPVerifier::log_witness_elems_for`] rather than to the `B128`-only
+	/// [`IOPVerifier::log_witness_elems`] — at `F = GhashSq256b` the two differ by one.
 	pub const fn log_witness_elems(&self) -> usize {
-		self.iop_verifier.log_witness_elems()
+		self.iop_verifier.log_witness_elems_for::<F>()
 	}
 
 	/// Returns the constraint system.

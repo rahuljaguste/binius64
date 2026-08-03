@@ -278,3 +278,35 @@ fn malformed_proofs_are_rejected() {
 		);
 	}
 }
+
+/// The trace-length accessor must follow the challenge field, not `B128`.
+///
+/// `Verifier::log_witness_elems` forwards to the generic `log_witness_elems_for::<F>`. It once
+/// forwarded to the `B128`-only accessor, which returned the narrow answer for every `F` — a
+/// silent off-by-one at any field wider than 128 bits. Nothing in the repo calls it, so no
+/// prove/verify test would have caught the regression: the internal path uses the generic form
+/// directly and never goes through this accessor.
+#[test]
+fn log_witness_elems_follows_the_challenge_field() {
+	let (narrow_cs, _) = sample_circuit();
+	let (wide_cs, _) = sample_circuit();
+
+	let narrow = Verifier::<B128, StdHashSuite>::setup_with_security_bits(
+		narrow_cs,
+		LOG_INV_RATE,
+		SECURITY_BITS,
+	)
+	.expect("verifier setup");
+	let wide = Verifier::<GhashSq256b, Sha512HashSuite>::setup_with_security_bits(
+		wide_cs,
+		LOG_INV_RATE,
+		SECURITY_BITS_WIDE,
+	)
+	.expect("verifier setup");
+
+	// The committed word count is a property of the constraint system, so it is identical. The
+	// element count is not: 2 words fit in a 128-bit element, 4 in a 256-bit one.
+	assert_eq!(narrow.log_witness_words(), wide.log_witness_words());
+	assert_eq!(narrow.log_witness_elems(), narrow.log_witness_words() - 1);
+	assert_eq!(wide.log_witness_elems(), wide.log_witness_words() - 2);
+}
