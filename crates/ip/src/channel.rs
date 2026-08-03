@@ -97,9 +97,19 @@ pub trait IPVerifierChannel<F: Field> {
 	/// on this channel, or derived purely from such values via the channel's `Elem` arithmetic.
 	/// Inputs from `recv_*` (or anything that mixed in a non-public value) MUST NOT be passed.
 	///
-	/// This contract is NOT enforced — not statically, and not at run time. Violating it
-	/// materializes a prover-influenced value as an unconstrained public wire in the outer
-	/// constraint system, so callers must check it by inspection.
+	/// Nothing enforces this statically. At run time it is checked by exactly the impls where it
+	/// has meaning — the three whose `Elem` is a `CircuitElem`: `IronSpartanBuilderChannel`
+	/// (building the constraint system), `ZKWrappedVerifierChannel` (the instance) and
+	/// `ReplayChannel` (the witness). Each asserts that every input is a `Constant` or a
+	/// public-tagged `Wire`. These are full assertions, not `debug_assert!`, so they hold in
+	/// release builds.
+	///
+	/// The remaining impls carry no wires, so there is nothing to check: those with `Elem = F`
+	/// evaluate natively, and `OracleSetupChannel`'s `DummyElem` is a zero-sized stand-in whose
+	/// `compute_public_value` ignores its inputs entirely.
+	///
+	/// Violating it would otherwise materialize a prover-influenced value as an unconstrained
+	/// public wire in the outer constraint system.
 	///
 	/// The function may or may not be invoked: the symbolic-builder channel skips it, and other
 	/// impls run it on either real or dummy values. Callers must therefore supply a pure function

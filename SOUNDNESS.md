@@ -50,8 +50,15 @@ challenge search.
 The wrapper (`verifier/zk_config.rs`) reruns the *same* `IOPVerifier::verify` against a symbolic
 channel at setup and a wrapped channel at verification. The correspondence between the two holds
 because `verify`'s control flow is **data-oblivious**: every branch is on the constraint system or
-on a length, never on a received or sampled field value. It would be broken by introducing a
-data-dependent branch on a field value, or by violating the `compute_public_value` contract.
+on a length, never on a received or sampled field value. A pattern search over `verifier/`, `ip/`
+and `iop/` found comparisons against a field value only inside `assert_zero` itself, which in the ZK
+path is a no-op for wires. That is a search, not a proof of absence.
+
+It would be broken by introducing a data-dependent branch on a field value, or by violating the
+`compute_public_value` contract. The latter is guarded: the three channels whose `Elem` is a
+`CircuitElem` — the constraint builder, the instance generator and the prover's replay channel —
+each assert that every input is a constant or a public-tagged wire, in release builds too. The
+former is not guarded; it rests on review.
 
 This is load-bearing rather than a convenience: in the ZK path `assert_zero` on a wire is a no-op
 (`spartan-verifier/wrapper/zk_wrapped_channel.rs`), so inner checks are enforced *only* by the
