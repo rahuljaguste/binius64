@@ -33,7 +33,7 @@ use super::{
 	extension::ExtensionField,
 };
 use crate::{
-	BinaryField128bGhash, Divisible, Field, PackedBinaryGhash2x128b, PackedField,
+	AESTowerField8b, BinaryField128bGhash, Divisible, Field, PackedBinaryGhash2x128b, PackedField,
 	arch::{M128, M256, m256_from_u128s},
 	mul_by_binary_field_1b,
 	underlier::U1,
@@ -76,6 +76,28 @@ impl_field_extension!(BinaryField128bGhash(M128) < @1 => GhashSq256b(M256));
 impl_field_extension!(BinaryField1b(U1) < @8 => GhashSq256b(M256));
 
 mul_by_binary_field_1b!(GhashSq256b);
+
+// GF(2^8) sits inside GHASH, which sits inside this degree-two extension, so the AES-tower
+// embedding of [`AESTowerField8b`] into GHASH composes with the extension embedding. Protocols
+// that draw deterministic small-field challenges (the zerocheck's `AESTowerField8b` constants)
+// need this to be generic over the challenge field.
+impl From<AESTowerField8b> for GhashSq256b {
+	#[inline]
+	fn from(value: AESTowerField8b) -> Self {
+		Self::from(BinaryField128bGhash::from(value))
+	}
+}
+
+// A raw 128-bit value denotes a GHASH element, so it embeds through the subfield rather than
+// filling both extension coordinates. The BinMul constraint operands are built this way (a pair of
+// 64-bit words read as one GHASH value), and `tests::test_subfield_embedding` checks that the
+// embedding is multiplicative, so GHASH-field constraint semantics carry over unchanged.
+impl From<u128> for GhashSq256b {
+	#[inline]
+	fn from(value: u128) -> Self {
+		Self::from(BinaryField128bGhash::new(value))
+	}
+}
 
 // Scalar multiplication by a GHASH subfield element scales both extension coordinates.
 impl Mul<BinaryField128bGhash> for GhashSq256b {
