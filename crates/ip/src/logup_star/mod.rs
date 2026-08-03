@@ -80,13 +80,25 @@
 //!
 //! # Soundness
 //!
-//! - The logUp identity for a random `c` catches a wrong `Y` except with probability `(n + m) /
-//!   |F|`.
+//! - The logUp identity for a random `c` catches a wrong `Y` except with probability `2^m / |F|` —
+//!   exponential in the table's variable count, not linear in it.
 //! - This is Lemma 2 of [Soukhanov25]: the identity holds only when `Y = I_* eq_r`.
+//! - Cross-multiplying the two sides gives `num_L·den_R - num_R·den_L`, a polynomial in `c` whose
+//!   degree is bounded by the number of *distinct* poles. Schwartz-Zippel then bounds the failure
+//!   probability by (distinct poles) / |F|.
+//! - The poles are the factors `c - I(i)` and `c - j`. Every `j` is a table position, and every
+//!   index value `I(i)` is also a table position, so all poles lie in the `2^m`-point table domain:
+//!   at most `2^m` distinct values however many lookups there are. Hence `2^m / |F|`, independent
+//!   of `n`.
+//! - That containment relies on the caller keeping indices in range, which the IntMul caller does
+//!   structurally (16-bit limbs into a `2^16` table). A caller that does not must fall back to the
+//!   conservative `(2^n + 2^m) / |F|`, which does grow with the lookup count.
+//! - The same `2^m / |F|` bounds the event that a root denominator vanishes.
 //! - The two GKR circuits and the batched sumcheck add the usual sumcheck soundness error.
-//! - The cross-multiplication of the root fractions assumes both root denominators are nonzero.
-//! - A root denominator is a product of factors `c - I(i)` or `c - j`.
-//! - That product is nonzero except with probability `(n + m) / |F|` over the random `c`.
+//!
+//! With `LIMB_BITS = 16` in the sole caller this is `2^16 / |F|` — `2^-112` over `GF(2^128)` and
+//! `2^-240` over `GF(2^256)` — which makes it the largest algebraic term in both configurations.
+//! See `SOUNDNESS.md` for the full accounting.
 //!
 //! # Index embedding
 //!
