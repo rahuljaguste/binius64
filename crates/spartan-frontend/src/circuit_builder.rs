@@ -21,6 +21,16 @@ pub trait CircuitBuilder {
 	type Wire: Copy;
 	type Field: Field;
 
+	/// Whether this wire's value is public-derivable: a constant, an inout, or derived solely
+	/// from such values.
+	///
+	/// `IPVerifierChannel::compute_public_value` requires every input to satisfy this. Its
+	/// output is a hint, which emits no constraint, so an input that is not public-derivable
+	/// yields a value the constraint system never pins — one a prover could choose freely to
+	/// satisfy an enforced check downstream. The wrapper channels assert this before building
+	/// the hint.
+	fn is_public_wire(wire: Self::Wire) -> bool;
+
 	fn assert_zero(&mut self, wire: Self::Wire);
 
 	fn assert_eq(&mut self, lhs: Self::Wire, rhs: Self::Wire) {
@@ -271,6 +281,11 @@ impl<F: Field> CircuitBuilder for ConstraintBuilder<F> {
 	type Wire = ConstraintWire;
 	type Field = F;
 
+	#[inline]
+	fn is_public_wire(wire: Self::Wire) -> bool {
+		wire.kind.is_public()
+	}
+
 	fn assert_zero(&mut self, wire: Self::Wire) {
 		self.ir.zero_constraints.push(wire.into())
 	}
@@ -492,6 +507,11 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 	type Wire = WitnessWire<F>;
 	type Field = F;
 
+	#[inline]
+	fn is_public_wire(wire: Self::Wire) -> bool {
+		wire.is_public()
+	}
+
 	fn assert_zero(&mut self, wire: Self::Wire) {
 		if wire.val() != F::ZERO {
 			self.record_error();
@@ -645,6 +665,11 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 {
 	type Wire = PublicWire<F>;
 	type Field = F;
+
+	#[inline]
+	fn is_public_wire(wire: Self::Wire) -> bool {
+		wire.value().is_some()
+	}
 
 	// Assertions are enforced as ordinary public-segment constraints by the verifier, so they are
 	// no-ops here. They must not allocate, to stay wire-id-aligned with the other builders.

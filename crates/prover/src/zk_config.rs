@@ -10,7 +10,7 @@ use std::{marker::PhantomData, sync::Arc};
 
 use binius_compute::BufferPool;
 use binius_core::constraint_system::{ConstraintSystem, ValueVec};
-use binius_field::{BinaryField128bGhash as B128, PackedField};
+use binius_field::{BinaryField, Divisible, PackedField, PackedSubfield, WithUnderlier};
 use binius_hash::binary_merkle_tree::HashSuite;
 use binius_iop_prover::basefold::compiler::BaseFoldProverCompiler;
 use binius_math::ntt::{NeighborsLastMultiThread, domain_context::GenericPreExpanded};
@@ -18,7 +18,7 @@ use binius_spartan_frontend::constraint_system::WitnessLayout;
 use binius_spartan_prover::wrapper::{ReplayChannel, ZKWrappedProverChannel};
 use binius_transcript::{ProverTranscript, fiat_shamir::Challenger};
 use binius_utils::{DeserializeBytes, SerializeBytes, serialization::SerializationError};
-use binius_verifier::{IOPVerifier, zk_config::ZKVerifier};
+use binius_verifier::{IOPVerifier, config::B1, zk_config::ZKVerifier};
 use bytes::{Buf, BufMut};
 use digest::Output;
 use rand::CryptoRng;
@@ -36,17 +36,17 @@ type ProverNTT<F> = NeighborsLastMultiThread<GenericPreExpanded<F>>;
 /// a [`ZKVerifier`], then [`Self::prove`] with witness data and a proof transcript.
 pub struct ZKProver<P, H>
 where
-	P: PackedField<Scalar = B128>,
+	P: PackedField<Scalar: BinaryField>,
 	H: HashSuite,
 {
 	inner_iop_prover: IOPProver,
 	inner_iop_verifier: IOPVerifier,
-	outer_iop_prover: binius_spartan_prover::IOPProver<B128>,
+	outer_iop_prover: binius_spartan_prover::IOPProver<P::Scalar>,
 	/// Shared with the verifier via an `Arc`, not owned outright.
 	/// Setup skips deep-cloning the layout, and each `prove` shares it with a reference-count
 	/// bump.
-	outer_layout: Arc<WitnessLayout<B128>>,
-	basefold_compiler: BaseFoldProverCompiler<P, ProverNTT<B128>>,
+	outer_layout: Arc<WitnessLayout<P::Scalar>>,
+	basefold_compiler: BaseFoldProverCompiler<P, ProverNTT<P::Scalar>>,
 	/// The pool that recycles this prover's working buffers. It lives for the prover's lifetime,
 	/// so blocks freed by one `prove` call are reused by the next. The inner IOP proof and the
 	/// outer wrapper proof share it, since they run sequentially.
@@ -57,12 +57,15 @@ where
 
 impl<P, H> ZKProver<P, H>
 where
-	P: PackedField<Scalar = B128>,
+	P: PackedField,
+	P::Scalar: crate::ChallengeField,
+	PackedSubfield<P::Scalar, B1>: PackedField<Scalar = B1> + WithUnderlier,
+	<PackedSubfield<P::Scalar, B1> as WithUnderlier>::Underlier: Divisible<u8>,
 	H: HashSuite,
 	Output<H::LeafHash>: SerializeBytes,
 {
 	/// Constructs a ZK prover from a [`ZKVerifier`].
-	pub fn setup(zk_verifier: &ZKVerifier<H>) -> Result<Self, Error> {
+	pub fn setup(zk_verifier: &ZKVerifier<P::Scalar, H>) -> Result<Self, Error> {
 		let key_collection = {
 			let _guard = tracing::debug_span!("Build key collection").entered();
 			build_key_collection(zk_verifier.inner_iop_verifier().constraint_system())
@@ -74,7 +77,7 @@ where
 	/// dominant key-collection build. Private: external callers use [`Self::setup`], or
 	/// [`DeserializeBytes::deserialize`] to reuse a serialized prover.
 	fn setup_with_key_collection(
-		zk_verifier: &ZKVerifier<H>,
+		zk_verifier: &ZKVerifier<P::Scalar, H>,
 		key_collection: KeyCollection,
 	) -> Result<Self, Error> {
 		// Build the inner IOPProver.
@@ -152,7 +155,7 @@ where
 			&mut rng,
 			{
 				let inner_iop_verifier = &self.inner_iop_verifier;
-				move |replay_channel: &mut ReplayChannel<B128>| {
+				move |replay_channel: &mut ReplayChannel<P::Scalar>| {
 					inner_iop_verifier
 						.verify(public_words, replay_channel)
 						.expect("replay verification should not fail");
@@ -171,8 +174,11 @@ where
 			)
 			.entered();
 
-			self.inner_iop_prover
-				.prove::<_, P, _>(witness, &mut wrapped_channel, &alloc)?;
+			self.inner_iop_prover.prove::<P::Scalar, _, P, _>(
+				witness,
+				&mut wrapped_channel,
+				&alloc,
+			)?;
 		}
 
 		// Finish runs the outer spartan proof.
@@ -212,7 +218,10 @@ where
 /// dominant setup cost) is reused as-is while the cheaper derived state is recomputed.
 impl<P, H> SerializeBytes for ZKProver<P, H>
 where
-	P: PackedField<Scalar = B128>,
+	P: PackedField,
+	P::Scalar: crate::ChallengeField,
+	PackedSubfield<P::Scalar, B1>: PackedField<Scalar = B1> + WithUnderlier,
+	<PackedSubfield<P::Scalar, B1> as WithUnderlier>::Underlier: Divisible<u8>,
 	H: HashSuite,
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
@@ -233,7 +242,10 @@ where
 
 impl<P, H> DeserializeBytes for ZKProver<P, H>
 where
-	P: PackedField<Scalar = B128>,
+	P: PackedField,
+	P::Scalar: crate::ChallengeField,
+	PackedSubfield<P::Scalar, B1>: PackedField<Scalar = B1> + WithUnderlier,
+	<PackedSubfield<P::Scalar, B1> as WithUnderlier>::Underlier: Divisible<u8>,
 	H: HashSuite,
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {

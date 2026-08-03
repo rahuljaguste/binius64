@@ -13,7 +13,7 @@ use binius_prover::{KeyCollection, OptimalPackedB128, Prover, zk_config::ZKProve
 use binius_utils::{DeserializeBytes, SerializeBytes};
 use binius_verifier::{
 	Verifier,
-	config::StdChallenger,
+	config::{B128, StdChallenger},
 	transcript::{ProverTranscript, VerifierTranscript},
 	zk_config::ZKVerifier,
 };
@@ -62,11 +62,11 @@ pub enum HashSuiteType {
 }
 
 /// Standard verifier using SHA256 compression
-pub type StdVerifier = Verifier<Sha256HashSuite>;
+pub type StdVerifier = Verifier<B128, Sha256HashSuite>;
 /// Standard prover using SHA256 compression
 pub type StdProver = Prover<OptimalPackedB128, Sha256HashSuite>;
 /// Standard ZK verifier using SHA256 compression
-pub type StdZKVerifier = ZKVerifier<Sha256HashSuite>;
+pub type StdZKVerifier = ZKVerifier<B128, Sha256HashSuite>;
 /// Standard ZK prover using SHA256 compression
 pub type StdZKProver = ZKProver<OptimalPackedB128, Sha256HashSuite>;
 
@@ -79,13 +79,13 @@ pub fn setup<H>(
 	cs: ConstraintSystem,
 	log_inv_rate: usize,
 	key_collection: Option<KeyCollection>,
-) -> Result<(Verifier<H>, Prover<OptimalPackedB128, H>)>
+) -> Result<(Verifier<B128, H>, Prover<OptimalPackedB128, H>)>
 where
 	H: HashSuite + Clone,
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
 	let _setup_guard = tracing::info_span!("Setup", log_inv_rate).entered();
-	let verifier = Verifier::<H>::setup(cs, log_inv_rate)?;
+	let verifier = Verifier::<B128, H>::setup(cs, log_inv_rate)?;
 	let prover = if let Some(key_collection) = key_collection {
 		Prover::setup_with_key_collection(verifier.clone(), key_collection)?
 	} else {
@@ -99,37 +99,40 @@ where
 pub fn setup_zk<H>(
 	cs: ConstraintSystem,
 	log_inv_rate: usize,
-) -> Result<(ZKVerifier<H>, ZKProver<OptimalPackedB128, H>)>
+) -> Result<(ZKVerifier<B128, H>, ZKProver<OptimalPackedB128, H>)>
 where
 	H: HashSuite + Clone,
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
 	let _setup_guard = tracing::info_span!("ZK setup", log_inv_rate).entered();
-	let verifier = ZKVerifier::<H>::setup(cs, log_inv_rate)?;
+	let verifier = ZKVerifier::<B128, H>::setup(cs, log_inv_rate)?;
 	let prover = ZKProver::setup(&verifier)?;
 	Ok((verifier, prover))
 }
 
 /// Set up only the verifier (no prover) for the given constraint system using `H` as the Merkle
 /// hash suite. Cheaper than `setup` when proving is not needed.
-pub fn setup_verifier<H>(cs: ConstraintSystem, log_inv_rate: usize) -> Result<Verifier<H>>
+pub fn setup_verifier<H>(cs: ConstraintSystem, log_inv_rate: usize) -> Result<Verifier<B128, H>>
 where
 	H: HashSuite + Clone,
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
 	let _setup_guard = tracing::info_span!("Setup", log_inv_rate).entered();
-	Ok(Verifier::<H>::setup(cs, log_inv_rate)?)
+	Ok(Verifier::<B128, H>::setup(cs, log_inv_rate)?)
 }
 
 /// Set up only the ZK verifier (no prover) for the given constraint system using `H` as the
 /// Merkle hash suite. Cheaper than `setup_zk` when proving is not needed.
-pub fn setup_zk_verifier<H>(cs: ConstraintSystem, log_inv_rate: usize) -> Result<ZKVerifier<H>>
+pub fn setup_zk_verifier<H>(
+	cs: ConstraintSystem,
+	log_inv_rate: usize,
+) -> Result<ZKVerifier<B128, H>>
 where
 	H: HashSuite + Clone,
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
 	let _setup_guard = tracing::info_span!("ZK setup", log_inv_rate).entered();
-	Ok(ZKVerifier::<H>::setup(cs, log_inv_rate)?)
+	Ok(ZKVerifier::<B128, H>::setup(cs, log_inv_rate)?)
 }
 
 /// Run the prover and return the raw proof transcript bytes.
@@ -167,7 +170,7 @@ where
 
 /// Verify a proof given its raw transcript bytes.
 pub fn check_proof<H>(
-	verifier: &Verifier<H>,
+	verifier: &Verifier<B128, H>,
 	witness: &ValueVec,
 	proof_bytes: Vec<u8>,
 ) -> Result<()>
@@ -184,7 +187,7 @@ where
 
 /// Verify a ZK proof given its raw transcript bytes.
 pub fn check_proof_zk<H>(
-	verifier: &ZKVerifier<H>,
+	verifier: &ZKVerifier<B128, H>,
 	witness: &ValueVec,
 	proof_bytes: Vec<u8>,
 	message: Option<&[u8]>,
@@ -207,7 +210,7 @@ where
 }
 
 pub fn prove_verify<H>(
-	verifier: &Verifier<H>,
+	verifier: &Verifier<B128, H>,
 	prover: &Prover<OptimalPackedB128, H>,
 	witness: &ValueVec,
 ) -> Result<()>
@@ -222,7 +225,7 @@ where
 }
 
 pub fn prove_verify_zk<H>(
-	verifier: &ZKVerifier<H>,
+	verifier: &ZKVerifier<B128, H>,
 	prover: &ZKProver<OptimalPackedB128, H>,
 	witness: &ValueVec,
 	message: Option<&[u8]>,

@@ -15,13 +15,17 @@ use binius_hash::StdHashSuite;
 use binius_prover::{Prover, zk_config::ZKProver};
 use binius_transcript::ProverTranscript;
 use binius_utils::{DeserializeBytes, SerializeBytes};
-use binius_verifier::{Verifier, config::StdChallenger, zk_config::ZKVerifier};
+use binius_verifier::{
+	Verifier,
+	config::{B128, StdChallenger},
+	zk_config::ZKVerifier,
+};
 use rand::{SeedableRng, rngs::StdRng};
 
 fn prove_verify(cs: ConstraintSystem, witness: &ValueVec) {
 	const LOG_INV_RATE: usize = 1;
 
-	let verifier = Verifier::<StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
+	let verifier = Verifier::<B128, StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
 
 	let prover = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier.clone()).unwrap();
 
@@ -38,7 +42,7 @@ fn prove_verify(cs: ConstraintSystem, witness: &ValueVec) {
 fn prove_verify_zk(cs: ConstraintSystem, witness: &ValueVec) {
 	const LOG_INV_RATE: usize = 1;
 
-	let zk_verifier = ZKVerifier::<StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
+	let zk_verifier = ZKVerifier::<B128, StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
 
 	let zk_prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk_verifier).unwrap();
 
@@ -58,7 +62,7 @@ fn prove_verify_zk(cs: ConstraintSystem, witness: &ValueVec) {
 fn prove_verify_zk_serialized(cs: ConstraintSystem, witness: &ValueVec) {
 	const LOG_INV_RATE: usize = 1;
 
-	let zk_verifier = ZKVerifier::<StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
+	let zk_verifier = ZKVerifier::<B128, StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
 	let zk_prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk_verifier).unwrap();
 
 	// Round-trip both through serialization, mimicking save-to-disk / reload-in-a-fresh-process.
@@ -71,7 +75,8 @@ fn prove_verify_zk_serialized(cs: ConstraintSystem, witness: &ValueVec) {
 
 	let mut verifier_bytes = Vec::new();
 	zk_verifier.serialize(&mut verifier_bytes).unwrap();
-	let zk_verifier = ZKVerifier::<StdHashSuite>::deserialize(verifier_bytes.as_slice()).unwrap();
+	let zk_verifier =
+		ZKVerifier::<B128, StdHashSuite>::deserialize(verifier_bytes.as_slice()).unwrap();
 
 	let mut rng = StdRng::seed_from_u64(0);
 	let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
@@ -420,7 +425,7 @@ fn test_prove_verify_rejects_violated_zero_constraint() {
 		ValueVec::new_from_data(&words[..cs.n_public_words()], &words[cs.n_public_words()..]);
 	assert!(verify_constraints(&cs, &corrupted).is_err());
 
-	let verifier = Verifier::<StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
+	let verifier = Verifier::<B128, StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
 	let prover = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier.clone()).unwrap();
 
 	let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
@@ -459,7 +464,7 @@ fn sign_verify(
 ) -> bool {
 	const LOG_INV_RATE: usize = 1;
 
-	let zk_verifier = ZKVerifier::<StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
+	let zk_verifier = ZKVerifier::<B128, StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
 	let zk_prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk_verifier).unwrap();
 
 	let mut rng = StdRng::seed_from_u64(0);

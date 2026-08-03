@@ -350,11 +350,33 @@ impl<F: Field> ConstraintSystem<F> {
 	}
 }
 
+/// How much randomness to add to the private segment for zero-knowledge.
+///
+/// `ConstraintSystemPadded::new` appends `n_dummy_wires` random wires and `n_dummy_constraints`
+/// random `A * B = C` constraints (three fresh wires each) to the private segment, so the blinding
+/// occupies `n_dummy_wires + 3 * n_dummy_constraints` wires. The precommit segment takes dummy
+/// wires but no dummy constraints.
+///
+/// # Choosing the values
+///
+/// Both production callers (`binius_spartan_verifier::Verifier::setup` and
+/// `binius_verifier::zk_config::ZKVerifier::setup`) pass `n_dummy_wires = n_test_queries` and
+/// `n_dummy_constraints = 2`.
+///
+/// The wire count evidently tracks the FRI query count — each query opens the committed private
+/// segment at one position, and one fresh random wire per opening is what hides it.
+///
+/// **The constant 2 is not derived anywhere in this repository, and this documentation does not
+/// justify it.** It is the number both callers have always passed. Establishing it needs the
+/// masking argument for the ZK mulcheck — how many evaluations of the constraint operands the
+/// opening reveals, and how much independent randomness is required to hide them. If two is short,
+/// the leak is of zero-knowledge, not of soundness: proofs stay valid but may reveal witness
+/// information. Treat a change to this value as requiring that argument first.
 #[derive(Debug, Clone, Copy)]
 pub struct BlindingInfo {
-	/// The number of random dummy wires that must be added.
+	/// Random wires appended to the private (and precommit) segments.
 	pub n_dummy_wires: usize,
-	/// The number of random dummy multiplication constraints that must be added.
+	/// Random `A * B = C` constraints appended to the private segment, three fresh wires each.
 	pub n_dummy_constraints: usize,
 }
 

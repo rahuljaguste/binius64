@@ -8,7 +8,10 @@ use binius_core::{
 	constraint_system::{ConstraintSystem, Operand, ValueVec},
 	word::Word,
 };
-use binius_field::{AESTowerField8b as B8, Field, PackedField};
+use binius_field::{
+	AESTowerField8b as B8, BinaryField, Divisible, ExtensionField, PackedField, PackedSubfield,
+	WithUnderlier,
+};
 use binius_hash::binary_merkle_tree::HashSuite;
 use binius_iop_prover::{basefold::compiler::BaseFoldProverCompiler, channel::IOPProverChannel};
 use binius_ip::sumcheck::SumcheckOutput;
@@ -19,10 +22,10 @@ use binius_math::{
 	univariate::lagrange_evals,
 };
 use binius_transcript::{ProverTranscript, fiat_shamir::Challenger};
-use binius_utils::{SerializeBytes, rayon::prelude::*};
+use binius_utils::{DeserializeBytes, SerializeBytes, rayon::prelude::*};
 use binius_verifier::{
 	IOPVerifier, Verifier,
-	config::{B128, LOG_WORDS_PER_ELEM},
+	config::{B1, B128, log_words_per_elem, pack_words_into_elem},
 	protocols::{binmul::BinMulOutput, bitand::AndCheckOutput, intmul::IntMulOutput, zero},
 };
 use digest::Output;
@@ -51,7 +54,6 @@ type ProverNTT<F> = NeighborsLastMultiThread<GenericPreExpanded<F>>;
 pub struct IOPProver {
 	constraint_system: ConstraintSystem,
 	log_public_words: usize,
-	log_witness_elems: usize,
 	key_collection: KeyCollection,
 }
 
@@ -59,12 +61,10 @@ impl IOPProver {
 	/// Constructs an IOP prover from an IOP verifier and pre-computed keys.
 	pub fn new(iop_verifier: IOPVerifier, key_collection: KeyCollection) -> Self {
 		let log_public_words = iop_verifier.log_public_words();
-		let log_witness_elems = iop_verifier.log_witness_elems();
 		let constraint_system = iop_verifier.into_constraint_system();
 		Self {
 			constraint_system,
 			log_public_words,
-			log_witness_elems,
 			key_collection,
 		}
 	}
@@ -85,17 +85,23 @@ impl IOPProver {
 	///
 	/// This is the core proving logic, independent of the specific IOP compilation strategy.
 	/// For most users, [`Prover::prove`] is the simpler interface.
-	pub fn prove<A, P, Channel>(
+	pub fn prove<F, A, P, Channel>(
 		&self,
 		witness: &ValueVec,
 		channel: &mut Channel,
 		alloc: &A,
 	) -> Result<(), Error>
 	where
+		F: crate::ChallengeField,
+		PackedSubfield<F, B1>: PackedField<Scalar = B1> + WithUnderlier,
+		<PackedSubfield<F, B1> as WithUnderlier>::Underlier: Divisible<u8>,
 		A: Allocator,
-		P: PackedField<Scalar = B128>,
+		P: PackedField<Scalar = F>,
 		Channel: IOPProverChannel<P, A>,
 	{
+		// Committed element count follows the challenge field's width, matching the verifier.
+		let log_witness_elems =
+			self.constraint_system.log_witness_words() - log_words_per_elem::<F>();
 		let cs = &self.constraint_system;
 
 		// [phase] Setup - initialization and constraint system setup
@@ -104,15 +110,15 @@ impl IOPProver {
 		// verifier-known polynomial.
 		let setup_guard = tracing::debug_span!("Prepare witness").entered();
 		let witness_packed =
-			pack_witness::<P, _>(alloc, self.log_witness_elems, witness.non_public())?;
+			pack_witness_generic::<F, P, _>(alloc, log_witness_elems, witness.non_public())?;
 		drop(setup_guard);
 
 		// Observe the public input as B128 elements (includes it in Fiat-Shamir). The packed buffer
 		// is a temporary of this statement, so its pool block is returned immediately rather than
 		// held for the rest of the proof.
-		let public_elems = pack_witness::<P, _>(
+		let public_elems = pack_witness_generic::<F, P, _>(
 			alloc,
-			self.log_public_words - LOG_WORDS_PER_ELEM,
+			self.log_public_words - log_words_per_elem::<F>(),
 			witness.public(),
 		)?
 		.iter_scalars()
@@ -192,7 +198,7 @@ impl IOPProver {
 				c_eval,
 				z_challenge,
 				eval_point,
-			} = and_reduction::prove::<_, B128, P, _, _>(bitand_columns, &mut *channel, alloc);
+			} = and_reduction::prove::<_, F, P, _, _>(bitand_columns, &mut *channel, alloc);
 			OperatorData {
 				evals: vec![a_eval, b_eval, c_eval],
 				r_zhat_prime: z_challenge,
@@ -234,7 +240,7 @@ impl IOPProver {
 				}
 			}
 			None => OperatorData {
-				evals: vec![B128::ZERO; 4],
+				evals: vec![F::ZERO; 4],
 				r_zhat_prime: bitand_claim.r_zhat_prime,
 				r_x_prime: Vec::new(),
 			},
@@ -272,7 +278,7 @@ impl IOPProver {
 				}
 			}
 			None => OperatorData {
-				evals: vec![B128::ZERO; 6],
+				evals: vec![F::ZERO; 6],
 				r_zhat_prime: bitand_claim.r_zhat_prime,
 				r_x_prime: Vec::new(),
 			},
@@ -284,7 +290,7 @@ impl IOPProver {
 		// `IOPVerifier::verify` for why it carries no message.
 		let log_n_zero = cs.log_zero_constraints().unwrap_or(0);
 		let zero_claim = OperatorData {
-			evals: vec![B128::ZERO],
+			evals: vec![F::ZERO],
 			r_zhat_prime: bitand_claim.r_zhat_prime,
 			r_x_prime: zero::reduction_point(&bitand_claim.r_x_prime, log_n_zero, || {
 				channel.sample()
@@ -329,7 +335,12 @@ impl IOPProver {
 		let ring_switch::RingSwitchOutput {
 			rs_eq_ind,
 			sumcheck_claim,
-		} = ring_switch::prove(alloc, witness_packed.to_ref(), witness_point, &mut *channel);
+		} = ring_switch::prove::<_, F, P, _>(
+			alloc,
+			witness_packed.to_ref(),
+			witness_point,
+			&mut *channel,
+		);
 
 		// Prove oracle relations via channel (runs BaseFold internally). The intmul pushforward
 		// relation, when the IntMul reduction ran, was already queued inside phase 5.
@@ -373,11 +384,11 @@ const fn warn_on_software_field_arithmetic() {}
 /// instances.
 pub struct Prover<P, H>
 where
-	P: PackedField<Scalar = B128>,
+	P: PackedField<Scalar: BinaryField>,
 	H: HashSuite,
 {
 	iop_prover: IOPProver,
-	basefold_compiler: BaseFoldProverCompiler<P, ProverNTT<B128>>,
+	basefold_compiler: BaseFoldProverCompiler<P, ProverNTT<P::Scalar>>,
 	/// The pool that recycles this prover's working buffers. It lives for the prover's lifetime,
 	/// so blocks freed by one `prove` call are reused by the next.
 	pool: BufferPool,
@@ -387,14 +398,17 @@ where
 
 impl<P, H> Prover<P, H>
 where
-	P: PackedField<Scalar = B128>,
+	P: PackedField,
+	P::Scalar: crate::ChallengeField,
+	PackedSubfield<P::Scalar, B1>: PackedField<Scalar = B1> + WithUnderlier,
+	<PackedSubfield<P::Scalar, B1> as WithUnderlier>::Underlier: Divisible<u8>,
 	H: HashSuite,
-	Output<H::LeafHash>: SerializeBytes,
+	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
 	/// Constructs a prover corresponding to a constraint system verifier.
 	///
 	/// See [`Prover`] struct documentation for details.
-	pub fn setup(verifier: Verifier<H>) -> Result<Self, Error> {
+	pub fn setup(verifier: Verifier<P::Scalar, H>) -> Result<Self, Error> {
 		let key_collection = build_key_collection(verifier.constraint_system());
 		Self::setup_with_key_collection(verifier, key_collection)
 	}
@@ -404,7 +418,7 @@ where
 	/// This allows loading a previously serialized KeyCollection to avoid
 	/// the expensive key building phase during setup.
 	pub fn setup_with_key_collection(
-		verifier: Verifier<H>,
+		verifier: Verifier<P::Scalar, H>,
 		key_collection: KeyCollection,
 	) -> Result<Self, Error> {
 		warn_on_software_field_arithmetic();
@@ -469,15 +483,18 @@ where
 		// by earlier proofs. The pool is passed as an `&BufferPool` allocator.
 		let alloc = &self.pool;
 		self.iop_prover
-			.prove::<_, P, _>(witness, &mut channel, &alloc)?;
+			.prove::<P::Scalar, _, P, _>(witness, &mut channel, &alloc)?;
 		channel.finish(&alloc);
 		Ok(())
 	}
 }
 
-/// Packs committed witness words into the field buffer committed as the trace oracle.
+/// Packs committed witness words into the field buffer committed as the trace oracle, for `B128`.
 ///
-/// Two 64-bit words are packed little-endian into one 128-bit field element.
+/// Two 64-bit words are packed little-endian into one 128-bit field element. A wider challenge
+/// field packs proportionally more words per element — see [`pack_witness_generic`], which this
+/// delegates to.
+///
 /// The element sequence is zero-padded up to `2^log_witness_elems`.
 ///
 /// # Arguments
@@ -498,8 +515,23 @@ pub fn pack_witness<P: PackedField<Scalar = B128>, A: Allocator>(
 	log_witness_elems: usize,
 	witness: &[Word],
 ) -> Result<FieldVec<P, A>, Error> {
+	pack_witness_generic::<B128, P, A>(alloc, log_witness_elems, witness)
+}
+
+/// Field-generic form of [`pack_witness`], packing `F::N_BITS / 64` words per element.
+pub fn pack_witness_generic<F, P, A>(
+	alloc: &A,
+	log_witness_elems: usize,
+	witness: &[Word],
+) -> Result<FieldVec<P, A>, Error>
+where
+	F: BinaryField + ExtensionField<B1>,
+	P: PackedField<Scalar = F>,
+	A: Allocator,
+{
+	let log_words_per_elem = log_words_per_elem::<F>();
 	// The number of field elements that constitute the packed witness.
-	let n_witness_elems = witness.len().div_ceil(1 << LOG_WORDS_PER_ELEM);
+	let n_witness_elems = witness.len().div_ceil(1 << log_words_per_elem);
 	if n_witness_elems > 1 << log_witness_elems {
 		return Err(Error::ArgumentError {
 			arg: "witness".to_string(),
@@ -510,44 +542,42 @@ pub fn pack_witness<P: PackedField<Scalar = B128>, A: Allocator>(
 	let len = 1 << log_witness_elems.saturating_sub(P::LOG_WIDTH);
 	let mut padded_witness_elems = alloc.alloc::<P>(len);
 
-	// Pack word pairs into B128 elements (2 words per field element), then group into P.
+	// Pack words into `F` elements, then group `P::WIDTH` of those into each `P`.
 	// Zero-pad up to the power-of-two witness polynomial length after the real words.
-	let (pairs, word_remaining) = witness.as_chunks::<2>();
-	let aligned_len = pairs.len() / P::WIDTH * P::WIDTH;
-	let (pairs_aligned, word_pair_remaining) = pairs.split_at(aligned_len);
+	let words_per_p = (1 << log_words_per_elem) * P::WIDTH;
+	let aligned_words = witness.len() / words_per_p * words_per_p;
+	let (witness_aligned, witness_remaining) = witness.split_at(aligned_words);
 	// `collect_into_vec` needs a `&mut Vec`, which the generic buffer is not, so the aligned groups
 	// are written straight into the buffer's spare capacity instead.
-	let n_aligned_elems = aligned_len / P::WIDTH;
+	let n_aligned_elems = aligned_words / words_per_p;
 	(
-		pairs_aligned.par_chunks(P::WIDTH),
+		witness_aligned.par_chunks(words_per_p),
 		padded_witness_elems.spare_capacity_mut()[..n_aligned_elems].par_iter_mut(),
 	)
 		.into_par_iter()
-		.for_each(|(word_pairs, out)| {
+		.for_each(|(group, out)| {
 			out.write(P::from_scalars(
-				word_pairs
-					.iter()
-					.map(|[w0, w1]| B128::new(((w1.0 as u128) << 64) | (w0.0 as u128))),
+				group
+					.chunks(1 << log_words_per_elem)
+					.map(pack_words_into_elem::<F>),
 			));
 		});
-	// Safety: `aligned_len` is an exact multiple of `P::WIDTH`, so the chunk iterator yields
-	// exactly `n_aligned_elems` items — the same length as the spare-capacity slice it is zipped
-	// with. That equal length is what makes this sound: rayon's zip silently truncates to the
-	// shorter side, so a mismatch would leave slots uninitialized. With the lengths equal, the loop
-	// above writes each of the first `n_aligned_elems` slots exactly once.
+	// Safety: `aligned_words` is an exact multiple of `words_per_p`, so `par_chunks(words_per_p)`
+	// yields exactly `n_aligned_elems` items — the same length as the spare-capacity slice it is
+	// zipped with. That equal length is what makes this sound: rayon's zip silently truncates to
+	// the shorter side, so a mismatch would leave slots uninitialized. With the lengths equal, the
+	// loop above writes each of the first `n_aligned_elems` slots exactly once.
 	unsafe { padded_witness_elems.set_len(n_aligned_elems) };
 
-	// The trailing partial group: any leftover word pairs (fewer than `P::WIDTH` of them) together
-	// with a final unpaired word are packed into a single `P` element. This keeps the zero padding
-	// strictly after the last real word, rather than splitting the unpaired word into a separate
-	// element and leaving a zero in the middle of the witness (BINIUS-173).
-	if !word_pair_remaining.is_empty() || !word_remaining.is_empty() {
-		let word_pairs = word_pair_remaining
-			.iter()
-			.copied()
-			.chain(word_remaining.iter().map(|&word| [word, Word::ZERO]));
+	// The trailing partial group: every leftover word, including a final chunk shorter than one
+	// field element, is packed into a single `P`. Packing them contiguously keeps the zero padding
+	// strictly after the last real word, rather than leaving a zero in the middle of the witness
+	// (BINIUS-173).
+	if !witness_remaining.is_empty() {
 		padded_witness_elems.push(P::from_scalars(
-			word_pairs.map(|[w0, w1]| B128::new(((w1.0 as u128) << 64) | (w0.0 as u128))),
+			witness_remaining
+				.chunks(1 << log_words_per_elem)
+				.map(pack_words_into_elem::<F>),
 		));
 	}
 

@@ -13,7 +13,10 @@ use binius_frontend::CircuitBuilder;
 use binius_hash::StdHashSuite;
 use binius_prover::{OptimalPackedB128, Prover};
 use binius_transcript::{ProverTranscript, VerifierTranscript};
-use binius_verifier::{Verifier, config::StdChallenger};
+use binius_verifier::{
+	Verifier,
+	config::{B128, StdChallenger},
+};
 use sha2::{Digest, Sha256 as StdSha256};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -59,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 	println!("✓ the wire values you populated satisfy the circuit's constraints");
 
-	let verifier = Verifier::<StdHashSuite>::setup(cs.clone(), 1)?;
+	let verifier = Verifier::<B128, StdHashSuite>::setup(cs.clone(), 1)?;
 	let prover = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier.clone())?;
 
 	let challenger = StdChallenger::default();

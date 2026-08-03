@@ -5,7 +5,7 @@ use std::{iter, ops::Deref};
 
 use binius_compute::{Allocator, VecLike};
 use binius_field::{
-	ExtensionField, Field, PackedBinaryField128x1b, PackedField, cast_base,
+	BinaryField, Divisible, ExtensionField, PackedField, PackedSubfield, WithUnderlier, cast_base,
 	linear_transformation::{
 		BytewiseLookupTransformationFactory, InputWrappingTransformationFactory,
 		LinearTransformationFactory, OutputWrappingTransformationFactory, Transformation,
@@ -28,17 +28,53 @@ use crate::fold_word::{fold_row_group, row_fold_tables};
 /// One table load then replaces eight conditional additions.
 const LOG_SPLIT_CHUNK_BITS: usize = 3;
 
-/// Base-2 log of the low-factor length the tensor split targets.
+/// Base-2 log of the low-factor length the tensor split targets, for `B128`.
 ///
+/// The generic [`fold_1b_rows_for_split`] derives this from its own field instead.
 /// The row fold consumes a chunk of as many rows as a row has columns.
 /// So the low factor spans exactly that many rows.
-/// For 128 columns that is 16 tables of 256 field elements, or 64 KiB.
+/// For a field with `2^k` bit-columns that is `2^(k-3)` tables of 256 field elements: at
+/// `B128`, 16 tables or 64 KiB.
 /// That footprint stays resident in a performance core's L1 data cache across every hi-block.
 /// A wider factor needs proportionally more tables and starts missing that cache.
 pub const LOG_SPLIT_BLOCK: usize = <B128 as ExtensionField<B1>>::LOG_DEGREE;
 
-/// Number of subset-sum tables one chunk of the split fold uses.
-const N_ROW_TABLES: usize = 1 << (LOG_SPLIT_BLOCK - LOG_SPLIT_CHUNK_BITS);
+/// Number of subset-sum tables one chunk of the split fold uses, for `B128`.
+const N_ROW_TABLES_B128: usize = 1 << (LOG_SPLIT_BLOCK - LOG_SPLIT_CHUNK_BITS);
+
+/// Number of subset-sum tables the ring-switch row fold uses for challenge field `Self`.
+///
+/// One table covers eight rows and a block covers as many rows as a field element has bits, so
+/// this is `2^(LOG_DEGREE over B1) / 8`. It cannot be written as a bound on the array length
+/// directly — Rust has no stable way to compute an array length from an associated const — so
+/// [`prove`] reads it here and dispatches to the const-generic kernel over a closed set of
+/// widths. Callers never supply the number, which is what makes the pairing unmissable.
+pub trait RingSwitchWidth: BinaryField + ExtensionField<B1> {
+	/// Tables per block: one per eight-row group, so
+	/// `2^(<Self as ExtensionField<B1>>::LOG_DEGREE - LOG_SPLIT_CHUNK_BITS)`.
+	const N_ROW_TABLES: usize;
+
+	/// Compile-time check that an impl satisfies the relation [`Self::N_ROW_TABLES`] documents.
+	///
+	/// [`prove`] forces this to be evaluated, so an impl declaring a table count that does not
+	/// match its field width fails to build rather than panicking at first proof. Evaluation
+	/// happens at monomorphization, so `cargo build`/`cargo test` catch it while `cargo check`
+	/// alone does not.
+	const CHECK_WIDTH: () = assert!(
+		Self::N_ROW_TABLES
+			== 1 << (<Self as ExtensionField<B1>>::LOG_DEGREE - LOG_SPLIT_CHUNK_BITS),
+		"RingSwitchWidth::N_ROW_TABLES must be 2^(LOG_DEGREE over B1) / 8 for the field"
+	);
+}
+
+impl RingSwitchWidth for B128 {
+	const N_ROW_TABLES: usize = N_ROW_TABLES_B128;
+}
+
+impl RingSwitchWidth for binius_field::GhashSq256b {
+	// A 256-bit element is 256 bit-columns, so 32 eight-row groups.
+	const N_ROW_TABLES: usize = 32;
+}
 /// Rows one subset-sum table covers.
 const ROW_GROUP: usize = 1 << LOG_SPLIT_CHUNK_BITS;
 
@@ -88,7 +124,8 @@ const ROW_GROUP: usize = 1 << LOG_SPLIT_CHUNK_BITS;
 /// * The matrix must have as many rows as the two factors have entries together.
 /// * A block must cover a whole number of packed elements, so the chunking below aligns. The
 ///   exception is a matrix that fits inside one packed element, which is a single block.
-/// * The low factor must span at most one row fold chunk, which is 128 rows.
+/// * The low factor must span at most one row fold chunk: as many rows as a field element has
+///   bit-columns (128 for `B128`, 256 for a 256-bit field).
 pub fn fold_1b_rows_for_b128_split<P, Data>(
 	mat: &FieldBuffer<P, Data>,
 	eq_lo: &FieldBuffer<B128>,
@@ -98,17 +135,56 @@ where
 	P: PackedField<Scalar = B128>,
 	Data: Deref<Target = [P]>,
 {
-	let log_scalar_bit_width = <B128 as ExtensionField<B1>>::LOG_DEGREE;
+	fold_1b_rows_for_split::<B128, P, Data, N_ROW_TABLES_B128>(mat, eq_lo, eq_hi)
+}
+
+/// Field-generic form of [`fold_1b_rows_for_b128_split`].
+///
+/// This is the raw kernel. Prefer [`prove`], which derives the table count from
+/// [`RingSwitchWidth`] so it cannot be paired with the wrong field; supply `N_TABLES` here only
+/// when calling the fold directly.
+///
+/// `N_TABLES` must equal `2^(F::LOG_DEGREE over B1) / 8` — the number of eight-row groups in one
+/// block. It is an explicit const parameter because Rust cannot yet compute an array length from
+/// an associated const (`generic_const_exprs`); the assertion below rejects a wrong value rather
+/// than silently folding against the wrong number of rows.
+///
+/// Note the table footprint grows as the square of the field width: at `B128` it is 16 tables of
+/// 4 KiB (64 KiB, L1-resident by design), at a 256-bit field 32 tables of 8 KiB (256 KiB, which
+/// does not fit L1 on current cores).
+pub fn fold_1b_rows_for_split<F, P, Data, const N_TABLES: usize>(
+	mat: &FieldBuffer<P, Data>,
+	eq_lo: &FieldBuffer<F>,
+	eq_hi: &FieldBuffer<F>,
+) -> FieldBuffer<F>
+where
+	F: BinaryField + ExtensionField<B1> + PackedField<Scalar = F> + WithUnderlier,
+	P: PackedField<Scalar = F>,
+	PackedSubfield<F, B1>: PackedField<Scalar = B1> + WithUnderlier,
+	<PackedSubfield<F, B1> as WithUnderlier>::Underlier: Divisible<u8>,
+	Data: Deref<Target = [P]>,
+{
+	let log_scalar_bit_width = <F as ExtensionField<B1>>::LOG_DEGREE;
+	let log_split_block = log_scalar_bit_width;
+	// Not redundant with `RingSwitchWidth::CHECK_WIDTH`: that guards impls of the trait, and
+	// `prove`'s closed match guards callers who go through it. This function is public, so a
+	// direct caller can still supply a literal, and this is the only thing standing between such
+	// a call and folding against the wrong number of rows.
+	assert_eq!(
+		N_TABLES,
+		1 << (log_split_block - LOG_SPLIT_CHUNK_BITS),
+		"N_TABLES must match the field width: one table per eight-row group in a block"
+	);
 	assert_eq!(mat.log_len(), eq_lo.log_len() + eq_hi.log_len()); // precondition
 	assert!(eq_lo.log_len() >= P::LOG_WIDTH || eq_hi.log_len() == 0); // precondition
-	assert!(eq_lo.log_len() <= LOG_SPLIT_BLOCK); // precondition
+	assert!(eq_lo.log_len() <= log_split_block); // precondition
 
 	// One subset-sum table per group of eight rows, built once and reused by every hi-block.
 	// A low factor shorter than a full block leaves the trailing weights zero.
 	// So every row past its end is weighted zero, whatever bits that row holds:
 	// rows past the end of a block read as zero, and a matrix narrower than one packed
 	// element leaves lanes that are not rows at all.
-	let lo_tables = row_fold_tables::<B128, N_ROW_TABLES>(eq_lo.as_ref());
+	let lo_tables = row_fold_tables::<F, N_TABLES>(eq_lo.as_ref());
 
 	// A sub-width low factor still occupies its one packed element, so the block is that element.
 	let block_packed_len = 1 << eq_lo.log_len().saturating_sub(P::LOG_WIDTH);
@@ -122,17 +198,17 @@ where
 				//
 				//     block[col] = sum_lo eq_lo[lo] * bit_col(mat_block[lo])
 				//
-				// A matrix row is 128 single-bit columns, which is one full-width packed row.
+				// A matrix row is one full-width packed row of single-bit columns.
 				let mut rows = P::iter_slice(mat_block);
-				let mut columns = [[B128::ZERO; ROW_GROUP]; N_ROW_TABLES];
+				let mut columns = [[F::ZERO; ROW_GROUP]; N_TABLES];
 
 				for table in &lo_tables {
 					// Gather this group's rows out of the packed elements they sit in.
 					// Rows past the end of the block stay zero, and lanes past the last row
 					// carry weight zero, so neither contributes.
-					// A field element and a 128-bit row of single-bit scalars share one underlier,
-					// so each view is free.
-					let mut group = [PackedBinaryField128x1b::default(); ROW_GROUP];
+					// A field element and a same-width row of single-bit scalars share one
+					// underlier, so each view is free.
+					let mut group = [<PackedSubfield<F, B1>>::default(); ROW_GROUP];
 					iter::zip(&mut group, &mut rows)
 						.for_each(|(dst, src)| *dst = cast_base::<B1, _>(src));
 
@@ -141,7 +217,7 @@ where
 
 				// Scale by this block's high-factor entry and merge, unpacking the nesting into
 				// bit-position order.
-				// That is 128 multiplies per block, one per row.
+				// That is one multiply per row of the block.
 				{
 					let acc = acc.as_mut();
 					for (i, group) in columns.iter().enumerate() {
@@ -192,18 +268,20 @@ where
 /// * `row_batch_query.len()` must equal 128, the extension degree of B128 over B1
 /// * A block must cover a whole number of packed elements, so the chunking below aligns. The
 ///   exception is an output that fits inside one packed element, which is a single block.
-pub fn rs_eq_ind_from_factors<A, P>(
+pub fn rs_eq_ind_from_factors<A, F, P>(
 	alloc: &A,
-	eq_lo: &FieldBuffer<B128>,
-	eq_hi: &FieldBuffer<B128>,
-	row_batch_query: &FieldBuffer<B128>,
+	eq_lo: &FieldBuffer<F>,
+	eq_hi: &FieldBuffer<F>,
+	row_batch_query: &FieldBuffer<F>,
 ) -> FieldVec<P, A>
 where
 	A: Allocator,
-	P: PackedField<Scalar = B128>,
+	F: BinaryField + ExtensionField<B1> + WithUnderlier,
+	<F as WithUnderlier>::Underlier: Divisible<u8>,
+	P: PackedField<Scalar = F>,
 {
 	assert!(eq_lo.log_len() >= P::LOG_WIDTH || eq_hi.log_len() == 0); // precondition
-	assert_eq!(row_batch_query.log_len(), <B128 as ExtensionField<B1>>::LOG_DEGREE); // precondition
+	assert_eq!(row_batch_query.log_len(), <F as ExtensionField<B1>>::LOG_DEGREE); // precondition
 
 	// The bitwise fold that maps a tensor entry to its indicator entry, shared by every block.
 	let transform = OutputWrappingTransformationFactory::new(
@@ -246,9 +324,13 @@ where
 ///
 /// The `2^n` tensor itself is never materialized: both consumers read the factors directly.
 /// The low factor spans one row fold chunk, or the whole point when that is shorter.
-fn expand_tensor_factors(point: &[B128]) -> (FieldBuffer<B128>, FieldBuffer<B128>) {
-	let (point_lo, point_hi) = point.split_at(point.len().min(LOG_SPLIT_BLOCK));
-	(eq_ind_partial_eval::<B128>(point_lo), eq_ind_partial_eval::<B128>(point_hi))
+fn expand_tensor_factors<F>(point: &[F]) -> (FieldBuffer<F>, FieldBuffer<F>)
+where
+	F: BinaryField + ExtensionField<B1>,
+{
+	let log_split_block = <F as ExtensionField<B1>>::LOG_DEGREE;
+	let (point_lo, point_hi) = point.split_at(point.len().min(log_split_block));
+	(eq_ind_partial_eval::<F>(point_lo), eq_ind_partial_eval::<F>(point_hi))
 }
 
 /// Output of ring-switching prover.
@@ -279,19 +361,58 @@ pub struct RingSwitchOutput<A: Allocator, P: PackedField> {
 /// ## Preconditions
 ///
 /// * `packed_witness.log_len() + log_packing == eval_point.len()` where log_packing is the base-2
-///   log of the extension degree of B128 over B1 (= 7)
-pub fn prove<A, P, Channel>(
+///   log of the extension degree of `F` over `B1` (7 for `B128`, 8 for a 256-bit field)
+///
+/// ## Table count
+///
+/// The number of subset-sum tables comes from [`RingSwitchWidth`] rather than the caller, so it
+/// cannot be paired with the wrong field. The match below covers every field implementing that
+/// trait; adding a wider one means adding an arm here, which is the only place the pairing has to
+/// be maintained.
+pub fn prove<A, F, P, Channel>(
 	alloc: &A,
 	packed_witness: FieldSlice<P>,
-	eval_point: &[B128],
+	eval_point: &[F],
 	channel: &mut Channel,
 ) -> RingSwitchOutput<A, P>
 where
 	A: Allocator,
-	P: PackedField<Scalar = B128>,
-	Channel: IPProverChannel<B128>,
+	F: RingSwitchWidth + PackedField<Scalar = F> + WithUnderlier,
+	<F as WithUnderlier>::Underlier: Divisible<u8>,
+	P: PackedField<Scalar = F>,
+	PackedSubfield<F, B1>: PackedField<Scalar = B1> + WithUnderlier,
+	<PackedSubfield<F, B1> as WithUnderlier>::Underlier: Divisible<u8>,
+	Channel: IPProverChannel<F>,
 {
-	let log_packing = <B128 as ExtensionField<B1>>::LOG_DEGREE;
+	// Forces `CHECK_WIDTH`, so a self-inconsistent impl fails to compile.
+	let () = F::CHECK_WIDTH;
+
+	match F::N_ROW_TABLES {
+		16 => prove_with_tables::<A, F, P, Channel, 16>(alloc, packed_witness, eval_point, channel),
+		32 => prove_with_tables::<A, F, P, Channel, 32>(alloc, packed_witness, eval_point, channel),
+		n => panic!(
+			"no ring-switch kernel for {n} tables; add an arm to `ring_switch::prove` for this \
+			 challenge field width"
+		),
+	}
+}
+
+fn prove_with_tables<A, F, P, Channel, const N_TABLES: usize>(
+	alloc: &A,
+	packed_witness: FieldSlice<P>,
+	eval_point: &[F],
+	channel: &mut Channel,
+) -> RingSwitchOutput<A, P>
+where
+	A: Allocator,
+	F: BinaryField + ExtensionField<B1> + PackedField<Scalar = F> + WithUnderlier,
+	<F as WithUnderlier>::Underlier: Divisible<u8>,
+	P: PackedField<Scalar = F>,
+	PackedSubfield<F, B1>: PackedField<Scalar = B1> + WithUnderlier,
+	<PackedSubfield<F, B1> as WithUnderlier>::Underlier: Divisible<u8>,
+	Channel: IPProverChannel<F>,
+{
+	let log_packing = <F as ExtensionField<B1>>::LOG_DEGREE;
 	assert_eq!(packed_witness.log_len() + log_packing, eval_point.len());
 
 	let eval_point_suffix = &eval_point[log_packing..];
@@ -300,24 +421,24 @@ where
 
 	// Ring-switching partial evaluations (Method of Four Russians)
 	let s_hat_v = tracing::debug_span!("Compute ring-switching partial evaluations")
-		.in_scope(|| fold_1b_rows_for_b128_split(&packed_witness, &eq_lo, &eq_hi));
+		.in_scope(|| fold_1b_rows_for_split::<F, P, _, N_TABLES>(&packed_witness, &eq_lo, &eq_hi));
 	channel.send_many(s_hat_v.as_ref());
 
 	// Basis transpose
-	let s_hat_u = TensorAlgebra::<B1, B128>::new(s_hat_v.as_ref().to_vec())
+	let s_hat_u = TensorAlgebra::<B1, F>::new(s_hat_v.as_ref().to_vec())
 		.transpose()
 		.elems;
 
 	// Sample row-batching challenges
 	let r_double_prime = channel.sample_many(log_packing);
-	let eq_r_double_prime = eq_ind_partial_eval::<B128>(&r_double_prime);
+	let eq_r_double_prime = eq_ind_partial_eval::<F>(&r_double_prime);
 
 	// Compute sumcheck claim
 	let sumcheck_claim = inner_product(s_hat_u, eq_r_double_prime.as_ref().iter().copied());
 
 	// Compute ring-switching equality indicator (transparent poly)
 	let rs_eq_ind = tracing::debug_span!("Compute ring-switching equality indicator")
-		.in_scope(|| rs_eq_ind_from_factors::<A, P>(alloc, &eq_lo, &eq_hi, &eq_r_double_prime));
+		.in_scope(|| rs_eq_ind_from_factors::<A, F, P>(alloc, &eq_lo, &eq_hi, &eq_r_double_prime));
 
 	RingSwitchOutput {
 		rs_eq_ind,
@@ -329,8 +450,8 @@ where
 mod test {
 	use binius_compute::GlobalAllocator;
 	use binius_field::{
-		BinaryField128bGhash, ExtensionField, PackedBinaryGhash2x128b, PackedBinaryGhash4x128b,
-		PackedField, PackedSubfield, cast_ext,
+		BinaryField128bGhash, ExtensionField, Field, PackedBinaryGhash2x128b,
+		PackedBinaryGhash4x128b, PackedField, PackedSubfield, cast_ext,
 	};
 	use binius_math::{
 		FieldBuffer,
@@ -423,8 +544,12 @@ mod test {
 			let eq_lo = eq_ind_partial_eval::<F>(point_lo);
 			let eq_hi = eq_ind_partial_eval::<F>(point_hi);
 
-			let rs_eq_ind =
-				rs_eq_ind_from_factors::<_, P>(&GlobalAllocator, &eq_lo, &eq_hi, &row_batch_query);
+			let rs_eq_ind = rs_eq_ind_from_factors::<_, B128, P>(
+				&GlobalAllocator,
+				&eq_lo,
+				&eq_hi,
+				&row_batch_query,
+			);
 
 			for index in 0..1 << log_len {
 				let expected = eval_rs_eq::<F>(
@@ -472,7 +597,7 @@ mod test {
 			eq_ind_partial_eval(&row_batching_challenges);
 
 		let (eq_lo, eq_hi) = expand_tensor_factors(&z_vals);
-		let rs_eq = rs_eq_ind_from_factors::<_, F>(
+		let rs_eq = rs_eq_ind_from_factors::<_, B128, F>(
 			&GlobalAllocator,
 			&eq_lo,
 			&eq_hi,
@@ -521,7 +646,8 @@ mod test {
 		);
 
 		// Prover route: fold the rows against the suffix factors, then evaluate at the prefix.
-		// Viewing 128 single-bit scalars as one field element is a reinterpretation, so the rows
+		// Viewing a same-width row of single-bit scalars as one field element is a
+		// reinterpretation, so the rows
 		// are the same memory.
 		let mat = FieldBuffer::<P>::new(
 			n,
