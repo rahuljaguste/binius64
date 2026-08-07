@@ -1,0 +1,7 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>anoncred spike</title></head><body>
+<div id="out">idle</div>
+<script type="module">
+import init, { run } from "./pkg/binius_anoncred_spike.js";
+window.probe = async (d, h, s, r, w) => { await init(); return JSON.parse(run(d, h, s, r, w || "narrow")); };
+document.getElementById("out").textContent = "ready";
+</script></body></html>
