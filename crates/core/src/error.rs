@@ -22,6 +22,11 @@ pub enum ConstraintSystemError {
 		hidden_len: usize,
 	},
 	#[error(
+		"segment of {len} words exceeds the maximum of {} ({segment})",
+		ConstraintSystem::MAX_WORDS_PER_SEGMENT
+	)]
+	SegmentTooLarge { segment: &'static str, len: usize },
+	#[error(
 		"{constraint_type} #{constraint_index} uses non canonical shift in its {operand_name} operand"
 	)]
 	NonCanonicalShift {

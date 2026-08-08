@@ -81,6 +81,26 @@ impl ConstraintSystem {
 	///
 	/// [`Self::validate_shape`] rejects any system whose public segment is shorter than this.
 	pub const MIN_WORDS_PER_SEGMENT: usize = 2;
+
+	/// The maximum number of words in either segment.
+	///
+	/// The wire counts are declared, not derived: `n_inout` and `n_private` are plain numbers in
+	/// the serialized form with no backing data, so a payload of a few hundred bytes can claim a
+	/// segment of any size. Setup then allocates `2^log_public_words` words from that claim. Two
+	/// four-byte edits to an honest 130-byte payload are enough to pass [`Self::validate_shape`]
+	/// while demanding gigabytes.
+	///
+	/// This is a policy limit, not a structural one — 2^26 words is 512 MiB per segment. The
+	/// largest circuit in this repository is the zklogin example, whose segments are 2^11 public
+	/// and 2^18 hidden, so the headroom is 256x on the binding one. It is sized against the
+	/// largest *intended* circuit rather than the largest present one: a statement aggregating a
+	/// few hundred zklogin-scale proofs approaches it, and rejecting a legitimate circuit here
+	/// would be worse than the allocation this prevents.
+	///
+	/// Raising it is fine. Note what the ceiling buys, though: it converts an unbounded
+	/// allocation into a bounded one, and 512 MiB per request is still worth pairing with a
+	/// payload-size limit wherever constraint systems arrive from unauthenticated peers.
+	pub const MAX_WORDS_PER_SEGMENT: usize = 1 << 26;
 }
 
 impl ConstraintSystem {
@@ -135,6 +155,20 @@ impl ConstraintSystem {
 		}
 		if pub_input_size < Self::MIN_WORDS_PER_SEGMENT {
 			return Err(ConstraintSystemError::PublicInputTooShort { pub_input_size });
+		}
+		// Bounded above as well: see `MAX_WORDS_PER_SEGMENT`. Both segments are checked because
+		// setup allocates from the public size and the hidden size drives the committed trace.
+		if pub_input_size > Self::MAX_WORDS_PER_SEGMENT {
+			return Err(ConstraintSystemError::SegmentTooLarge {
+				segment: "public",
+				len: pub_input_size,
+			});
+		}
+		if self.n_hidden_words() > Self::MAX_WORDS_PER_SEGMENT {
+			return Err(ConstraintSystemError::SegmentTooLarge {
+				segment: "hidden",
+				len: self.n_hidden_words(),
+			});
 		}
 
 		if self.n_hidden_words() < pub_input_size {
@@ -980,5 +1014,60 @@ mod tests {
 		let reconstructed = ValueVec::new_from_data(&pub2, &non_pub2);
 
 		assert_eq!(reconstructed.combined_witness(), values.combined_witness());
+	}
+
+	/// Wire counts are declared, not derived: `n_inout` and `n_private` are plain numbers in the
+	/// serialized form with no backing data. Setup allocates `2^log_public_words` words from that
+	/// claim, so a payload of a few hundred bytes could otherwise demand gigabytes.
+	#[test]
+	fn oversized_public_segment_is_rejected() {
+		let mut cs = test_shape();
+		// One doubling past the cap, kept a power of two so the power-of-two check passes first.
+		// The hidden segment is set to match only so the system is otherwise well-formed; the
+		// public cap is checked before `hidden < public`, so it would fire either way.
+		let oversized = ConstraintSystem::MAX_WORDS_PER_SEGMENT * 2;
+		cs.n_inout = oversized - cs.offset_inout() - cs.n_inout_pad;
+		cs.n_private = oversized;
+		cs.n_private_pad = 0;
+		assert_eq!(cs.n_public_words(), oversized);
+
+		assert!(matches!(
+			cs.validate_shape(),
+			Err(ConstraintSystemError::SegmentTooLarge {
+				segment: "public",
+				..
+			})
+		));
+	}
+
+	#[test]
+	fn oversized_hidden_segment_is_rejected() {
+		let mut cs = test_shape();
+		cs.n_inout = ConstraintSystem::MAX_WORDS_PER_SEGMENT - cs.offset_inout() - cs.n_inout_pad;
+		cs.n_private = ConstraintSystem::MAX_WORDS_PER_SEGMENT * 2;
+		cs.n_private_pad = 0;
+
+		assert!(matches!(
+			cs.validate_shape(),
+			Err(ConstraintSystemError::SegmentTooLarge {
+				segment: "hidden",
+				..
+			})
+		));
+	}
+
+	/// The bound is inclusive, so a system sitting exactly on it still validates. Pinned
+	/// separately because an off-by-one here would reject the largest legitimate circuit rather
+	/// than only crafted ones.
+	#[test]
+	fn a_segment_exactly_at_the_cap_is_accepted() {
+		let mut cs = test_shape();
+		cs.n_inout = ConstraintSystem::MAX_WORDS_PER_SEGMENT - cs.offset_inout() - cs.n_inout_pad;
+		cs.n_private = ConstraintSystem::MAX_WORDS_PER_SEGMENT;
+		cs.n_private_pad = 0;
+		assert_eq!(cs.n_public_words(), ConstraintSystem::MAX_WORDS_PER_SEGMENT);
+		assert_eq!(cs.n_hidden_words(), ConstraintSystem::MAX_WORDS_PER_SEGMENT);
+
+		assert!(cs.validate_shape().is_ok());
 	}
 }
