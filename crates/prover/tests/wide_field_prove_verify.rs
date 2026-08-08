@@ -438,3 +438,90 @@ fn narrow_payload_read_as_wide_is_rejected_not_panicked() {
 		Err(_) => panic!("reading a narrow payload as wide panicked; it must return an error"),
 	}
 }
+
+/// `ZKProver` has its own serialization, and it rebuilds a verifier from the payload.
+///
+/// It previously called the defaulting `ZKVerifier::setup`, so it carried none of the guards on
+/// the verifier's own `deserialize` and silently restored the narrow security level — the same
+/// two defects fixed there, still reachable through the prover. Both now route through
+/// `ZKVerifier::from_untrusted_parts`, so the checks cannot drift apart.
+#[test]
+fn zk_prover_serialization_matches_the_verifier() {
+	use std::panic::AssertUnwindSafe;
+
+	use binius_utils::{DeserializeBytes, SerializeBytes};
+
+	let (cs, _) = sample_circuit();
+	let verifier = ZKVerifier::<GhashSq256b, Sha512HashSuite>::setup_with_security_bits(
+		cs,
+		LOG_INV_RATE,
+		SECURITY_BITS_WIDE,
+	)
+	.expect("wide zk verifier");
+	let prover =
+		ZKProver::<PackedGhashSq1x256b, Sha512HashSuite>::setup(&verifier).expect("zk prover");
+
+	let mut buf = Vec::new();
+	prover.serialize(&mut buf).expect("serialize");
+
+	// The level survives the round trip.
+	let restored = ZKProver::<PackedGhashSq1x256b, Sha512HashSuite>::deserialize(&buf[..])
+		.expect("deserialize");
+	assert_eq!(restored.security_bits(), SECURITY_BITS_WIDE);
+
+	// A crafted payload must error rather than panic.
+	let mut crafted = buf.clone();
+	let rate_at = find_rate_offset();
+	crafted[rate_at..rate_at + 4].fill(0);
+	let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+		ZKProver::<PackedGhashSq1x256b, Sha512HashSuite>::deserialize(&crafted[..])
+	}));
+	match outcome {
+		Ok(Ok(_)) => panic!("log_inv_rate=0 must not produce a prover"),
+		Ok(Err(_)) => {}
+		Err(_) => panic!("log_inv_rate=0 panicked; it must return an error"),
+	}
+}
+
+/// Locates the `log_inv_rate` field by re-serializing a verifier payload prefix.
+fn find_rate_offset() -> usize {
+	// The prover payload is [version: u32][constraint system][log_inv_rate: u32]
+	// [security_bits: u32][key collection]. Rather than parse, rebuild the prefix and measure it.
+	let (cs, _) = sample_circuit();
+	let v = ZKVerifier::<GhashSq256b, Sha512HashSuite>::setup_with_security_bits(
+		cs,
+		LOG_INV_RATE,
+		SECURITY_BITS_WIDE,
+	)
+	.expect("setup");
+	let mut probe = Vec::new();
+	use binius_utils::SerializeBytes;
+	v.serialize(&mut probe).expect("serialize");
+	// The verifier payload is the same prefix shape, so log_inv_rate sits 8 bytes from its end.
+	probe.len() - 8
+}
+
+/// An out-of-range inverse rate must be rejected, not reach a release-mode assert.
+///
+/// `BaseFoldVerifierCompiler::new` adds `log_inv_rate` to the longest oracle message and hands
+/// the total to `BinarySubspace::with_dim`, whose `assert!(dim <= F::DEGREE)` fires in release.
+/// `usize` serializes as four bytes, so a payload can carry values far beyond any real rate.
+#[test]
+fn out_of_range_log_inv_rate_is_rejected() {
+	use binius_core::constraint_system::ConstraintSystem;
+
+	let (cs, _) = sample_circuit();
+	for rate in [200usize, 1 << 31, u32::MAX as usize] {
+		let r = ZKVerifier::<B128, StdHashSuite>::from_untrusted_parts(
+			ConstraintSystem::clone(&cs),
+			rate,
+			SECURITY_BITS,
+		);
+		assert!(r.is_err(), "log_inv_rate={rate} must be rejected for B128 (degree 128)");
+	}
+	// A legitimate rate still works.
+	assert!(
+		ZKVerifier::<B128, StdHashSuite>::from_untrusted_parts(cs, LOG_INV_RATE, SECURITY_BITS)
+			.is_ok()
+	);
+}

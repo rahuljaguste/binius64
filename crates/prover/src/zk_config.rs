@@ -51,6 +51,12 @@ where
 	/// so blocks freed by one `prove` call are reused by the next. The inner IOP proof and the
 	/// outer wrapper proof share it, since they run sequentially.
 	pool: BufferPool,
+	/// The FRI query-phase target the paired verifier was built for.
+	///
+	/// Mirrors `ZKVerifier::security_bits`; carried so serialization can round-trip it. Without
+	/// it this type's `deserialize` rebuilds the verifier at the default level regardless of how
+	/// the prover was configured.
+	security_bits: usize,
 	/// The prover creates its Merkle transcript channels with the hash suite `H`.
 	_hash_marker: PhantomData<H>,
 }
@@ -114,8 +120,14 @@ where
 			outer_layout,
 			basefold_compiler,
 			pool: BufferPool::new(),
+			security_bits: zk_verifier.security_bits(),
 			_hash_marker: PhantomData,
 		})
+	}
+
+	/// Returns the FRI query-phase target the paired verifier was built for.
+	pub const fn security_bits(&self) -> usize {
+		self.security_bits
 	}
 
 	/// Returns a reference to the inner IOP prover.
@@ -226,7 +238,8 @@ where
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
 	fn serialize(&self, mut write_buf: impl BufMut) -> Result<(), SerializationError> {
-		const VERSION: u32 = 1;
+		// Bumped to 2 alongside `ZKVerifier`'s, when `security_bits` joined both payloads.
+		const VERSION: u32 = 2;
 		VERSION.serialize(&mut write_buf)?;
 		self.inner_iop_verifier
 			.constraint_system()
@@ -236,6 +249,7 @@ where
 			.rs_code()
 			.log_inv_rate()
 			.serialize(&mut write_buf)?;
+		self.security_bits.serialize(&mut write_buf)?;
 		self.inner_iop_prover.key_collection().serialize(write_buf)
 	}
 }
@@ -250,7 +264,7 @@ where
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
 	fn deserialize(mut read_buf: impl Buf) -> Result<Self, SerializationError> {
-		const VERSION: u32 = 1;
+		const VERSION: u32 = 2;
 		let version = u32::deserialize(&mut read_buf)?;
 		if version != VERSION {
 			return Err(SerializationError::InvalidConstruction {
@@ -259,9 +273,12 @@ where
 		}
 		let constraint_system = ConstraintSystem::deserialize(&mut read_buf)?;
 		let log_inv_rate = usize::deserialize(&mut read_buf)?;
+		let security_bits = usize::deserialize(&mut read_buf)?;
 		let key_collection = KeyCollection::deserialize(&mut read_buf)?;
-		let zk_verifier = ZKVerifier::setup(constraint_system, log_inv_rate)
-			.map_err(|_| SerializationError::InvalidConstruction { name: "ZKProver" })?;
+		// Route through the shared validator rather than `setup`: these parameters came off the
+		// wire, and `setup` both asserts on them and defaults the security level.
+		let zk_verifier =
+			ZKVerifier::from_untrusted_parts(constraint_system, log_inv_rate, security_bits)?;
 		Self::setup_with_key_collection(&zk_verifier, key_collection)
 			.map_err(|_| SerializationError::InvalidConstruction { name: "ZKProver" })
 	}

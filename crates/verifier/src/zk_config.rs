@@ -91,8 +91,10 @@ where
 
 		constraint_system.validate()?;
 
-		// The validated layout guarantees a power-of-two public segment of at least one full
-		// element.
+		// A precondition on the caller, not something `validate` establishes: it only guarantees
+		// `MIN_WORDS_PER_SEGMENT` (2) words, which is a full 128-bit element but half a 256-bit
+		// one. Callers that got their constraint system over the wire must check this themselves
+		// — see [`Self::from_untrusted_parts`].
 		let log_public_words = constraint_system.log_public_words();
 		assert!(log_public_words >= log_words_per_elem::<F>());
 
@@ -165,6 +167,60 @@ where
 	/// Returns the FRI query-phase target this verifier was built for.
 	pub const fn security_bits(&self) -> usize {
 		self.security_bits
+	}
+
+	/// Rebuilds a verifier from parameters that arrived over the wire.
+	///
+	/// [`Self::setup_with_security_bits`] treats its inputs as setup preconditions and asserts on
+	/// them. That is right for a caller choosing its own parameters and wrong for bytes an
+	/// attacker controls, where every such assert is a panic. This validates the preconditions
+	/// that path can reach and returns an error instead.
+	///
+	/// Every `DeserializeBytes` impl that rebuilds a verifier must route through here — this
+	/// type's and [`ZKProver`](binius_prover::zk_config::ZKProver)'s — so the two cannot drift
+	/// apart.
+	pub fn from_untrusted_parts(
+		constraint_system: ConstraintSystem,
+		log_inv_rate: usize,
+		security_bits: usize,
+	) -> Result<Self, SerializationError> {
+		// Zero on either yields a verifier with no FRI query phase at all;
+		// `calculate_n_test_queries` asserts against exactly that.
+		if log_inv_rate == 0 {
+			return Err(SerializationError::InvalidConstruction {
+				name: "ZKVerifier::log_inv_rate",
+			});
+		}
+		if security_bits == 0 {
+			return Err(SerializationError::InvalidConstruction {
+				name: "ZKVerifier::security_bits",
+			});
+		}
+		// `BaseFoldVerifierCompiler::new` adds `log_inv_rate` to the longest oracle message and
+		// hands the total to `BinarySubspace::with_dim`, which asserts it is at most `F::DEGREE`.
+		// That is a plain assert, so it fires in release too. Rejecting a rate that on its own
+		// reaches the degree also covers `log_inv_rate >= 2^31`, where the `as i32` cast in
+		// `calculate_n_test_queries` overflows on negation.
+		//
+		// This is necessary, not sufficient: a mid-range rate plus a long message can still reach
+		// the assert. Closing that needs the compiler to return a `Result` rather than assert.
+		if log_inv_rate >= <F as ExtensionField<B1>>::DEGREE {
+			return Err(SerializationError::InvalidConstruction {
+				name: "ZKVerifier::log_inv_rate",
+			});
+		}
+		// `ConstraintSystem::validate` only guarantees a public segment of `MIN_WORDS_PER_SEGMENT`
+		// (2) words, which is short of the four a 256-bit element needs. The payload encodes
+		// neither `F` nor `H`, so a constraint system written by a narrow configuration can be
+		// read back as a wide one and reach the assert in `setup_with_security_bits`.
+		if constraint_system.log_public_words() < log_words_per_elem::<F>() {
+			return Err(SerializationError::InvalidConstruction {
+				name: "ZKVerifier::log_public_words",
+			});
+		}
+
+		Self::setup_with_security_bits(constraint_system, log_inv_rate, security_bits)
+			.map_err(|_| SerializationError::InvalidConstruction { name: "ZKVerifier" })
 	}
 
 	/// Returns a reference to the inner IOP verifier.
@@ -323,32 +379,7 @@ where
 		let log_inv_rate = usize::deserialize(&mut read_buf)?;
 		let security_bits = usize::deserialize(&mut read_buf)?;
 
-		// Everything above came off the wire, so this is the trust boundary.
-		// `setup_with_security_bits` treats its inputs as setup preconditions and asserts on
-		// them, which would turn a crafted payload into a panic; each assert it can reach needs a
-		// returned error here instead.
-		if log_inv_rate == 0 {
-			return Err(SerializationError::InvalidConstruction {
-				name: "ZKVerifier::log_inv_rate",
-			});
-		}
-		if security_bits == 0 {
-			return Err(SerializationError::InvalidConstruction {
-				name: "ZKVerifier::security_bits",
-			});
-		}
-		// `ConstraintSystem::validate` only guarantees a public segment of `MIN_WORDS_PER_SEGMENT`
-		// (2) words, which is short of the four a 256-bit element needs. The payload encodes
-		// neither `F` nor `H`, so a constraint system written by a narrow configuration can be
-		// read back as a wide one and reach the assert in `setup_with_security_bits`.
-		if constraint_system.log_public_words() < log_words_per_elem::<F>() {
-			return Err(SerializationError::InvalidConstruction {
-				name: "ZKVerifier::log_public_words",
-			});
-		}
-
-		Self::setup_with_security_bits(constraint_system, log_inv_rate, security_bits)
-			.map_err(|_| SerializationError::InvalidConstruction { name: "ZKVerifier" })
+		Self::from_untrusted_parts(constraint_system, log_inv_rate, security_bits)
 	}
 }
 
