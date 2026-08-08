@@ -53,6 +53,12 @@ pub struct ZKVerifier<F: BinaryField, H: HashSuite> {
 	outer_iop_verifier: IronSpartanIOPVerifier<F>,
 	outer_layout: Arc<WitnessLayout<F>>,
 	basefold_compiler: BaseFoldVerifierCompiler<F>,
+	/// The FRI query-phase target this verifier was built for.
+	///
+	/// Retained because it cannot be recovered from the derived state: `n_test_queries` is a
+	/// ceiling, so several budgets map to the same count. Serialization carries it so a
+	/// round-trip cannot silently restore a different security level.
+	security_bits: usize,
 	/// The verifier creates its Merkle transcript channels with the hash suite `H`.
 	_hash_marker: PhantomData<H>,
 }
@@ -151,8 +157,14 @@ where
 			outer_iop_verifier,
 			outer_layout,
 			basefold_compiler,
+			security_bits,
 			_hash_marker: PhantomData,
 		})
+	}
+
+	/// Returns the FRI query-phase target this verifier was built for.
+	pub const fn security_bits(&self) -> usize {
+		self.security_bits
 	}
 
 	/// Returns a reference to the inner IOP verifier.
@@ -280,10 +292,13 @@ where
 	Output<H::LeafHash>: DeserializeBytes,
 {
 	fn serialize(&self, mut write_buf: impl BufMut) -> Result<(), SerializationError> {
-		const VERSION: u32 = 1;
+		const VERSION: u32 = 2;
 		VERSION.serialize(&mut write_buf)?;
 		self.constraint_system().serialize(&mut write_buf)?;
-		self.log_inv_rate().serialize(write_buf)
+		self.log_inv_rate().serialize(&mut write_buf)?;
+		// Version 1 omitted this, so deserializing restored whatever `setup` defaulted to
+		// regardless of the level the verifier was built with.
+		self.security_bits().serialize(write_buf)
 	}
 }
 
@@ -294,7 +309,10 @@ where
 	Output<H::LeafHash>: DeserializeBytes,
 {
 	fn deserialize(mut read_buf: impl Buf) -> Result<Self, SerializationError> {
-		const VERSION: u32 = 1;
+		// Bumped to 2 when `security_bits` joined the payload. Version 1 is rejected rather than
+		// read with a defaulted level: silently restoring a different security level is the
+		// failure this version exists to prevent.
+		const VERSION: u32 = 2;
 		let version = u32::deserialize(&mut read_buf)?;
 		if version != VERSION {
 			return Err(SerializationError::InvalidConstruction {
@@ -303,7 +321,8 @@ where
 		}
 		let constraint_system = ConstraintSystem::deserialize(&mut read_buf)?;
 		let log_inv_rate = usize::deserialize(&mut read_buf)?;
-		Self::setup(constraint_system, log_inv_rate)
+		let security_bits = usize::deserialize(&mut read_buf)?;
+		Self::setup_with_security_bits(constraint_system, log_inv_rate, security_bits)
 			.map_err(|_| SerializationError::InvalidConstruction { name: "ZKVerifier" })
 	}
 }

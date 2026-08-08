@@ -310,3 +310,49 @@ fn log_witness_elems_follows_the_challenge_field() {
 	assert_eq!(narrow.log_witness_elems(), narrow.log_witness_words() - 1);
 	assert_eq!(wide.log_witness_elems(), wide.log_witness_words() - 2);
 }
+
+/// Serializing a ZK verifier must preserve the security level it was built with.
+///
+/// Version 1 of the format carried only the constraint system and the inverse rate, and
+/// `deserialize` called the defaulting `setup`. A verifier built at `SECURITY_BITS_WIDE` came
+/// back at `SECURITY_BITS`: a silent downgrade from 617 FRI queries to 232, with nothing in the
+/// type or the API to signal it. The round-trip is the only place this shows up, so no
+/// prove/verify test covered it.
+#[test]
+fn zk_verifier_serialization_preserves_the_security_level() {
+	use binius_utils::{DeserializeBytes, SerializeBytes};
+
+	let (cs, _) = sample_circuit();
+	let wide = ZKVerifier::<GhashSq256b, Sha512HashSuite>::setup_with_security_bits(
+		cs,
+		LOG_INV_RATE,
+		SECURITY_BITS_WIDE,
+	)
+	.expect("wide zk setup");
+
+	let mut buf = Vec::new();
+	wide.serialize(&mut buf).expect("serialize");
+	let restored =
+		ZKVerifier::<GhashSq256b, Sha512HashSuite>::deserialize(&buf[..]).expect("deserialize");
+
+	assert_eq!(restored.security_bits(), SECURITY_BITS_WIDE);
+	assert_eq!(restored.log_inv_rate(), wide.log_inv_rate());
+
+	// The query count is what the level actually buys, so check the derived state too rather
+	// than just the field that was round-tripped.
+	let queries = |v: &ZKVerifier<GhashSq256b, Sha512HashSuite>| {
+		v.basefold_compiler().fri_params().n_test_queries()
+	};
+	assert_eq!(queries(&restored), queries(&wide));
+
+	// And confirm the wide budget is genuinely distinguishable from the narrow one, so the
+	// assertions above could actually fail.
+	let (cs2, _) = sample_circuit();
+	let narrow = ZKVerifier::<GhashSq256b, Sha512HashSuite>::setup_with_security_bits(
+		cs2,
+		LOG_INV_RATE,
+		SECURITY_BITS,
+	)
+	.expect("narrow-budget setup");
+	assert_ne!(queries(&narrow), queries(&wide));
+}
