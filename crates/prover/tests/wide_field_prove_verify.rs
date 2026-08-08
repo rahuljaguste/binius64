@@ -289,6 +289,18 @@ fn malformed_proofs_are_rejected() {
 #[test]
 fn log_witness_elems_follows_the_challenge_field() {
 	let (narrow_cs, _) = sample_circuit();
+	// The wide reject side, not just the accept side: 256 is admitted, 257 is not.
+	let (over_cs, _) = sample_circuit();
+	assert!(
+		ZKVerifier::<GhashSq256b, Sha512HashSuite>::from_untrusted_parts(
+			over_cs,
+			LOG_INV_RATE,
+			SECURITY_BITS_WIDE + 1,
+		)
+		.is_err(),
+		"one past the wide ceiling must be rejected"
+	);
+
 	let (wide_cs, _) = sample_circuit();
 
 	let narrow = Verifier::<B128, StdHashSuite>::setup_with_security_bits(
@@ -507,18 +519,44 @@ fn find_rate_offset() -> usize {
 /// the total to `BinarySubspace::with_dim`, whose `assert!(dim <= F::DEGREE)` fires in release.
 /// `usize` serializes as four bytes, so a payload can carry values far beyond any real rate.
 #[test]
-fn out_of_range_log_inv_rate_is_rejected() {
+fn out_of_range_parameters_are_rejected() {
 	use binius_core::constraint_system::ConstraintSystem;
 
 	let (cs, _) = sample_circuit();
-	for rate in [200usize, 1 << 31, u32::MAX as usize] {
+
+	// The band that matters. An earlier bound of `>= F::DEGREE` let all of these through, and
+	// each fails a different way: 120/127 hit `BinarySubspace::with_dim`, 64 hits the Merkle
+	// scheme's layer-depth assert, and 100 overflows a shift that release wraps -- building a
+	// verifier whose FRI parameters do not match the security it reports. A test that only
+	// covered values above the degree passed while the whole band was open.
+	for rate in [
+		17usize,
+		32,
+		64,
+		100,
+		120,
+		127,
+		200,
+		1 << 31,
+		u32::MAX as usize,
+	] {
 		let r = ZKVerifier::<B128, StdHashSuite>::from_untrusted_parts(
 			ConstraintSystem::clone(&cs),
 			rate,
 			SECURITY_BITS,
 		);
-		assert!(r.is_err(), "log_inv_rate={rate} must be rejected for B128 (degree 128)");
+		assert!(r.is_err(), "log_inv_rate={rate} must be rejected");
 	}
+	// The ceiling itself is accepted, so the bound is inclusive as documented.
+	assert!(
+		ZKVerifier::<B128, StdHashSuite>::from_untrusted_parts(
+			ConstraintSystem::clone(&cs),
+			ZKVerifier::<B128, StdHashSuite>::MAX_UNTRUSTED_LOG_INV_RATE,
+			SECURITY_BITS,
+		)
+		.is_ok(),
+		"the documented ceiling must be admitted"
+	);
 	// `security_bits` is bounded above too: the query count scales with it, and the prover turns
 	// each query into a blinding wire, so an unchecked four-byte field buys billions of them.
 	for bits in [129usize, 100_000, u32::MAX as usize] {

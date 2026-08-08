@@ -424,9 +424,11 @@ where
 	) -> Result<Self, Error> {
 		constraint_system.validate()?;
 
-		// The validated layout guarantees a power-of-two public segment of at least one full
-		// element. The threshold follows the challenge field's width: a 256-bit element needs
-		// four words where a 128-bit one needs two.
+		// A precondition on the caller, not something `validate` establishes: it only guarantees
+		// `MIN_WORDS_PER_SEGMENT` (2) words, which is a full 128-bit element but half a 256-bit
+		// one. Unlike `ZKVerifier` this type has no `DeserializeBytes` impl, so its parameters
+		// never arrive over the wire and an assert is the right tool. Were one added, it would
+		// need the boundary check that `ZKVerifier::from_untrusted_parts` performs.
 		let log_public_words = constraint_system.log_public_words();
 		assert!(log_public_words >= log_words_per_elem::<F>());
 

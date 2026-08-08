@@ -169,12 +169,23 @@ where
 		self.security_bits
 	}
 
+	/// The largest `log_inv_rate` [`Self::from_untrusted_parts`] will accept.
+	///
+	/// A boundary policy rather than a protocol limit — see the reasoning at the check itself.
+	/// Real configurations use 1 or 2.
+	pub const MAX_UNTRUSTED_LOG_INV_RATE: usize = 16;
+
 	/// Rebuilds a verifier from parameters that arrived over the wire.
 	///
 	/// [`Self::setup_with_security_bits`] treats its inputs as setup preconditions and asserts on
 	/// them. That is right for a caller choosing its own parameters and wrong for bytes an
-	/// attacker controls, where every such assert is a panic. This validates the preconditions
-	/// that path can reach and returns an error instead.
+	/// attacker controls, where every such assert is a panic. This rejects the parameter ranges
+	/// that reach those asserts and returns an error instead.
+	///
+	/// The bounds here are deliberately far tighter than what setup could technically accept.
+	/// They are policy limits at a trust boundary, not statements about what the protocol
+	/// supports: a caller constructing its own parameters goes through
+	/// [`Self::setup_with_security_bits`] and is not restricted by them.
 	///
 	/// Every `DeserializeBytes` impl that rebuilds a verifier must route through here — this
 	/// type's and [`ZKProver`](binius_prover::zk_config::ZKProver)'s — so the two cannot drift
@@ -201,15 +212,30 @@ where
 				name: "ZKVerifier::security_bits",
 			});
 		}
-		// `BaseFoldVerifierCompiler::new` adds `log_inv_rate` to the longest oracle message and
-		// hands the total to `BinarySubspace::with_dim`, which asserts it is at most `F::DEGREE`.
-		// That is a plain assert, so it fires in release too. Rejecting a rate that on its own
-		// reaches the degree also covers `log_inv_rate >= 2^31`, where the `as i32` cast in
-		// `calculate_n_test_queries` overflows on negation.
+		// `log_inv_rate` is not bounded by the field degree, which is the mistake an earlier
+		// version of this check made. `BaseFoldVerifierCompiler::new` forms
+		// `max_log_code_len = longest_oracle_message + log_inv_rate` and hands *that* to
+		// `BinarySubspace::with_dim`, so a rate comfortably below `F::DEGREE` still overflows once
+		// the message length is added. Three distinct failures sit in that band, all reachable
+		// from a payload and all confirmed by test at `B128`:
 		//
-		// This is necessary, not sufficient: a mid-range rate plus a long message can still reach
-		// the assert. Closing that needs the compiler to return a `Result` rather than assert.
-		if log_inv_rate >= <F as ExtensionField<B1>>::DEGREE {
+		// - rate 120-127: `assert!(dim <= F::DEGREE)` in `BinarySubspace::with_dim`
+		// - rate 64: `assert!(layer_depth <= log_len)` in the Merkle scheme
+		// - rate 100: no panic in release at all — the `F::BYTE_SIZE << log_code_len` shift in
+		//   `fri::common` overflows `usize`, release wraps it, and a verifier is built whose FRI
+		//   parameters do not match the security it reports. Debug catches this one; release does
+		//   not, which makes it the worst of the three.
+		//
+		// Bound the rate itself instead. Real configurations use 1 or 2; the examples never
+		// exceed 2. Sixteen is 65536x redundancy, already far past anything a prover would pay
+		// for, and it keeps `longest_oracle_message + log_inv_rate` well inside `F::DEGREE` for
+		// any constraint system that passes `MAX_WORDS_PER_SEGMENT`. Rejecting above it also
+		// covers `log_inv_rate >= 2^31`, where the `as i32` cast in `calculate_n_test_queries`
+		// overflows on negation.
+		//
+		// This is a boundary policy, not a protocol limit. `setup_with_security_bits` still
+		// accepts any rate; a caller that genuinely wants a larger one is not going through here.
+		if log_inv_rate > Self::MAX_UNTRUSTED_LOG_INV_RATE {
 			return Err(SerializationError::InvalidConstruction {
 				name: "ZKVerifier::log_inv_rate",
 			});
