@@ -191,7 +191,12 @@ where
 				name: "ZKVerifier::log_inv_rate",
 			});
 		}
-		if security_bits == 0 {
+		// Bounded above as well as below. The query count scales linearly with the target, and
+		// `ZKProver` turns it into one blinding wire per query, so a four-byte field left
+		// unchecked buys an allocation of billions of wires. `F::DEGREE` is the natural ceiling:
+		// the field-based soundness terms cap the achievable level at the field width anyway, and
+		// it admits `SECURITY_BITS_WIDE` (256) exactly.
+		if security_bits == 0 || security_bits > <F as ExtensionField<B1>>::DEGREE {
 			return Err(SerializationError::InvalidConstruction {
 				name: "ZKVerifier::security_bits",
 			});

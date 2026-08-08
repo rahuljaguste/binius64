@@ -519,9 +519,34 @@ fn out_of_range_log_inv_rate_is_rejected() {
 		);
 		assert!(r.is_err(), "log_inv_rate={rate} must be rejected for B128 (degree 128)");
 	}
-	// A legitimate rate still works.
+	// `security_bits` is bounded above too: the query count scales with it, and the prover turns
+	// each query into a blinding wire, so an unchecked four-byte field buys billions of them.
+	for bits in [129usize, 100_000, u32::MAX as usize] {
+		let r = ZKVerifier::<B128, StdHashSuite>::from_untrusted_parts(
+			ConstraintSystem::clone(&cs),
+			LOG_INV_RATE,
+			bits,
+		);
+		assert!(r.is_err(), "security_bits={bits} must be rejected for B128 (degree 128)");
+	}
+
+	// Legitimate parameters still work, at the ceiling as well as below it.
 	assert!(
-		ZKVerifier::<B128, StdHashSuite>::from_untrusted_parts(cs, LOG_INV_RATE, SECURITY_BITS)
-			.is_ok()
+		ZKVerifier::<B128, StdHashSuite>::from_untrusted_parts(
+			ConstraintSystem::clone(&cs),
+			LOG_INV_RATE,
+			SECURITY_BITS
+		)
+		.is_ok()
+	);
+	let (wide_cs, _) = sample_circuit();
+	assert!(
+		ZKVerifier::<GhashSq256b, Sha512HashSuite>::from_untrusted_parts(
+			wide_cs,
+			LOG_INV_RATE,
+			SECURITY_BITS_WIDE
+		)
+		.is_ok(),
+		"the wide budget sits exactly at the ceiling and must be admitted"
 	);
 }
