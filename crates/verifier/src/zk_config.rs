@@ -322,6 +322,31 @@ where
 		let constraint_system = ConstraintSystem::deserialize(&mut read_buf)?;
 		let log_inv_rate = usize::deserialize(&mut read_buf)?;
 		let security_bits = usize::deserialize(&mut read_buf)?;
+
+		// Everything above came off the wire, so this is the trust boundary.
+		// `setup_with_security_bits` treats its inputs as setup preconditions and asserts on
+		// them, which would turn a crafted payload into a panic; each assert it can reach needs a
+		// returned error here instead.
+		if log_inv_rate == 0 {
+			return Err(SerializationError::InvalidConstruction {
+				name: "ZKVerifier::log_inv_rate",
+			});
+		}
+		if security_bits == 0 {
+			return Err(SerializationError::InvalidConstruction {
+				name: "ZKVerifier::security_bits",
+			});
+		}
+		// `ConstraintSystem::validate` only guarantees a public segment of `MIN_WORDS_PER_SEGMENT`
+		// (2) words, which is short of the four a 256-bit element needs. The payload encodes
+		// neither `F` nor `H`, so a constraint system written by a narrow configuration can be
+		// read back as a wide one and reach the assert in `setup_with_security_bits`.
+		if constraint_system.log_public_words() < log_words_per_elem::<F>() {
+			return Err(SerializationError::InvalidConstruction {
+				name: "ZKVerifier::log_public_words",
+			});
+		}
+
 		Self::setup_with_security_bits(constraint_system, log_inv_rate, security_bits)
 			.map_err(|_| SerializationError::InvalidConstruction { name: "ZKVerifier" })
 	}

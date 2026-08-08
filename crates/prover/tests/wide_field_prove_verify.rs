@@ -356,3 +356,85 @@ fn zk_verifier_serialization_preserves_the_security_level() {
 	.expect("narrow-budget setup");
 	assert_ne!(queries(&narrow), queries(&wide));
 }
+
+/// A crafted verifier payload must be rejected, not panic.
+///
+/// `deserialize` reads `log_inv_rate` and `security_bits` off the wire and hands them to
+/// `setup_with_security_bits`, which treats them as setup preconditions and asserts they are
+/// non-zero — zero would otherwise yield a verifier with no FRI query phase at all. That makes
+/// the deserialization path the trust boundary: without an explicit check, a payload with either
+/// field zeroed turns into a panic rather than a `SerializationError`.
+#[test]
+fn crafted_verifier_payload_is_rejected_not_panicked() {
+	use std::panic::AssertUnwindSafe;
+
+	use binius_utils::{DeserializeBytes, SerializeBytes};
+
+	let (cs, _) = sample_circuit();
+	let verifier =
+		ZKVerifier::<B128, StdHashSuite>::setup_with_security_bits(cs, LOG_INV_RATE, SECURITY_BITS)
+			.expect("setup");
+	let mut buf = Vec::new();
+	verifier.serialize(&mut buf).expect("serialize");
+	let n = buf.len();
+
+	// `usize` serializes as four bytes, so the tail is [log_inv_rate: u32][security_bits: u32].
+	for (field, range) in [("log_inv_rate", n - 8..n - 4), ("security_bits", n - 4..n)] {
+		let mut crafted = buf.clone();
+		crafted[range].fill(0);
+
+		let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+			ZKVerifier::<B128, StdHashSuite>::deserialize(&crafted[..])
+		}));
+		match outcome {
+			Ok(Ok(_)) => panic!("{field}=0 must not produce a verifier"),
+			Ok(Err(_)) => {}
+			Err(_) => panic!("{field}=0 panicked; it must return an error"),
+		}
+	}
+}
+
+/// A verifier payload written by one configuration must not panic when read as another.
+///
+/// The payload carries the constraint system, the inverse rate and the security level — but not
+/// `F` or `H`, which are the reader's compile-time choice. So bytes written by the narrow
+/// configuration can be handed to the wide one. `ConstraintSystem::validate` only guarantees a
+/// public segment of `MIN_WORDS_PER_SEGMENT` (2) words, which is short of the four a 256-bit
+/// element needs, so such a payload reaches the public-segment assert in setup.
+#[test]
+fn narrow_payload_read_as_wide_is_rejected_not_panicked() {
+	use std::panic::AssertUnwindSafe;
+
+	use binius_utils::{DeserializeBytes, SerializeBytes};
+
+	// The smallest public segment `validate()` permits: two words.
+	let circuit = CircuitBuilder::new();
+	let a = circuit.add_inout();
+	let b = circuit.add_witness();
+	circuit.assert_eq("id", a, b);
+	let built = circuit.build();
+	let mut w = built.new_witness_filler();
+	w[a] = Word(0x1234);
+	w[b] = Word(0x1234);
+	built.populate_wire_witness(&mut w).expect("populate");
+	let tiny_cs = built.constraint_system().clone();
+	assert_eq!(tiny_cs.log_public_words(), 1, "the premise: one below what 256-bit needs");
+
+	let narrow = ZKVerifier::<B128, StdHashSuite>::setup_with_security_bits(
+		tiny_cs,
+		LOG_INV_RATE,
+		SECURITY_BITS,
+	)
+	.expect("narrow setup accepts a two-word public segment");
+	let mut buf = Vec::new();
+	narrow.serialize(&mut buf).expect("serialize");
+
+	let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+		ZKVerifier::<GhashSq256b, Sha512HashSuite>::deserialize(&buf[..])
+	}));
+	match outcome {
+		Ok(Ok(_)) => panic!("a two-word public segment must not build a wide verifier"),
+		Ok(Err(_)) => {}
+		Err(_) => panic!("reading a narrow payload as wide panicked; it must return an error"),
+	}
+}
