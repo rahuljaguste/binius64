@@ -576,8 +576,21 @@ pub const SECURITY_BITS_WIDE: usize = 256;
 /// sets the proximity parameter for FRI to the code's unique decoding radius. See [DP24],
 /// Section 5.2, for concrete soundness analysis.
 ///
+/// # Preconditions
+///
+/// Both arguments must be non-zero. Either zero silently yields **zero queries**, which is a
+/// verifier whose query phase binds nothing: no consistency check ties the earlier commitments to
+/// the terminal codeword.
+///
+/// `log_inv_rate = 0` is the subtle one. It makes the code rate 1, so `per_query_err` is exactly
+/// 1 and `-log2(1)` is *negative* zero; the division gives `-inf` and the cast saturates to 0
+/// rather than overflowing. These are setup parameters rather than proof data, so per the
+/// error-handling policy in `CONTRIBUTING.md` they are asserted rather than returned as errors.
+///
 /// [DP24]: <https://eprint.iacr.org/2024/504>
 pub fn calculate_n_test_queries(security_bits: usize, log_inv_rate: usize) -> usize {
+	assert!(security_bits > 0, "security_bits must be non-zero; 0 yields no FRI queries");
+	assert!(log_inv_rate > 0, "log_inv_rate must be non-zero; a rate-1 code yields no FRI queries");
 	let rate = 2.0f64.powi(-(log_inv_rate as i32));
 	let per_query_err = 0.5 * (1f64 + rate);
 	(security_bits as f64 / -per_query_err.log2()).ceil() as usize
@@ -873,6 +886,21 @@ mod tests {
 
 		let n_test_queries = calculate_n_test_queries(security_bits, 2);
 		assert_eq!(n_test_queries, 142);
+	}
+
+	/// A rate-1 code makes `per_query_err` exactly 1, so `-log2` is negative zero and the
+	/// division saturates to zero queries rather than overflowing. Without the guard this
+	/// returns a verifier that never checks a single query.
+	#[test]
+	#[should_panic(expected = "log_inv_rate must be non-zero")]
+	fn zero_log_inv_rate_is_rejected() {
+		calculate_n_test_queries(SECURITY_BITS, 0);
+	}
+
+	#[test]
+	#[should_panic(expected = "security_bits must be non-zero")]
+	fn zero_security_bits_is_rejected() {
+		calculate_n_test_queries(0, 1);
 	}
 
 	#[test]
