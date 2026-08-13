@@ -560,6 +560,28 @@ fn test_zk_prove_verify_serialized() {
 	prove_verify_zk_serialized(cs, &witness);
 }
 
+/// A `ZKVerifier` payload declaring `log_inv_rate = 0` must be rejected at deserialization.
+///
+/// At rate 1 the per-query error is exactly 1, so `-log2(1)` is negative zero, the query-count
+/// division gives `-inf`, and the `as usize` cast saturates to 0 rather than overflowing. The
+/// resulting verifier runs no query phase at all: nothing ties the earlier commitments to the
+/// terminal codeword. `log_inv_rate` is read straight off an untrusted buffer, so this is a
+/// reachable configuration, not a hypothetical one.
+#[test]
+fn zk_verifier_deserialize_rejects_a_zero_log_inv_rate() {
+	let (cs, _) = sha256_preimage_circuit();
+
+	// Built field by field in the order `ZKVerifier::serialize` writes them, so the payload is
+	// well-formed everywhere except the rate. Tampering a real serialization would work too, but
+	// this pins which field is under test.
+	let mut bytes = Vec::new();
+	1u32.serialize(&mut bytes).unwrap();
+	cs.serialize(&mut bytes).unwrap();
+	0usize.serialize(&mut bytes).unwrap();
+
+	assert!(ZKVerifier::<StdHashSuite>::deserialize(bytes.as_slice()).is_err());
+}
+
 /// Produces a ZK signature-of-knowledge proof over `sign_message`, then verifies it against
 /// `verify_message`. Returns whether verification (including transcript finalization) succeeded.
 ///

@@ -67,6 +67,10 @@ where
 	pub fn setup(constraint_system: ConstraintSystem, log_inv_rate: usize) -> Result<Self, Error> {
 		let _setup_guard = tracing::debug_span!("Setup ZK verifier").entered();
 
+		if log_inv_rate == 0 {
+			return Err(Error::ZeroLogInvRate);
+		}
+
 		constraint_system.validate()?;
 
 		let log_public_words = constraint_system.log_public_words(InoutSegment::Public);
@@ -284,6 +288,12 @@ where
 /// Error type for ZK verification.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+	/// A rate-1 code makes the per-query error exactly 1, so the query count saturates to zero and
+	/// the verifier runs no query phase. Rejected here rather than asserted in
+	/// [`binius_iop::fri::calculate_n_test_queries`] because `log_inv_rate` reaches this
+	/// constructor straight off an untrusted buffer, where a panic would be a denial of service.
+	#[error("log_inv_rate must be non-zero; a rate-1 code yields no FRI test queries")]
+	ZeroLogInvRate,
 	#[error("inner verification error: {0}")]
 	InnerVerification(#[from] crate::error::Error),
 	#[error("outer verification error: {0}")]
