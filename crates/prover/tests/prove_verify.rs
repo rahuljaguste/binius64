@@ -726,3 +726,12 @@ fn test_plain_proof_rejects_message() {
 	// A plain proof of knowledge must not verify when a message is supplied.
 	assert!(!sign_verify(cs, &witness, None, Some(b"hello world")));
 }
+
+/// `Verifier::setup` returns a `Result`, so a rate of zero must come back as an error rather than
+/// tripping the precondition assert in `calculate_n_test_queries`. The ZK constructor already
+/// rejects it; without the same check here the two constructors disagree on how they fail.
+#[test]
+fn verifier_setup_rejects_a_zero_log_inv_rate() {
+	let (cs, _) = sha256_preimage_circuit();
+	assert!(Verifier::<StdHashSuite>::setup(cs, 0).is_err());
+}

@@ -231,6 +231,10 @@ where
 	///
 	/// See [`Verifier`] struct documentation for details.
 	pub fn setup(constraint_system: ConstraintSystem, log_inv_rate: usize) -> Result<Self, Error> {
+		if log_inv_rate == 0 {
+			return Err(Error::ZeroLogInvRate);
+		}
+
 		constraint_system.validate()?;
 
 		let log_public_words = constraint_system.log_public_words(InoutSegment::Public);

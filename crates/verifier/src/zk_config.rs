@@ -46,16 +46,30 @@ use crate::verify::{IOPVerifier, SECURITY_BITS};
 
 /// The largest `log_inv_rate` a *serialized* [`ZKVerifier`] may declare.
 ///
-/// [`BaseFoldVerifierCompiler::new`] forms `longest_oracle_message + log_inv_rate` and hands that
-/// to `BinarySubspace::with_dim`, so a rate well below the field degree still overflows once the
-/// message length is added. Left unchecked, a crafted payload reaches three distinct failures:
-/// a rate of 64 or above trips an assert; a rate around 100 overflows the `F::BYTE_SIZE <<
-/// log_code_len` shift, which debug catches but **release silently wraps**, yielding a verifier
-/// whose FRI parameters do not match the security it reports; and a rate of `2^31` or above
-/// overflows the `as i32` negation in [`binius_iop::fri::calculate_n_test_queries`].
+/// The rate is never used alone: it is added to the witness length to form `log_code_len`, and it
+/// is that sum which breaks things. Left unchecked, a crafted payload reaches three distinct
+/// failures, in ascending order of how quietly they fail:
 ///
-/// This is a boundary policy, not a protocol limit: it bounds what an untrusted payload may ask
-/// for, and [`ZKVerifier::setup`] still accepts any rate from a caller choosing its own
+/// - `log_code_len >= 64`: the `F::BYTE_SIZE << log_code_len` shift in `fri::common` has a shift
+///   amount at or past the word width — a panic in debug, a wrap in release.
+/// - `log_code_len` in `60..64`: the shift amount is legal, so *neither* profile complains, but
+///   `F::BYTE_SIZE` is `2^4` and the result overflows `usize` silently. Setup returns `Ok` with
+///   corrupt FRI parameters. This is the worst band: no diagnostic in any profile.
+/// - `log_inv_rate >= 2^31`: the `as i32` negation in
+///   [`binius_iop::fri::calculate_n_test_queries`] overflows.
+///
+/// So the quantity to stay under is 60, not `F::DEGREE`. What keeps the sum there on this path is
+/// that `usize` deserializes from four bytes (see `binius_utils::serialization`), capping the
+/// declared witness length at `2^32 - 1` and its log at 32. With the rate held at 16 the sum
+/// cannot exceed 48, which clears 60 by twelve bits.
+///
+/// **That margin depends on the serialized width of `usize`.** Widening it to eight bytes would
+/// let the witness length alone reach the overflow band, and this ceiling would no longer save it.
+/// The robust fix is to bound `log_code_len` where it is formed rather than bounding one summand
+/// here; this constant is the boundary check, not that.
+///
+/// Sixteen is otherwise a policy choice, not a protocol limit: it bounds what an untrusted payload
+/// may ask for, while [`ZKVerifier::setup`] still accepts any rate from a caller choosing its own
 /// parameters. Real configurations use 1 or 2 and the examples never exceed 2, so 16 — a 65536x
 /// redundancy — is already past anything a prover would pay for.
 pub const MAX_DESERIALIZED_LOG_INV_RATE: usize = 16;
