@@ -19,7 +19,10 @@ use binius_spartan_frontend::constraint_system::WitnessLayout;
 use binius_spartan_prover::wrapper::{ReplayChannel, ZKWrappedProverChannel};
 use binius_transcript::{ProverTranscript, fiat_shamir::Challenger};
 use binius_utils::{DeserializeBytes, SerializeBytes, serialization::SerializationError};
-use binius_verifier::{IOPVerifier, zk_config::ZKVerifier};
+use binius_verifier::{
+	IOPVerifier,
+	zk_config::{ZKVerifier, validate_deserialized_log_inv_rate},
+};
 use bytes::{Buf, BufMut};
 use digest::Output;
 use rand::CryptoRng;
@@ -254,6 +257,9 @@ where
 		}
 		let constraint_system = ConstraintSystem::deserialize(&mut read_buf)?;
 		let log_inv_rate = usize::deserialize(&mut read_buf)?;
+		// Before the key collection, which is the expensive read: a rate this side accepts sizes
+		// the prover state that `setup_with_key_collection` then materializes.
+		validate_deserialized_log_inv_rate(log_inv_rate, "ZKProver::log_inv_rate")?;
 		let key_collection = KeyCollection::deserialize(&mut read_buf)?;
 		let zk_verifier = ZKVerifier::setup(constraint_system, log_inv_rate)
 			.map_err(|_| SerializationError::InvalidConstruction { name: "ZKProver" })?;

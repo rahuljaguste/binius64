@@ -60,6 +60,25 @@ use crate::verify::{IOPVerifier, SECURITY_BITS};
 /// redundancy — is already past anything a prover would pay for.
 pub const MAX_DESERIALIZED_LOG_INV_RATE: usize = 16;
 
+/// Checks a `log_inv_rate` read from an untrusted payload against
+/// [`MAX_DESERIALIZED_LOG_INV_RATE`].
+///
+/// Shared rather than inlined because there are two trust boundaries onto this one parameter:
+/// [`ZKVerifier::deserialize`] and `ZKProver::deserialize`. The latter reads its own copy and calls
+/// [`ZKVerifier::setup`] directly, so it never passes through the former — guarding one alone
+/// leaves the other open. The prover is the more dangerous of the two, since it materializes state
+/// sized by the FRI parameters rather than merely computing them.
+pub const fn validate_deserialized_log_inv_rate(
+	log_inv_rate: usize,
+	name: &'static str,
+) -> Result<(), SerializationError> {
+	if 1 <= log_inv_rate && log_inv_rate <= MAX_DESERIALIZED_LOG_INV_RATE {
+		Ok(())
+	} else {
+		Err(SerializationError::InvalidConstruction { name })
+	}
+}
+
 /// Zero-knowledge verifier for Binius64 constraint systems.
 ///
 /// Wraps the Binius64 IOP verifier with a Spartan-based ZK wrapper. Call [`Self::setup`] with
@@ -296,11 +315,7 @@ where
 		}
 		let constraint_system = ConstraintSystem::deserialize(&mut read_buf)?;
 		let log_inv_rate = usize::deserialize(&mut read_buf)?;
-		if !(1..=MAX_DESERIALIZED_LOG_INV_RATE).contains(&log_inv_rate) {
-			return Err(SerializationError::InvalidConstruction {
-				name: "ZKVerifier::log_inv_rate",
-			});
-		}
+		validate_deserialized_log_inv_rate(log_inv_rate, "ZKVerifier::log_inv_rate")?;
 		Self::setup(constraint_system, log_inv_rate)
 			.map_err(|_| SerializationError::InvalidConstruction { name: "ZKVerifier" })
 	}

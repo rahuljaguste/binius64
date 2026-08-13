@@ -624,6 +624,43 @@ fn zk_verifier_deserialize_accepts_the_log_inv_rate_ceiling() {
 	assert!(ZKVerifier::<StdHashSuite>::deserialize(bytes.as_slice()).is_ok());
 }
 
+/// `ZKProver::deserialize` reads its own `log_inv_rate` and calls `ZKVerifier::setup` directly,
+/// never passing through `ZKVerifier::deserialize`. It is a second trust boundary onto the same
+/// parameter and must reject the same band, or bounding only the verifier leaves the hole open.
+#[test]
+fn zk_prover_deserialize_rejects_an_out_of_range_log_inv_rate() {
+	const LOG_INV_RATE: usize = 1;
+	let (cs, _) = sha256_preimage_circuit();
+
+	// The key collection is expensive to build and impossible to hand-write, so a real payload is
+	// serialized and its tail reused verbatim. Only the rate differs, which pins the field under
+	// test: a garbage tail would fail at `KeyCollection::deserialize` and pass for the wrong reason.
+	let zk_verifier = ZKVerifier::<StdHashSuite>::setup(cs.clone(), LOG_INV_RATE).unwrap();
+	let zk_prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk_verifier).unwrap();
+	let mut valid = Vec::new();
+	zk_prover.serialize(&mut valid).unwrap();
+
+	let mut prefix = Vec::new();
+	1u32.serialize(&mut prefix).unwrap();
+	cs.serialize(&mut prefix).unwrap();
+	LOG_INV_RATE.serialize(&mut prefix).unwrap();
+	assert_eq!(valid[..prefix.len()], prefix[..], "prover payload prefix is not as assumed");
+	let key_collection = &valid[prefix.len()..];
+
+	for log_inv_rate in [17usize, 64, 100, 120, 1 << 31] {
+		let mut bytes = Vec::new();
+		1u32.serialize(&mut bytes).unwrap();
+		cs.serialize(&mut bytes).unwrap();
+		log_inv_rate.serialize(&mut bytes).unwrap();
+		bytes.extend_from_slice(key_collection);
+
+		assert!(
+			ZKProver::<OptimalPackedB128, StdHashSuite>::deserialize(bytes.as_slice()).is_err(),
+			"log_inv_rate = {log_inv_rate} was accepted"
+		);
+	}
+}
+
 /// Produces a ZK signature-of-knowledge proof over `sign_message`, then verifies it against
 /// `verify_message`. Returns whether verification (including transcript finalization) succeeded.
 ///
