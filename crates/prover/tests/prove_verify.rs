@@ -17,7 +17,11 @@ use binius_hash::StdHashSuite;
 use binius_prover::{Prover, zk_config::ZKProver};
 use binius_transcript::ProverTranscript;
 use binius_utils::{DeserializeBytes, SerializeBytes};
-use binius_verifier::{Verifier, config::StdChallenger, zk_config::ZKVerifier};
+use binius_verifier::{
+	Verifier,
+	config::StdChallenger,
+	zk_config::{MAX_DESERIALIZED_LOG_INV_RATE, ZKVerifier},
+};
 use rand::{SeedableRng, rngs::StdRng};
 
 fn prove_verify(cs: ConstraintSystem, witness: &ValueVec) {
@@ -580,6 +584,44 @@ fn zk_verifier_deserialize_rejects_a_zero_log_inv_rate() {
 	0usize.serialize(&mut bytes).unwrap();
 
 	assert!(ZKVerifier::<StdHashSuite>::deserialize(bytes.as_slice()).is_err());
+}
+
+/// A `ZKVerifier` payload declaring an out-of-range `log_inv_rate` must be rejected, not panic.
+///
+/// `BaseFoldVerifierCompiler::new` forms `longest_oracle_message + log_inv_rate` and hands that to
+/// `BinarySubspace::with_dim`, so a rate well below the field degree still overflows once the
+/// message length is added. Each of these values is a distinct failure mode reachable from a
+/// crafted payload.
+#[test]
+fn zk_verifier_deserialize_rejects_an_out_of_range_log_inv_rate() {
+	let (cs, _) = sha256_preimage_circuit();
+
+	for log_inv_rate in [17usize, 64, 100, 120, 1 << 31] {
+		let mut bytes = Vec::new();
+		1u32.serialize(&mut bytes).unwrap();
+		cs.serialize(&mut bytes).unwrap();
+		log_inv_rate.serialize(&mut bytes).unwrap();
+
+		assert!(
+			ZKVerifier::<StdHashSuite>::deserialize(bytes.as_slice()).is_err(),
+			"log_inv_rate = {log_inv_rate} was accepted"
+		);
+	}
+}
+
+/// The bound is inclusive, so a payload sitting exactly on the ceiling still deserializes. Pinned
+/// separately because an off-by-one here would reject a legitimate configuration rather than only
+/// crafted ones.
+#[test]
+fn zk_verifier_deserialize_accepts_the_log_inv_rate_ceiling() {
+	let (cs, _) = sha256_preimage_circuit();
+
+	let mut bytes = Vec::new();
+	1u32.serialize(&mut bytes).unwrap();
+	cs.serialize(&mut bytes).unwrap();
+	MAX_DESERIALIZED_LOG_INV_RATE.serialize(&mut bytes).unwrap();
+
+	assert!(ZKVerifier::<StdHashSuite>::deserialize(bytes.as_slice()).is_ok());
 }
 
 /// Produces a ZK signature-of-knowledge proof over `sign_message`, then verifies it against

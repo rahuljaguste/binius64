@@ -44,6 +44,22 @@ use digest::Output;
 
 use crate::verify::{IOPVerifier, SECURITY_BITS};
 
+/// The largest `log_inv_rate` a *serialized* [`ZKVerifier`] may declare.
+///
+/// [`BaseFoldVerifierCompiler::new`] forms `longest_oracle_message + log_inv_rate` and hands that
+/// to `BinarySubspace::with_dim`, so a rate well below the field degree still overflows once the
+/// message length is added. Left unchecked, a crafted payload reaches three distinct failures:
+/// a rate of 64 or above trips an assert; a rate around 100 overflows the `F::BYTE_SIZE <<
+/// log_code_len` shift, which debug catches but **release silently wraps**, yielding a verifier
+/// whose FRI parameters do not match the security it reports; and a rate of `2^31` or above
+/// overflows the `as i32` negation in [`binius_iop::fri::calculate_n_test_queries`].
+///
+/// This is a boundary policy, not a protocol limit: it bounds what an untrusted payload may ask
+/// for, and [`ZKVerifier::setup`] still accepts any rate from a caller choosing its own
+/// parameters. Real configurations use 1 or 2 and the examples never exceed 2, so 16 — a 65536x
+/// redundancy — is already past anything a prover would pay for.
+pub const MAX_DESERIALIZED_LOG_INV_RATE: usize = 16;
+
 /// Zero-knowledge verifier for Binius64 constraint systems.
 ///
 /// Wraps the Binius64 IOP verifier with a Spartan-based ZK wrapper. Call [`Self::setup`] with
@@ -280,6 +296,11 @@ where
 		}
 		let constraint_system = ConstraintSystem::deserialize(&mut read_buf)?;
 		let log_inv_rate = usize::deserialize(&mut read_buf)?;
+		if !(1..=MAX_DESERIALIZED_LOG_INV_RATE).contains(&log_inv_rate) {
+			return Err(SerializationError::InvalidConstruction {
+				name: "ZKVerifier::log_inv_rate",
+			});
+		}
 		Self::setup(constraint_system, log_inv_rate)
 			.map_err(|_| SerializationError::InvalidConstruction { name: "ZKVerifier" })
 	}
