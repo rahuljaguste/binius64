@@ -743,8 +743,9 @@ fn opening_cost(tree_depth: usize, layer_depth: usize, leaf_size: usize) -> (usi
 
 #[test]
 fn verify_opening_follows_the_documented_cost_model() {
-	// Invariant: an opening's AND cost is affine in the number of climbed levels, and its select
-	// cost is exactly the pair ordering plus the layer lookup.
+	// Invariant: an opening's AND cost is affine in the number of climbed levels, and it carries
+	// the whole cost — the selects that order each pair and pick the layer entry lower to mask
+	// ANDs, so an opening needs no field multiplication at all.
 	//
 	// Fixture state: depth 20 trees with one-element leaves, at five layer depths.
 	// Each shape is measured again one level deeper, so the difference isolates one level.
@@ -752,21 +753,15 @@ fn verify_opening_follows_the_documented_cost_model() {
 		let (and, bmul) = opening_cost(20, layer_depth, 1);
 		let (deeper_and, deeper_bmul) = opening_cost(21, layer_depth, 1);
 
-		// Ordering a pair is eight selects, one per wire of each side.
-		// Picking the layer entry is four selects per lookup node, and a 2^L-wide lookup has
-		// 2^L - 1 of them, so this count is exact rather than a bound.
-		assert_eq!(
-			bmul,
-			8 * (20 - layer_depth) + 4 * ((1 << layer_depth) - 1),
-			"BMUL at layer depth {layer_depth}"
-		);
-		// A deeper tree at the same layer depth climbs one more level, hence orders one more pair.
-		assert_eq!(deeper_bmul - bmul, 8, "one more level orders one more pair");
+		// Nothing here multiplies: the mux is a mask AND and hashing is bitwise throughout.
+		assert_eq!(bmul, 0, "BMUL at layer depth {layer_depth}");
+		assert_eq!(deeper_bmul, 0, "BMUL one level deeper, at layer depth {layer_depth}");
 
-		// Per climbed level the AND cost is one node hash and nothing else, at every layer depth.
+		// Per climbed level the AND cost is one node hash plus the eight selects that order the
+		// pair, one per wire of each side, at every layer depth.
 		assert_eq!(
 			deeper_and - and,
-			LEVEL_AND,
+			LEVEL_AND + 8,
 			"AND per climbed level at layer depth {layer_depth}"
 		);
 

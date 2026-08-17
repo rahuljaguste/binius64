@@ -48,59 +48,60 @@
 //! - folding a layer of digests up to the root above it
 //! - hashing the leaves of a whole committed vector
 //!
-//! | what is measured                        | AND          | BMUL          |
-//! | --------------------------------------- | ------------ | ------------- |
-//! | a one-element leaf digest               | 697          | 0             |
-//! | a sixteen-element leaf digest           | 2279         | 0             |
-//! | two one-element leaves sharing a core   | 707 per pair | 0             |
-//! | one inner node on its own core          | 742          | 0             |
-//! | one inner node sharing a core           | 380 per node | 0             |
-//! | one node of a verified layer's fold     | 380 per node | 0             |
-//! | one climbed level of an opening         | 738          | 8             |
-//! | picking the layer entry of an opening   | 0            | 4 * (2^L - 1) |
+//! | what is measured                        | AND          | BMUL |
+//! | --------------------------------------- | ------------ | ---- |
+//! | a one-element leaf digest               | 697          | 0    |
+//! | a sixteen-element leaf digest           | 2279         | 0    |
+//! | two one-element leaves sharing a core   | 707 per pair | 0    |
+//! | one inner node on its own core          | 742          | 0    |
+//! | one inner node sharing a core           | 380 per node | 0    |
+//! | one node of a verified layer's fold     | 380 per node | 0    |
+//! | one climbed level of an opening         | 746          | 0    |
+//! | picking the layer entry of an opening   | 4 * 2^L      | 0    |
+//!
+//! The BMUL column is empty throughout, and that is not an accident of this module: ordering a
+//! pair and picking a layer entry are selects, and a select lowers to a mask AND. Nothing an
+//! opening does multiplies.
 //!
 //! Write `D` for the tree depth and `L` for the depth of the layer an opening climbs to.
 //! One opening therefore costs
 //!
 //! ```text
-//!     AND  = leaf digest + 738 * (D - L)
-//!     BMUL = 8 * (D - L) + 4 * (2^L - 1)
+//!     AND  = leaf digest + 746 * (D - L) + 4 * 2^L
+//!     BMUL = 0
 //! ```
 //!
-//! and the layer it lands on costs `380 * (2^L - 1)` AND once, shared by every query.
+//! and the layer it lands on costs about `380 * (2^L - 1)` AND once, shared by every query.
+//! The per-node figure is asymptotic: cores pair up, so a lone node pays the full 742.
 //!
 //! ## Choosing the layer depth
 //!
 //! Raising `L` by one level changes the bill per query, out of `n_q` queries, by
 //!
 //! ```text
-//!     AND  :  -738 + 380 * 2^L / n_q
-//!     BMUL :  +4 * 2^L - 8
+//!     -746 + 4 * 2^L + 380 * 2^L / n_q
 //! ```
 //!
-//! The two columns behave nothing alike.
-//!
-//! - The AND column breaks even at `2^L = 1.94 * n_q`, one level above the native rule.
-//! - That native rule sets the layer depth to `ceil(log2(n_q))`.
-//! - The BMUL column gains nothing past `L = 1`, since the entry selector grows with the layer.
-//! - The climb it shortens gives back only eight selects a level, which never covers that.
-//!
-//! AND and BMUL fill separate constraint columns, so there is no one budget to minimise.
-//! At `D = 20`, `n_q = 100` and one-element leaves, charging a BMUL like an AND:
+//! One column, so one budget to minimise. Break-even is at
 //!
 //! ```text
-//!     L = 6 :  11280 AND + 364 BMUL
-//!     L = 7 :  10782 AND + 612 BMUL
-//!     L = 8 :  10526 AND + 1116 BMUL
+//!     2^L = 746 / (4 + 380 / n_q)
 //! ```
 //!
-//! AND leads BMUL by more than an order of magnitude, so the AND column decides.
+//! At `D = 20`, `n_q = 100` and one-element leaves, that puts the optimum at `L = 7`:
 //!
-//! - On AND alone the cheapest choice is `L = 8`.
-//! - Charging BMUL at the same rate moves it to `L = 7`.
-//! - Neither is a constant, since both track `log2(n_q)`.
-//! - A different query count means re-running the arithmetic above.
-//! - Which column is scarce depends on what the rest of the circuit put in each one.
+//! ```text
+//!     L = 6 :  11397 + 239 = 11636
+//!     L = 7 :  10907 + 483 = 11390
+//!     L = 8 :  10673 + 969 = 11642
+//! ```
+//!
+//! which is exactly `ceil(log2(n_q))`, the rule the native verifier already applies. The two
+//! agreed only by coincidence before, when the climb and the entry selector billed to different
+//! columns; now the circuit's cheapest layer depth and the native one are the same number.
+//!
+//! It still tracks `log2(n_q)` rather than being constant, so a different query count means
+//! re-running the arithmetic above.
 //!
 //! One lever is still open.
 //! A climb is sequential, so an opening cannot share cores with itself.
