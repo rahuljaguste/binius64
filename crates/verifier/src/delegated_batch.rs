@@ -56,6 +56,7 @@ use binius_ip::{
 use binius_math::multilinear::eq::{eq_ind, eq_ind_partial_eval_scalars};
 use binius_utils::checked_arithmetics::log2_ceil_usize;
 
+use crate::delegated_claim::is_dischargeable;
 use crate::protocols::shift::{
 	BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, MonsterEvalLayout, MonsterOperandScalars, ZERO_ARITY,
 	evaluate_monster_basis,
@@ -82,6 +83,9 @@ pub enum Error {
 	/// The channel ran dry or rejected an assertion outside the two named checks.
 	#[error("channel error: {0}")]
 	Channel(#[from] binius_ip::channel::Error),
+	/// The constraint system carries a term the terminal basis evaluation cannot read.
+	#[error("the constraint system holds a doubly-shifted term, which discharging cannot evaluate")]
+	Unsupported,
 }
 
 /// One delegated monster claim, parsed into the sections its published point concatenates.
@@ -278,6 +282,14 @@ where
 	F: BinaryField,
 	C: IPVerifierChannel<F, Elem = F>,
 {
+	// The same guard the one-by-one discharge applies, for the same reason: the terminal basis
+	// evaluation asserts on a doubly-shifted term, and a library entry point taking the
+	// constraint system as a parameter must error rather than abort. Checked before anything
+	// touches the channel.
+	if !is_dischargeable(constraint_system) {
+		return Err(Error::Unsupported);
+	}
+
 	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
 	if claims.is_empty() {
 		return Err(Error::NoClaims);
@@ -370,4 +382,75 @@ fn operand_scalars_for<F: Field>(index: usize, weights: Vec<F>) -> MonsterOperan
 		_ => panic!("four operations"),
 	}
 	scalars
+}
+
+#[cfg(test)]
+mod tests {
+	use binius_core::{
+		constraint_system::{AndConstraint, Shift, ShiftedValueIndex, ValueIndex},
+		word::Word,
+	};
+	use binius_transcript::VerifierTranscript;
+
+	use super::*;
+	use crate::{
+		config::{B128, StdChallenger},
+		delegated_claim::{Error as DischargeError, Level, discharge_tree},
+	};
+
+	/// A system carrying a genuine shift pair, which the terminal basis evaluation asserts on.
+	fn doubly_shifted_system() -> ConstraintSystem {
+		ConstraintSystem {
+			constants: vec![Word::ZERO; 2],
+			n_inout: 0,
+			n_private: 2,
+			zero_constraints: Vec::new(),
+			and_constraints: vec![AndConstraint([
+				vec![ShiftedValueIndex::new(
+					ValueIndex::private(0),
+					[Shift::srl(3), Shift::sll(3)],
+				)],
+				vec![ShiftedValueIndex::plain(ValueIndex::private(1))],
+				vec![ShiftedValueIndex::plain(ValueIndex::private(1))],
+			])],
+			imul_constraints: Vec::new(),
+			bmul_constraints: Vec::new(),
+		}
+	}
+
+	/// A system discharging cannot read is refused with an error, never an abort — by the batched
+	/// check here, and by the one-by-one walk whose guard this also pins (it landed untested).
+	///
+	/// Such a system is not malformed: the shift prover weights a pair's outer slot to zero. It is
+	/// simply outside what the monster evaluation can read, and both dischargers take it as a
+	/// deployment parameter, where a wrong one must return rather than kill the process.
+	#[test]
+	fn an_undischargeable_system_is_refused_not_aborted() {
+		let cs = doubly_shifted_system();
+		cs.validate()
+			.expect("a genuine shift pair is a well-formed system");
+
+		// The batched discharge refuses before touching the channel, so an empty transcript and an
+		// empty claim set suffice.
+		let mut transcript = VerifierTranscript::new(StdChallenger::default(), Vec::new());
+		let claims: [DelegatedClaim<B128>; 0] = [];
+		assert!(matches!(
+			verify_batched_discharge(&cs, InoutSegment::Public, &claims, &mut transcript),
+			Err(Error::Unsupported)
+		));
+
+		// The one-by-one walk refuses the same way, before its shape checks.
+		assert!(matches!(
+			discharge_tree(
+				&[Level {
+					constraint_system: &cs,
+					arity: 1,
+				}],
+				InoutSegment::Public,
+				&[],
+				0,
+			),
+			Err(DischargeError::Unsupported)
+		));
+	}
 }

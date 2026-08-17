@@ -62,8 +62,9 @@ pub enum Error {
 /// discharging can read.
 ///
 /// Checked once per level rather than per claim, so it costs one pass over the constraints against
-/// the many the evaluations make.
-fn is_dischargeable(cs: &ConstraintSystem) -> bool {
+/// the many the evaluations make. The batched discharge ([`crate::delegated_batch`]) reaches the
+/// same evaluation and applies the same guard.
+pub(crate) fn is_dischargeable(cs: &ConstraintSystem) -> bool {
 	let no_pairs = |operands: &[Vec<binius_core::constraint_system::ShiftedValueIndex>]| {
 		operands
 			.iter()
