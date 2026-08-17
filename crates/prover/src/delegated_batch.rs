@@ -199,6 +199,11 @@ pub fn prove_batched_discharge<F, Channel>(
 		};
 		prove_single(prover, channel);
 	}
+
+	// The verifier draws a challenge combining the per-operation terminal checks after every
+	// sumcheck; the prover has nothing to send at the terminal — the verifier evaluates both
+	// factors itself — but must draw the same challenge to keep the Fiat-Shamir state in step.
+	let _rho = channel.sample();
 }
 
 /// One claim's first-phase pair for one operation: the `(variant, amount)` marginal of the basis

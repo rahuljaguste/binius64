@@ -48,7 +48,11 @@
 //! systems never share a basis and cannot share a batch.
 
 use binius_core::constraint_system::{ConstraintSystem, InoutSegment};
-use binius_field::{BinaryField, Field, util::powers};
+use binius_field::{
+	BinaryField, BinaryField128bGhash as B128,
+	field::FieldOps,
+	util::{FieldFn, powers},
+};
 use binius_ip::{
 	channel::IPVerifierChannel,
 	sumcheck::{SumcheckOutput, verify as verify_sumcheck},
@@ -56,10 +60,12 @@ use binius_ip::{
 use binius_math::multilinear::eq::{eq_ind, eq_ind_partial_eval_scalars};
 use binius_utils::checked_arithmetics::log2_ceil_usize;
 
-use crate::delegated_claim::is_dischargeable;
-use crate::protocols::shift::{
-	BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, MonsterEvalLayout, MonsterOperandScalars, ZERO_ARITY,
-	evaluate_monster_basis,
+use crate::{
+	delegated_claim::is_dischargeable,
+	protocols::shift::{
+		BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, MonsterEvalLayout, MonsterOperandScalars,
+		ZERO_ARITY, evaluate_monster_basis, evaluate_monster_basis_in,
+	},
 };
 
 /// Why a batched discharge was rejected, or could not run.
@@ -74,9 +80,9 @@ pub enum Error {
 	/// The per-operation sums do not add up to the batched claim values.
 	#[error("the per-operation sums do not equal the batched claim values")]
 	ClaimSumMismatch,
-	/// An operation's final sumcheck claim is not the product of its two factors.
-	#[error("operation {operation}'s terminal check failed: the batch proves different claims")]
-	TerminalMismatch { operation: usize },
+	/// The final sumcheck claims are not what the basis evaluations say they should be.
+	#[error("the terminal check failed: the batch proves different claims")]
+	TerminalMismatch,
 	/// A sumcheck round was malformed.
 	#[error("sumcheck verification failed: {0}")]
 	Sumcheck(#[from] binius_ip::sumcheck::Error),
@@ -86,6 +92,12 @@ pub enum Error {
 	/// The constraint system carries a term the terminal basis evaluation cannot read.
 	#[error("the constraint system holds a doubly-shifted term, which discharging cannot evaluate")]
 	Unsupported,
+	/// A collapsed claim is not the length this constraint system's terminal layout calls for.
+	#[error("the collapsed claim does not fit this constraint system's terminal layout")]
+	MalformedCollapsedClaim,
+	/// A collapsed claim's value is not the evaluation its published inputs fix.
+	#[error("the collapsed claim's value is not the batched basis evaluation at its inputs")]
+	CollapsedMismatch,
 }
 
 /// One delegated monster claim, parsed into the sections its published point concatenates.
@@ -238,21 +250,21 @@ fn validate_claims<F>(
 ///
 /// The operand-axis factor is the power map's multilinear extension,
 /// `sum_k lambda^(k+1) eq(kk; k)`, which is where the monster's lambda powers live in the batch.
-fn claim_weight_eval<F: Field>(
-	claim: &DelegatedClaim<F>,
+fn claim_weight_eval<E: FieldOps>(
+	claim: &DelegatedClaim<E>,
 	slot: &OperationSlot,
-	eq_kk: &[F],
-	x_star: &[F],
-	w_star: &[F],
-	s_star: &[F],
-	v_star: &[F],
-) -> F {
-	let pow_mle = powers(claim.lambdas[slot.index])
+	eq_kk: &[E],
+	x_star: &[E],
+	w_star: &[E],
+	s_star: &[E],
+	v_star: &[E],
+) -> E {
+	let pow_mle = powers(claim.lambdas[slot.index].clone())
 		.skip(1)
 		.take(slot.arity)
 		.zip(eq_kk)
-		.map(|(lambda_power, &eq)| lambda_power * eq)
-		.sum::<F>();
+		.map(|(lambda_power, eq)| lambda_power * eq)
+		.sum::<E>();
 	pow_mle
 		* eq_ind(&claim.r_x_primes[slot.index], x_star)
 		* eq_ind(&claim.r_s, s_star)
@@ -275,12 +287,13 @@ fn claim_weight_eval<F: Field>(
 pub fn verify_batched_discharge<F, C>(
 	constraint_system: &ConstraintSystem,
 	inout: InoutSegment,
-	claims: &[DelegatedClaim<F>],
+	claims: &[DelegatedClaim<C::Elem>],
 	channel: &mut C,
 ) -> Result<(), Error>
 where
 	F: BinaryField,
-	C: IPVerifierChannel<F, Elem = F>,
+	C: IPVerifierChannel<F>,
+	C::Elem: FieldOps<Scalar = F> + From<F>,
 {
 	// The same guard the one-by-one discharge applies, for the same reason: the terminal basis
 	// evaluation asserts on a doubly-shifted term, and a library entry point taking the
@@ -300,42 +313,190 @@ where
 	let alpha = channel.sample();
 	let alpha_powers = powers(alpha).take(claims.len()).collect::<Vec<_>>();
 	let batched_value = std::iter::zip(claims, &alpha_powers)
-		.map(|(claim, &alpha_power)| claim.value * alpha_power)
-		.sum::<F>();
+		.map(|(claim, alpha_power)| claim.value.clone() * alpha_power)
+		.sum::<C::Elem>();
 
 	let live = live_operations(constraint_system, &layout);
 	let per_operation_sums = channel.recv_many(live.len())?;
 	channel
-		.assert_zero(batched_value - per_operation_sums.iter().copied().sum::<F>())
+		.assert_zero(batched_value - per_operation_sums.iter().cloned().sum::<C::Elem>())
 		.map_err(|_| Error::ClaimSumMismatch)?;
 
-	for (slot, &sum) in std::iter::zip(&live, &per_operation_sums) {
+	// Each live operation's sumcheck, reduced to its final claim and the two terminal factors'
+	// ingredients: the claims' weight evaluation, computed here, and the basis evaluation, which
+	// waits for the combining challenge below.
+	let mut terminals = Vec::with_capacity(live.len());
+	for (slot, sum) in std::iter::zip(&live, per_operation_sums) {
 		let SumcheckOutput {
 			eval,
 			mut challenges,
 		} = verify_sumcheck(slot.n_vars(&layout), 2, sum, channel)?;
 
-		// Reverse the challenges into the evaluation point, then split it into the axes the
-		// rounds bound, lowest first.
+		// Reverse the challenges into the evaluation point, whose axes then run lowest first.
 		challenges.reverse();
 		let point = challenges;
-		let (kk_star, rest) = point.split_at(slot.log_arity);
-		let (x_star, rest) = rest.split_at(slot.r_x_prime_len);
-		let (w_star, rest) = rest.split_at(layout.r_y_len + 1);
-		let (s_star, v_star) = rest.split_at(layout.r_s_len);
+		let weight_eval = {
+			let (kk_star, rest) = point.split_at(slot.log_arity);
+			let (x_star, rest) = rest.split_at(slot.r_x_prime_len);
+			let (w_star, rest) = rest.split_at(layout.r_y_len + 1);
+			let (s_star, v_star) = rest.split_at(layout.r_s_len);
 
-		// The claims' side: N equality-indicator products against the terminal point.
-		let eq_kk = eq_ind_partial_eval_scalars(kk_star);
-		let weight_eval = std::iter::zip(claims, &alpha_powers)
-			.map(|(claim, &alpha_power)| {
-				alpha_power * claim_weight_eval(claim, slot, &eq_kk, x_star, w_star, s_star, v_star)
-			})
-			.sum::<F>();
+			// The claims' side: N equality-indicator products against the terminal point.
+			let eq_kk = eq_ind_partial_eval_scalars(kk_star);
+			std::iter::zip(claims, &alpha_powers)
+				.map(|(claim, alpha_power)| {
+					claim_weight_eval(claim, slot, &eq_kk, x_star, w_star, s_star, v_star)
+						* alpha_power
+				})
+				.sum::<C::Elem>()
+		};
+		terminals.push((eval, weight_eval, point));
+	}
 
-		// The basis side: one monster-shaped pass, isolated to this operation by zero weights on
-		// the others. The flat point's lambda slots are dead, and the other operations' `r_x'`
-		// sections are read but weighted by zero, so zeros serve for all of them.
-		let mut flat = vec![F::ZERO; layout.point_len()];
+	// The basis side, as ONE value: a fresh challenge combines the per-operation checks, and the
+	// combined basis evaluation goes through the channel's public-value seam — natively that is
+	// one monster-shaped pass, in a circuit it is either constrained or left as this level's own
+	// collapsed claim.
+	//
+	// The combining challenge must come AFTER every sumcheck: the per-operation terminal errors
+	// are fixed by then, so a random combination of them vanishing means each vanished. Summing
+	// the checks without it would be unsound in characteristic two — a prover can move an error
+	// from one operation's terminal into another's last round polynomial, because the round sum
+	// check picks up the error twice and 2x = 0.
+	let rho = channel.sample();
+	let mut combined_eval = C::Elem::zero();
+	let mut inputs = Vec::with_capacity(collapsed_input_len(constraint_system, inout));
+	inputs.push(rho.clone());
+	for ((eval, weight_eval, point), rho_power) in
+		std::iter::zip(terminals, powers(rho).take(live.len()))
+	{
+		combined_eval += eval * &rho_power;
+		inputs.push(weight_eval);
+		inputs.extend(point);
+	}
+	let combined_basis =
+		channel.compute_public_value(&inputs, BatchedBasisEvalFn::new(constraint_system, inout));
+	channel
+		.assert_zero(combined_eval - combined_basis)
+		.map_err(|_| Error::TerminalMismatch)?;
+
+	Ok(())
+}
+
+/// Slot weights isolating one operation: the given weights there, zeros everywhere else.
+fn operand_scalars_for<E: FieldOps>(index: usize, weights: Vec<E>) -> MonsterOperandScalars<E> {
+	let mut scalars = MonsterOperandScalars {
+		zero: vec![E::zero(); ZERO_ARITY],
+		bitand: vec![E::zero(); BITAND_ARITY],
+		intmul: vec![E::zero(); INTMUL_ARITY],
+		binmul: vec![E::zero(); BINMUL_ARITY],
+	};
+	match index {
+		0 => scalars.zero = weights,
+		1 => scalars.bitand = weights,
+		2 => scalars.intmul = weights,
+		3 => scalars.binmul = weights,
+		_ => panic!("four operations"),
+	}
+	scalars
+}
+
+/// The number of field elements the batched terminal's public-value input holds.
+///
+/// The combining challenge, then per live operation its weight evaluation followed by its
+/// terminal point. A discharger needs this to find where a published collapsed claim begins;
+/// everything in it is fixed by the constraint system.
+pub fn collapsed_input_len(constraint_system: &ConstraintSystem, inout: InoutSegment) -> usize {
+	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+	1 + live_operations(constraint_system, &layout)
+		.iter()
+		.map(|slot| 1 + slot.n_vars(&layout))
+		.sum::<usize>()
+}
+
+/// How many words a collapsed claim occupies at the end of a public statement.
+///
+/// Two per field element: the terminal inputs, then the one combined value — the same convention
+/// as [`crate::delegated_claim::claim_words`] for a monster claim.
+pub fn collapsed_claim_words(constraint_system: &ConstraintSystem, inout: InoutSegment) -> usize {
+	(collapsed_input_len(constraint_system, inout) + 1) * 2
+}
+
+/// Checks a collapsed claim: that its value is the batched basis evaluation at its published
+/// inputs.
+///
+/// This is to a batching level what [`crate::delegated_claim::discharge_all`] is to a delegating
+/// one. A circuit that verifies a batched discharge in-circuit under the delegating policy leaves
+/// exactly one value unconstrained — the combined basis evaluation — and publishes it with its
+/// inputs as its own claim. Everything else in that claim (the combining challenge, the weight
+/// evaluations, the terminal points) is constrained by the circuit to be derived from its
+/// children's claims and transcript, so checking this one equation closes the loop.
+///
+/// `elems` is the flat `[inputs.. | value]` run, as the claim is published.
+pub fn discharge_collapsed(
+	constraint_system: &ConstraintSystem,
+	inout: InoutSegment,
+	elems: &[B128],
+) -> Result<(), Error> {
+	if !is_dischargeable(constraint_system) {
+		return Err(Error::Unsupported);
+	}
+	if elems.len() != collapsed_input_len(constraint_system, inout) + 1 {
+		return Err(Error::MalformedCollapsedClaim);
+	}
+	let (inputs, value) = elems.split_at(elems.len() - 1);
+	let evaluated = BatchedBasisEvalFn::new(constraint_system, inout).call_native(inputs);
+	if evaluated != value[0] {
+		return Err(Error::CollapsedMismatch);
+	}
+	Ok(())
+}
+
+/// The batched terminal's basis side, as a [`FieldFn`] over public-channel-derived inputs.
+///
+/// The inputs are the flat concatenation
+///
+/// ```text
+///   rho | per live operation:  W_op  |  its terminal point (kk* | x* | w* | s* | v*)
+/// ```
+///
+/// and the value is `sum_op rho^op_position * W_op * basis_op(terminal point)`, each operation's
+/// basis evaluated with the operand axis carrying `eq(kk*)` weights and the other operations
+/// zeroed — one monster-shaped pass per live operation, sharing nothing across them because each
+/// sumcheck drew its own challenges.
+///
+/// The weight evaluations ride as inputs rather than being recomputed so that the value is a
+/// function of this flat vector alone: a collapsed claim publishes exactly these inputs, and
+/// [`discharge_collapsed`] re-evaluates this function over them without needing the child claims.
+pub struct BatchedBasisEvalFn<'a> {
+	constraint_system: &'a ConstraintSystem,
+	inout: InoutSegment,
+}
+
+impl<'a> BatchedBasisEvalFn<'a> {
+	/// Wraps a constraint system for the batched terminal evaluation.
+	pub fn new(constraint_system: &'a ConstraintSystem, inout: InoutSegment) -> Self {
+		Self {
+			constraint_system,
+			inout,
+		}
+	}
+
+	/// Splits the flat input and evaluates, with the per-operation basis evaluation supplied by
+	/// the caller — the generic and native paths differ only there.
+	fn evaluate<E: FieldOps>(
+		&self,
+		vals: &[E],
+		mut basis: impl FnMut(&OperationSlot, &[E] /* flat point */, Vec<E> /* eq_kk */) -> E,
+	) -> E {
+		let layout = MonsterEvalLayout::for_constraint_system(self.constraint_system, self.inout);
+		let live = live_operations(self.constraint_system, &layout);
+		assert_eq!(
+			vals.len(),
+			collapsed_input_len(self.constraint_system, self.inout),
+			"the input is the terminal layout's flat vector"
+		);
+
 		let section_offsets = {
 			let zero = 4;
 			let bitand = zero + layout.zero_r_x_prime_len;
@@ -346,42 +507,55 @@ where
 		let off_s = section_offsets[3] + layout.binmul_r_x_prime_len;
 		let off_v = off_s + layout.r_s_len;
 		let off_w = off_v + layout.r_v_len;
-		flat[section_offsets[slot.index]..section_offsets[slot.index] + slot.r_x_prime_len]
-			.clone_from_slice(x_star);
-		flat[off_s..off_s + layout.r_s_len].clone_from_slice(s_star);
-		flat[off_v..off_v + layout.r_v_len].clone_from_slice(v_star);
-		flat[off_w..off_w + layout.r_y_len + 1].clone_from_slice(w_star);
 
-		let scalars = operand_scalars_for(slot.index, eq_kk[..slot.arity].to_vec());
-		let basis = evaluate_monster_basis(constraint_system, inout, &flat, &scalars)
-			.expect("the flat point was built to the layout's length");
+		let rho = vals[0].clone();
+		let mut off = 1;
+		let mut acc = E::zero();
+		for (slot, rho_power) in std::iter::zip(&live, powers(rho)) {
+			let weight_eval = vals[off].clone();
+			off += 1;
+			let point = &vals[off..off + slot.n_vars(&layout)];
+			off += slot.n_vars(&layout);
 
-		channel
-			.assert_zero(eval - basis * weight_eval)
-			.map_err(|_| Error::TerminalMismatch {
-				operation: slot.index,
-			})?;
+			let (kk_star, rest) = point.split_at(slot.log_arity);
+			let (x_star, rest) = rest.split_at(slot.r_x_prime_len);
+			let (w_star, rest) = rest.split_at(layout.r_y_len + 1);
+			let (s_star, v_star) = rest.split_at(layout.r_s_len);
+
+			// The operation's basis at its terminal point: the flat monster point with this
+			// operation's sections filled, the lambda slots dead, and the other operations' `r_x'`
+			// sections read but weighted by zero.
+			let mut flat = vec![E::zero(); layout.point_len()];
+			flat[section_offsets[slot.index]..section_offsets[slot.index] + slot.r_x_prime_len]
+				.clone_from_slice(x_star);
+			flat[off_s..off_s + layout.r_s_len].clone_from_slice(s_star);
+			flat[off_v..off_v + layout.r_v_len].clone_from_slice(v_star);
+			flat[off_w..off_w + layout.r_y_len + 1].clone_from_slice(w_star);
+			let eq_kk = eq_ind_partial_eval_scalars(kk_star);
+
+			acc += basis(slot, &flat, eq_kk) * weight_eval * rho_power;
+		}
+		debug_assert_eq!(off, vals.len());
+		acc
 	}
-
-	Ok(())
 }
 
-/// Slot weights isolating one operation: the given weights there, zeros everywhere else.
-fn operand_scalars_for<F: Field>(index: usize, weights: Vec<F>) -> MonsterOperandScalars<F> {
-	let mut scalars = MonsterOperandScalars {
-		zero: vec![F::ZERO; ZERO_ARITY],
-		bitand: vec![F::ZERO; BITAND_ARITY],
-		intmul: vec![F::ZERO; INTMUL_ARITY],
-		binmul: vec![F::ZERO; BINMUL_ARITY],
-	};
-	match index {
-		0 => scalars.zero = weights,
-		1 => scalars.bitand = weights,
-		2 => scalars.intmul = weights,
-		3 => scalars.binmul = weights,
-		_ => panic!("four operations"),
+impl<F: BinaryField> FieldFn<F> for BatchedBasisEvalFn<'_> {
+	fn call<E: FieldOps<Scalar = F> + From<F>>(&self, vals: &[E]) -> E {
+		self.evaluate(vals, |slot, flat, eq_kk| {
+			let scalars = operand_scalars_for(slot.index, eq_kk[..slot.arity].to_vec());
+			evaluate_monster_basis_in(self.constraint_system, self.inout, flat, &scalars)
+				.expect("the flat point was built to the layout's length")
+		})
 	}
-	scalars
+
+	fn call_native(&self, vals: &[F]) -> F {
+		self.evaluate(vals, |slot, flat, eq_kk| {
+			let scalars = operand_scalars_for(slot.index, eq_kk[..slot.arity].to_vec());
+			evaluate_monster_basis(self.constraint_system, self.inout, flat, &scalars)
+				.expect("the flat point was built to the layout's length")
+		})
+	}
 }
 
 #[cfg(test)]

@@ -544,6 +544,32 @@ pub fn evaluate_monster_basis<F: BinaryField>(
 	)
 }
 
+/// [`evaluate_monster_basis`] over any channel element type.
+///
+/// A batched discharge running over a circuit-building channel needs the basis as element
+/// arithmetic rather than as a native pass; this is the same evaluation with the base field's
+/// `WideMul` fast path traded for genericity. The two agree exactly, which the native/generic
+/// equivalence tests on [`OperationEvalFn`] pin one operation at a time.
+pub fn evaluate_monster_basis_in<F, E>(
+	constraint_system: &ConstraintSystem,
+	inout: InoutSegment,
+	point: &[E],
+	operand_scalars: &MonsterOperandScalars<E>,
+) -> Option<E>
+where
+	F: BinaryField,
+	E: FieldOps<Scalar = F> + From<F>,
+{
+	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+	if point.len() != layout.point_len() {
+		return None;
+	}
+	Some(
+		MonsterEvalFn::from_layout(constraint_system, inout, layout)
+			.call_with_operand_scalars(point, operand_scalars),
+	)
+}
+
 /// The monster multilinear evaluation, as a [`FieldFn`] over public-channel-derived inputs.
 ///
 /// The inputs are the flat concatenation of these sections, in order:
@@ -800,6 +826,50 @@ impl MonsterEvalFn<'_> {
 					.call_native_with_operand_scalars(&input, &operand_scalars.binmul)
 			}
 			None => F::ZERO,
+		};
+
+		zero + bitand + intmul + binmul
+	}
+
+	/// [`FieldFn::call`] with each operation's operand weights passed explicitly instead of fanned
+	/// out of the point's lambda slots, which are ignored. The generic twin of
+	/// [`Self::call_native_with_operand_scalars`], for channel element types.
+	fn call_with_operand_scalars<F, E>(
+		&self,
+		vals: &[E],
+		operand_scalars: &MonsterOperandScalars<E>,
+	) -> E
+	where
+		F: BinaryField,
+		E: FieldOps<Scalar = F> + From<F>,
+	{
+		let OperationInputs {
+			zero: zero_input,
+			bitand: bitand_input,
+			intmul: intmul_input,
+			binmul: binmul_input,
+		} = self.operation_inputs(vals, scaled_eq_ind_partial_eval_scalars);
+		let cs = &self.constraint_system;
+
+		let zero =
+			OperationEvalFn::new(&cs.zero_constraints, cs.n_const(), cs.n_inout, cs.n_private)
+				.call_with_operand_scalars(&zero_input, &operand_scalars.zero);
+		let bitand =
+			OperationEvalFn::new(&cs.and_constraints, cs.n_const(), cs.n_inout, cs.n_private)
+				.call_with_operand_scalars(&bitand_input, &operand_scalars.bitand);
+		let intmul = match intmul_input {
+			Some(input) => {
+				OperationEvalFn::new(&cs.imul_constraints, cs.n_const(), cs.n_inout, cs.n_private)
+					.call_with_operand_scalars(&input, &operand_scalars.intmul)
+			}
+			None => E::zero(),
+		};
+		let binmul = match binmul_input {
+			Some(input) => {
+				OperationEvalFn::new(&cs.bmul_constraints, cs.n_const(), cs.n_inout, cs.n_private)
+					.call_with_operand_scalars(&input, &operand_scalars.binmul)
+			}
+			None => E::zero(),
 		};
 
 		zero + bitand + intmul + binmul
