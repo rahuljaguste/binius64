@@ -448,3 +448,53 @@ fn a_recursion_proof_rejects_a_different_statement() {
 		"a recursion proof must not verify against a statement it did not name"
 	);
 }
+
+/// Delegated claims accumulate in the public statement on their own, without a carrying protocol.
+///
+/// Level N observes level N-1's public statement, which already contains every claim below it, and
+/// appends its own. So the root's statement names all of them and a verifier that can discharge
+/// the set needs nothing else carried alongside the proof.
+#[test]
+fn delegated_claims_accumulate_up_the_levels() {
+	let proved0 = prove_crc64();
+	let n_statement = proved0.witness.inout().len();
+
+	let recorded1 = record_delegated(&proved0);
+	let inout1 = recorded1.circuit.constraint_system().n_inout;
+	assert_eq!(inout1, n_statement + 2, "level 1 names the statement and its own claim");
+
+	let mut filler1 = recorded1.circuit.new_witness_filler();
+	replay_delegated(&proved0, &recorded1, &mut filler1);
+	recorded1.circuit.populate_wire_witness(&mut filler1).unwrap();
+	let witness1 = filler1.into_value_vec();
+	assert_eq!(witness1.inout().len(), inout1);
+
+	let verifier1 =
+		Verifier::<StdHashSuite>::setup(recorded1.circuit.constraint_system().clone(), LOG_INV_RATE)
+			.unwrap();
+	let prover1 = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier1.clone()).unwrap();
+	let mut pt = ProverTranscript::new(StdChallenger::default());
+	prover1.prove(&witness1, &mut pt).unwrap();
+	let proof1 = pt.finalize();
+	let mut vt = VerifierTranscript::new(StdChallenger::default(), proof1.clone());
+	verifier1.verify(witness1.inout(), &mut vt).unwrap();
+	vt.finalize().unwrap();
+
+	let proved1 = Proved {
+		verifier: verifier1,
+		witness: witness1,
+		proof: proof1,
+	};
+
+	let recorded2 = record_delegated(&proved1);
+	let inout2 = recorded2.circuit.constraint_system().n_inout;
+	println!("ACCUM: statement={n_statement} level1_inout={inout1} level2_inout={inout2}");
+
+	// Level 2 carries everything level 1 named, plus one more claim. Nothing is dropped and
+	// nothing needs a side channel.
+	assert_eq!(
+		inout2,
+		inout1 + 2,
+		"level 2 must carry level 1's whole statement, claim included, and add its own"
+	);
+}
