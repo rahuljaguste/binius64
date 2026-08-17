@@ -185,6 +185,34 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 		self.observe_elem("observe_one")
 	}
 
+	/// Observes a batch, turning the channel once for the whole slice.
+	///
+	/// Overridden rather than left to the default loop over [`Self::observe_one`], because the two
+	/// part company on an empty slice. [`VerifierTranscript`] overrides it as well, and its
+	/// `observe()` is eager, so asking it to observe nothing still turns the channel and appends
+	/// the sampled-byte count. The default loop's body would not run at all, and every byte after
+	/// that point would differ — a circuit faithfully re-executing a protocol the native verifier
+	/// is not running.
+	///
+	/// No protocol code in the verifier reaches this today; the statement goes in through
+	/// `observe_words`, which both sides turn on. It is overridden so that changing that stays a
+	/// choice rather than a silent break.
+	///
+	/// [`VerifierTranscript`]: binius_transcript::VerifierTranscript
+	fn observe_many(&mut self, vals: &[B128]) -> Vec<SymbolicElem> {
+		let elements = vals
+			.iter()
+			.map(|_| self.input_element("observe_many"))
+			.collect::<Vec<_>>();
+		// One call, so the channel turns exactly once — including when there is nothing to absorb.
+		let words = elements.iter().flatten().copied().collect::<Vec<_>>();
+		self.challenger.observe_words(&words);
+		elements
+			.into_iter()
+			.map(|element| self.elem(element))
+			.collect()
+	}
+
 	fn assert_zero(&mut self, val: SymbolicElem) -> Result<(), binius_ip::channel::Error> {
 		match val {
 			// A build-time constant is decided here; a non-zero one is unsatisfiable.

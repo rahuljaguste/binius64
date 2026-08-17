@@ -37,8 +37,9 @@
 //!    sample buffer.
 //! 2. **Buffer refill** — the hasher is finalized *and reset*, its digest fed back into the fresh
 //!    hasher and also served as the next 32 sampled bytes.
-//! 3. **Sample to observe** — the count of sampled bytes consumed so far is appended, little-endian
-//!    in eight bytes.
+//! 3. **Sample to observe** — the sampler's cursor is appended, little-endian in eight bytes. That
+//!    is how far into the *current* 32-byte buffer sampling reached, always in `[0, 32]`, not a
+//!    running total: a refill resets it and an observe-to-sample turn sets it to 32.
 //! 4. **Observe to sample** — the buffer is retired, so the next byte read forces a refill.
 //!
 //! An *epoch* is the span between two resets.

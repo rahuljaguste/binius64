@@ -123,6 +123,21 @@ where
 		value
 	}
 
+	/// Mirrors the build's [`observe_many`], which turns the channel once for the whole slice.
+	///
+	/// The default loop would turn it per element and not at all when the slice is empty, so the
+	/// replay would drive the native transcript differently from the way the build drove the
+	/// gadget. Delegating to the transcript's own override keeps all three in step.
+	///
+	/// [`observe_many`]: crate::Binius64BuilderChannel
+	fn observe_many(&mut self, vals: &[B128]) -> Vec<B128> {
+		let values = self.transcript.borrow_mut().observe_many(vals);
+		for &value in &values {
+			self.fill_elem("observe_many", value);
+		}
+		values
+	}
+
 	fn observe_one(&mut self, val: B128) -> B128 {
 		let value = self.transcript.borrow_mut().observe_one(val);
 		self.fill_elem("observe_one", value);
