@@ -4,7 +4,7 @@
 
 use std::{array, rc::Rc};
 
-use binius_circuits::multiplexer::multi_wire_multiplex;
+use binius_circuits::{bytes::swap_bytes_32, multiplexer::multi_wire_multiplex};
 use binius_core::word::Word;
 use binius_field::{BinaryField128bGhash as B128, Field, FieldOps, util::FieldFn};
 use binius_frontend::{Circuit, CircuitBuilder};
@@ -16,6 +16,7 @@ use binius_iop::{
 use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, subset_sum_word};
 
 use crate::{
+	challenger::Sha256Challenger,
 	merkle::{self, Digest, ELEMENT_WORDS, Element},
 	shared::Shared,
 	symbolic::{SymbolicElem, SymbolicWord},
@@ -57,6 +58,12 @@ pub struct Recorded {
 /// See the crate docs for what this does and does not constrain.
 pub struct Binius64BuilderChannel {
 	shared: Rc<Shared>,
+	/// The Fiat-Shamir state, rebuilt over wires.
+	///
+	/// Driven in the same order the native challenger is, because both are driven by the same
+	/// verifier: whatever the native transcript absorbs or samples at a call, this absorbs or
+	/// samples here. Which calls absorb is not uniform — see [`Self::observe_elem`].
+	challenger: Sha256Challenger,
 	/// How many assertions have been recorded, so each gets a distinct name.
 	n_assertions: usize,
 	/// Consulted only for the layer depth an opening decommits to, so no tree is ever built.
@@ -72,12 +79,42 @@ impl Binius64BuilderChannel {
 	/// through `From<Word>`, so it reaches the channel already concrete and is baked in. Taking it
 	/// as inout wires is BINIUS-433.
 	pub fn new() -> Self {
+		let shared = Rc::new(Shared::new());
+		let challenger = Sha256Challenger::new(shared.builder());
 		Self {
-			shared: Rc::new(Shared::new()),
+			shared,
+			challenger,
 			n_assertions: 0,
 			scheme: BinaryMerkleTreeScheme::new(),
 			n_merkle_checks: 0,
 		}
+	}
+
+	/// Allocates a digest as circuit inputs and absorbs its 32 bytes, as a transcript message does.
+	///
+	/// The two conventions disagree, and silently. [`digest_words`](crate::merkle::digest_words)
+	/// packs a digest as two *big-endian* 32-bit words to a wire, the order a SHA-256 schedule
+	/// consumes; the challenger reads a word wire as eight *little-endian* stream bytes and
+	/// byte-reverses each half on the way in. Absorbing the wire as it stands would reverse
+	/// already-reversed bytes and commit to the wrong 32 bytes, against a replay making the same
+	/// mistake — satisfiable, and bound to nothing. Reversing first cancels that.
+	fn observe_digest(&mut self, kind: &'static str) -> Digest {
+		let digest = self.input_digest(kind);
+		let builder = self.shared.builder();
+		let stream: Digest = digest.map(|wire| swap_bytes_32(builder, wire));
+		self.challenger.observe_words(&stream);
+		digest
+	}
+
+	/// Allocates a field element as circuit inputs and absorbs it, as a transcript message does.
+	///
+	/// A [`SymbolicElem`]'s two wires are the element's low and high halves, which is also the
+	/// order 16 little-endian serialized bytes arrive in. So the pair is already the challenger's
+	/// word convention and absorbs without any shuffling.
+	fn observe_elem(&mut self, kind: &'static str) -> SymbolicElem {
+		let element = self.input_element(kind);
+		self.challenger.observe_words(&element);
+		self.elem(element)
 	}
 
 	/// Consumes the channel and compiles what it recorded.
@@ -134,18 +171,18 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 	type Elem = SymbolicElem;
 
 	fn recv_one(&mut self) -> Result<SymbolicElem, binius_ip::channel::Error> {
-		Ok(self.input_elem("recv_one"))
+		// The native reads this through `message()`, which observes what it reads. So a received
+		// value is absorbed exactly like an observed one.
+		Ok(self.observe_elem("recv_one"))
 	}
 
 	fn sample(&mut self) -> SymbolicElem {
-		// UNCONSTRAINED: a challenge is the Fiat-Shamir state's output, which needs the
-		// challenger's hashing in-circuit. Until then it is an input the replay supplies.
-		self.input_elem("sample")
+		let (lo, hi) = self.challenger.sample_b128();
+		self.elem([lo, hi])
 	}
 
 	fn observe_one(&mut self, _val: B128) -> SymbolicElem {
-		// UNCONSTRAINED: nothing absorbs the value.
-		self.input_elem("observe_one")
+		self.observe_elem("observe_one")
 	}
 
 	fn assert_zero(&mut self, val: SymbolicElem) -> Result<(), binius_ip::channel::Error> {
@@ -194,11 +231,16 @@ impl WordIPVerifierChannel<B128> for Binius64BuilderChannel {
 		// reads it symbolically instead of baking it in as constants. That is what makes the
 		// recorded circuit verify a *statement* rather than one fixed instance of it.
 		//
-		// UNCONSTRAINED: nothing feeds these into a Fiat-Shamir state yet, so the circuit is not
-		// yet bound to the statement it claims to verify.
-		words
+		// Absorbing them is what binds the circuit to the statement it claims to verify. A word
+		// wire is eight little-endian bytes, which is how the native writes one.
+		let wires = words
 			.iter()
-			.map(|_| SymbolicWord::wire(&self.shared, self.shared.input_wire("observe_words")))
+			.map(|_| self.shared.input_wire("observe_words"))
+			.collect::<Vec<_>>();
+		self.challenger.observe_words(&wires);
+		wires
+			.into_iter()
+			.map(|wire| SymbolicWord::wire(&self.shared, wire))
 			.collect()
 	}
 
@@ -254,10 +296,11 @@ impl WordIPVerifierChannel<B128> for Binius64BuilderChannel {
 		SymbolicElem::wires(&self.shared, selected[0], selected[1])
 	}
 
-	fn sample_bits(&mut self, _bits: usize) -> SymbolicWord {
-		// UNCONSTRAINED, twice over: the index should come from the Fiat-Shamir state, and it
-		// should be masked to `bits` bits, which the FRI code relies on rather than asserting.
-		SymbolicWord::wire(&self.shared, self.shared.input_wire("sample_bits"))
+	fn sample_bits(&mut self, bits: usize) -> SymbolicWord {
+		// The gadget masks to `bits` with a real gate, so the result provably lies below `2^bits`
+		// and a query index needs no separate range check.
+		let wire = self.challenger.sample_bits(bits);
+		SymbolicWord::wire(&self.shared, wire)
 	}
 
 	fn pack_words(&mut self, words: &[SymbolicWord]) -> Vec<SymbolicElem> {
@@ -286,7 +329,10 @@ impl MerkleIPVerifierChannel<B128> for Binius64BuilderChannel {
 		leaf_size: usize,
 		depth: usize,
 	) -> Result<Commitment, merkle_channel::Error> {
-		let root = self.input_digest("merkle_root");
+		// The native reads a root through `message()`, so it is absorbed. The layer, branch and
+		// leaf digests below are not: those come from `decommitment()`, which reads without
+		// observing, because the root already binds them.
+		let root = self.observe_digest("merkle_root");
 		Ok(Commitment {
 			root,
 			leaf_size,

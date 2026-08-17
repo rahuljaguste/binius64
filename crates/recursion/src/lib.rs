@@ -18,24 +18,28 @@
 //! operations in the same order, and one cursor pairs what the second saw with the wires the first
 //! allocated.
 //!
-//! # Status: a skeleton, and not sound
+//! # Status: complete, and not yet reviewed
 //!
-//! One gadget is still missing, so a value that ought to be derived is left as a circuit input:
+//! Every value the verifier derives is now derived in circuit. The Fiat-Shamir state was the last
+//! gadget left out, and [`challenger`] supplies it: `sample` and `sample_bits` return its output
+//! rather than free wires, so a challenge is tied to the transcript that produced it and a prover
+//! can no longer pick its own.
 //!
-//! - **The Fiat-Shamir state.** `sample` and `sample_bits` return free wires rather than the
-//!   challenger's output, so nothing ties a challenge to the transcript that produced it.
+//! What is constrained is the verifier's arithmetic — the sumcheck folding, the eq-indicator and
+//! Lagrange evaluations, the monster multilinear, every `assert_zero` along the way, both field
+//! gadgets that used to be bare hints — and now the transcript binding as well.
 //!
-//! What *is* constrained is the verifier's arithmetic: the sumcheck folding, the eq-indicator and
-//! Lagrange evaluations, the monster multilinear, every `assert_zero` along the way, and both field
-//! gadgets that used to be bare hints.
-//!
-//! The Merkle commitments are constrained too, by [`merkle`].
+//! The Merkle commitments are constrained by [`merkle`].
 //! An opened leaf is hashed and climbed to a decommitted layer the root fixes.
 //! A committed vector has its tree rebuilt over it.
 //! Both keep their values as circuit inputs, since those values are proof data.
 //!
-//! A circuit built here still accepts proofs it should reject: a prover picks its own challenges.
-//! Driving [`challenger`] from `sample` and `sample_bits` is what removes the bullet above.
+//! **This has not had an independent soundness review.** The end-to-end test is real evidence, not
+//! a proof: the circuit derives its own challenges and then checks relations that hold only for the
+//! challenges the native transcript produced, so a divergence in the absorbed byte stream would
+//! leave it unsatisfiable. That covers the honest path. It does not establish that no *dishonest*
+//! witness satisfies the circuit, which is the property that matters and which wants a reader who
+//! can reason about the binding independently.
 
 pub mod challenger;
 mod channel;

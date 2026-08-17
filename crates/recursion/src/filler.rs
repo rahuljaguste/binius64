@@ -34,9 +34,9 @@ use crate::{
 /// diverging in opposite directions still add up, and every later value would land in the wrong
 /// wire silently.
 ///
-/// It exists because the skeleton leaves the Fiat-Shamir state unconstrained.
-/// Those wires carry values the circuit ought to derive.
-/// As gadgets land the recorded list shrinks, until only the proof itself remains.
+/// The recorded list is now the proof itself: the Fiat-Shamir state is derived in circuit, so
+/// challenges are no longer filled here, and what remains is the values a verifier genuinely reads
+/// off the tape.
 ///
 /// The transcript is read directly rather than through a `VerifierMerkleTranscriptChannel`.
 /// That channel consumes the layer and branch digests internally, never handing them back.
@@ -117,8 +117,9 @@ where
 	}
 
 	fn sample(&mut self) -> B128 {
+		// The circuit derives its own challenges now, so this records no wire. The value is still
+		// drawn, because the replay must advance the native transcript in step.
 		let value = IPVerifierChannel::<B128>::sample(self.transcript.borrow_mut());
-		self.fill_elem("sample", value);
 		value
 	}
 
@@ -167,8 +168,8 @@ where
 	}
 
 	fn sample_bits(&mut self, bits: usize) -> Word {
+		// Derived in circuit, like `sample`, so no wire is recorded here either.
 		let value = WordIPVerifierChannel::<B128>::sample_bits(self.transcript.borrow_mut(), bits);
-		self.fill_word("sample_bits", value);
 		value
 	}
 
