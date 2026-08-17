@@ -51,6 +51,22 @@ impl Shared {
 		wire
 	}
 
+	/// Allocates a wire the witness must supply *and* the verifier reads, recording the operation.
+	///
+	/// The distinction is what the recorded circuit is a statement *about*. A witness wire is
+	/// quantified existentially: a circuit whose every input is one proves only that some
+	/// assignment exists. An inout wire is fixed by whoever checks the proof, so it names the thing
+	/// being claimed.
+	///
+	/// Proof data stays witness — it is bound by the challenger or by a Merkle root, and nobody
+	/// checking the proof holds it. The inner statement and any delegated claim do not: they are
+	/// what the proof is asserting, so they go here.
+	pub fn inout_wire(&self, kind: &'static str) -> Wire {
+		let wire = self.builder.add_inout();
+		self.inputs.borrow_mut().push(Input { wire, kind });
+		wire
+	}
+
 	/// The wires the witness must supply, in allocation order.
 	pub fn inputs(&self) -> Vec<Input> {
 		self.inputs.borrow().clone()

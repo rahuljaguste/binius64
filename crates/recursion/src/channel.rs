@@ -102,9 +102,12 @@ pub enum PublicValuePolicy {
 impl Binius64BuilderChannel {
 	/// Creates a channel over a fresh builder.
 	///
-	/// The inner statement is not among the circuit's inputs yet: `IOPVerifier::verify` lifts it
-	/// through `From<Word>`, so it reaches the channel already concrete and is baked in. Taking it
-	/// as inout wires is BINIUS-433.
+	/// The inner statement enters through [`observe_words`] as inout wires, so the recorded circuit
+	/// is a statement about that statement rather than an existential over all of them
+	/// (BINIUS-433). Proof data stays on witness wires: it is bound by the challenger or by a
+	/// Merkle root, and nobody checking the proof holds it.
+	///
+	/// [`observe_words`]: WordIPVerifierChannel::observe_words
 	pub fn new() -> Self {
 		Self::with_public_value_policy(PublicValuePolicy::Constrain)
 	}
@@ -290,7 +293,14 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 			PublicValuePolicy::Constrain => f.call::<SymbolicElem>(inputs),
 			// Taken as a claim. The replay computes the value natively and writes it here; nothing
 			// in the circuit ties it to `f`, which is the whole point and the whole danger.
-			PublicValuePolicy::Delegate => self.input_elem("public_value"),
+			//
+			// Inout, so the claim is visible to whoever checks the proof. A claim nobody can see
+			// is one nobody can discharge, and discharging it is the entire plan for making this
+			// policy sound.
+			PublicValuePolicy::Delegate => {
+				let element: Element = array::from_fn(|_| self.shared.inout_wire("public_value"));
+				self.elem(element)
+			}
 		}
 	}
 }
@@ -303,11 +313,17 @@ impl WordIPVerifierChannel<B128> for Binius64BuilderChannel {
 		// reads it symbolically instead of baking it in as constants. That is what makes the
 		// recorded circuit verify a *statement* rather than one fixed instance of it.
 		//
-		// Absorbing them is what binds the circuit to the statement it claims to verify. A word
-		// wire is eight little-endian bytes, which is how the native writes one.
+		// Inout, not witness: this is what the recorded circuit is a statement *about*. As witness
+		// wires it would prove only that some statement and some proof verify together, which any
+		// valid proof of anything satisfies — useless to aggregate. As inout they are fixed by
+		// whoever checks the proof.
+		//
+		// Absorbing them is separate and still needed: it ties them to the challenges, so they
+		// cannot be varied against a fixed transcript. A word wire is eight little-endian bytes,
+		// which is how the native writes one.
 		let wires = words
 			.iter()
-			.map(|_| self.shared.input_wire("observe_words"))
+			.map(|_| self.shared.inout_wire("observe_words"))
 			.collect::<Vec<_>>();
 		self.challenger.observe_words(&wires);
 		wires

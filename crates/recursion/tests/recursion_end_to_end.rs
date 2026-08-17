@@ -372,3 +372,79 @@ fn delegating_public_values_removes_the_inner_proportional_cost() {
 		.populate_wire_witness(&mut filler)
 		.expect("the delegated circuit is satisfied by the replayed witness");
 }
+
+/// The recorded circuit is a statement about a *particular* inner statement, not an existential.
+///
+/// With the statement on witness wires the circuit proves only that some statement and some proof
+/// verify together, which any valid proof of anything satisfies. Aggregating those would prove
+/// that something was verified, not that these transactions were. Putting the statement in the
+/// public segment is what makes the claim specific.
+#[test]
+fn the_recorded_circuit_names_the_statement_it_verified() {
+	let proved = prove_crc64();
+	let n_statement = proved.witness.inout().len();
+	assert!(n_statement > 0, "the fixture must have a statement to name");
+
+	let constrained = record(&proved);
+	assert_eq!(
+		constrained.circuit.constraint_system().n_inout,
+		n_statement,
+		"the inner statement must be the recorded circuit's public statement"
+	);
+
+	// Delegation adds the claim to it: one B128 over two wires. A claim nobody can read is a
+	// claim nobody can discharge.
+	let delegated = record_delegated(&proved);
+	assert_eq!(
+		delegated.circuit.constraint_system().n_inout,
+		n_statement + 2,
+		"a delegated claim must be public alongside the statement"
+	);
+
+	// It is still a circuit the replay satisfies, with the statement now public.
+	let mut filler = constrained.circuit.new_witness_filler();
+	replay(&proved, &constrained, &mut filler);
+	constrained
+		.circuit
+		.populate_wire_witness(&mut filler)
+		.expect("the recorded circuit is satisfied with its statement made public");
+}
+
+/// A recursion proof is bound to the statement it names, and rejects any other.
+///
+/// This is the point of the public segment. With the statement on witness wires there would be
+/// nothing to disagree with: the verifier would supply no statement and accept the proof on its
+/// own terms.
+#[test]
+fn a_recursion_proof_rejects_a_different_statement() {
+	let proved0 = prove_crc64();
+	let recorded = record(&proved0);
+
+	let mut filler = recorded.circuit.new_witness_filler();
+	replay(&proved0, &recorded, &mut filler);
+	recorded.circuit.populate_wire_witness(&mut filler).unwrap();
+	let witness = filler.into_value_vec();
+
+	let verifier =
+		Verifier::<StdHashSuite>::setup(recorded.circuit.constraint_system().clone(), LOG_INV_RATE)
+			.unwrap();
+	let prover = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier.clone()).unwrap();
+	let mut pt = ProverTranscript::new(StdChallenger::default());
+	prover.prove(&witness, &mut pt).unwrap();
+	let proof = pt.finalize();
+
+	// The statement it was proved for verifies.
+	let mut vt = VerifierTranscript::new(StdChallenger::default(), proof.clone());
+	verifier.verify(witness.inout(), &mut vt).unwrap();
+	vt.finalize().unwrap();
+
+	// Any other does not. One flipped bit of the named statement is enough.
+	let mut tampered = witness.inout().to_vec();
+	assert!(!tampered.is_empty(), "the recorded circuit must name a statement to tamper");
+	tampered[0] = Word(tampered[0].0 ^ 1);
+	let mut vt = VerifierTranscript::new(StdChallenger::default(), proof);
+	assert!(
+		verifier.verify(&tampered, &mut vt).is_err(),
+		"a recursion proof must not verify against a statement it did not name"
+	);
+}
