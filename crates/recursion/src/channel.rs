@@ -345,9 +345,23 @@ impl MerkleIPVerifierChannel<B128> for Binius64BuilderChannel {
 	/// The opened values stay circuit inputs, since they are proof data.
 	/// They stop being *free*: each leaf is hashed and climbed to a layer the root fixes.
 	///
-	/// The index is a wire, so no range check is possible while the circuit is built.
-	/// An opening is verified at the index reduced modulo the leaf count.
-	/// Masking the sampled index so that reduction is a no-op is BINIUS-470.
+	/// An opening is verified at the index reduced modulo the leaf count, since the index is a wire
+	/// and the multiplexer addressing the layer reads only `ceil(log2(N))` selector bits.
+	///
+	/// That reduction is a no-op, which is what BINIUS-470 asked for. [`sample_bits`] masks with a
+	/// real gate, so an index provably lies below `2^bits`, and every caller shifts it to exactly
+	/// the width of the tree it addresses: an input oracle by its `log_lift` against a depth of
+	/// `index_bits - log_lift`, a FRI round by its arity against `index_bits` less the arities
+	/// consumed so far, and the terminal codeword by all of them. The fit is exact at each step,
+	/// with no slack.
+	///
+	/// It is exact rather than slack by construction, which is worth a word of caution: the native
+	/// channel *asserts* an index is in range and aborts otherwise, while this one silently
+	/// reduces. Nothing reaches that today. But a parameter change that broke the fit above would
+	/// stop the native verifier in testing and leave this one quietly verifying a different leaf
+	/// than the transcript named.
+	///
+	/// [`sample_bits`]: WordIPVerifierChannel::sample_bits
 	fn recv_openings(
 		&mut self,
 		commitment: &Commitment,
