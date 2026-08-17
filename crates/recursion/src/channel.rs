@@ -109,6 +109,29 @@ pub struct Binius64BuilderChannel {
 	///
 	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
 	public_values: PublicValuePolicy,
+	/// The claims [`compute_public_value`] left behind under a delegating policy, in the order the
+	/// verifier reached them.
+	///
+	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
+	delegated_claims: Vec<DelegatedClaimWires>,
+}
+
+/// One claim a delegating [`compute_public_value`] left behind: the point it published or held,
+/// and the free value wire.
+///
+/// Under [`PublicValuePolicy::Delegate`] the inputs are the published inout copies; under
+/// [`PublicValuePolicy::Collect`] they are the verifier's own elements. Either way the pair is
+/// what a batched discharge of this circuit's claims consumes. The elements hold weak handles, so
+/// keeping them does not keep the builder alive — but using them after the build panics, so parse
+/// and drop them before [`AggregationRecorder::build`].
+///
+/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
+#[derive(Clone)]
+pub struct DelegatedClaimWires {
+	/// The claim's point: the flat public-derived inputs, in the order the claim's layout fixes.
+	pub inputs: Vec<SymbolicElem>,
+	/// The claimed value, on a free wire pair.
+	pub value: SymbolicElem,
 }
 
 /// Records several verifier runs into one circuit.
@@ -150,6 +173,15 @@ impl AggregationRecorder {
 		Self::with_public_value_policy(PublicValuePolicy::Delegate)
 	}
 
+	/// Records with computed public values kept for this circuit's own batched discharge.
+	///
+	/// See [`PublicValuePolicy::Collect`]: nothing per-proof reaches the public statement, and the
+	/// result is sound only once [`Self::discharge_channel`] batches the collected claims and the
+	/// one collapsed claim that leaves behind is discharged.
+	pub fn with_collected_public_values() -> Self {
+		Self::with_public_value_policy(PublicValuePolicy::Collect)
+	}
+
 	fn with_public_value_policy(public_values: PublicValuePolicy) -> Self {
 		Self {
 			shared: Rc::new(Shared::new()),
@@ -174,7 +206,31 @@ impl AggregationRecorder {
 		);
 		let run = self.next_run.get();
 		self.next_run.set(run + 1);
-		Binius64BuilderChannel::joining(Rc::clone(&self.shared), self.public_values, Some(run))
+		Binius64BuilderChannel::joining(
+			Rc::clone(&self.shared),
+			self.public_values,
+			Some(format!("proof[{run}]")),
+		)
+	}
+
+	/// A channel for the level's own batched discharge of the claims its runs collected.
+	///
+	/// It records into the same circuit, after the runs, under
+	/// [`Delegate`](PublicValuePolicy::Delegate): the batched terminal's one combined basis
+	/// evaluation becomes the level's own published claim, whatever policy the runs used. Like
+	/// [`Self::channel`] it gets a fresh Fiat-Shamir state — the batched discharge is its own
+	/// protocol with its own transcript — and requires the previous channel dropped.
+	pub fn discharge_channel(&self) -> Binius64BuilderChannel {
+		assert_eq!(
+			Rc::strong_count(&self.shared),
+			1,
+			"the previous run's channel must be dropped before the discharge is recorded"
+		);
+		Binius64BuilderChannel::joining(
+			Rc::clone(&self.shared),
+			PublicValuePolicy::Delegate,
+			Some("batched_discharge".to_string()),
+		)
 	}
 
 	/// Compiles everything recorded so far.
@@ -227,6 +283,22 @@ pub enum PublicValuePolicy {
 	/// `docs/superpowers/specs/2026-08-17-monster-eval-delegation-design.md`. That machinery does
 	/// not exist yet, so this exists to measure what it would buy, not to be deployed.
 	Delegate,
+	/// Take the result as a witness wire, keeping the claim for this circuit's own batched
+	/// discharge to consume.
+	///
+	/// Where [`Delegate`](Self::Delegate) publishes each claim for someone *outside* the circuit
+	/// to discharge, this keeps it internal: the value lands on a free witness wire, the claim's
+	/// point is whatever elements the verifier already holds, and nothing reaches the public
+	/// statement. The claims are handed to
+	/// [`take_delegated_claims`](Binius64BuilderChannel::take_delegated_claims), whose caller runs
+	/// a batched discharge over the same circuit and publishes only that discharge's one collapsed
+	/// claim. That is what stops a level's public statement growing by one claim per child.
+	///
+	/// The soundness story shifts accordingly: the free value wires are constrained *through* the
+	/// in-circuit batched sumcheck to the collapsed claim, so discharging that one claim
+	/// discharges them all. A circuit built with this policy whose claims are never batched is as
+	/// unsound as a [`Delegate`](Self::Delegate) one whose claims are never discharged.
+	Collect,
 }
 
 impl Binius64BuilderChannel {
@@ -250,6 +322,14 @@ impl Binius64BuilderChannel {
 		Self::with_public_value_policy(PublicValuePolicy::Delegate)
 	}
 
+	/// Creates a channel that keeps computed public values for an in-circuit batched discharge.
+	///
+	/// See [`PublicValuePolicy::Collect`]; the aggregation form is
+	/// [`AggregationRecorder::with_collected_public_values`].
+	pub fn with_collected_public_values() -> Self {
+		Self::with_public_value_policy(PublicValuePolicy::Collect)
+	}
+
 	fn with_public_value_policy(public_values: PublicValuePolicy) -> Self {
 		Self::joining(Rc::new(Shared::new()), public_values, None)
 	}
@@ -260,11 +340,15 @@ impl Binius64BuilderChannel {
 	/// its own transcript, so verifying several in one circuit means several challengers, not one
 	/// driven several times. Sharing a challenger across proofs would derive challenges no prover
 	/// ever used and leave the circuit unsatisfiable.
-	fn joining(shared: Rc<Shared>, public_values: PublicValuePolicy, run: Option<usize>) -> Self {
-		// A standalone recording keeps the root path, so its names are unchanged. A run within an
-		// aggregate is namespaced by which proof it is.
-		let builder = match run {
-			Some(run) => shared.builder().subcircuit(format!("proof[{run}]")),
+	fn joining(
+		shared: Rc<Shared>,
+		public_values: PublicValuePolicy,
+		label: Option<String>,
+	) -> Self {
+		// A standalone recording keeps the root path, so its names are unchanged. A section within
+		// an aggregate is namespaced by which proof — or which discharge — it is.
+		let builder = match label {
+			Some(label) => shared.builder().subcircuit(label),
 			None => shared.builder().clone(),
 		};
 		let challenger = Sha256Challenger::new(&builder);
@@ -276,6 +360,7 @@ impl Binius64BuilderChannel {
 			n_assertions: 0,
 			scheme: BinaryMerkleTreeScheme::new(),
 			n_merkle_checks: 0,
+			delegated_claims: Vec::new(),
 		}
 	}
 
@@ -312,6 +397,38 @@ impl Binius64BuilderChannel {
 	/// they hold weak handles to the builder, and using one afterwards panics.
 	pub fn build(self) -> Recorded {
 		Recorded::from_shared(self.shared)
+	}
+
+	/// Hands over the claims a delegating [`compute_public_value`] left behind, in the order the
+	/// verifier reached them.
+	///
+	/// A caller aggregating several runs collects each run's claims after its verification and
+	/// hands the lot to a batched discharge recorded over [`AggregationRecorder`]'s
+	/// [`discharge_channel`](AggregationRecorder::discharge_channel).
+	///
+	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
+	pub fn take_delegated_claims(&mut self) -> Vec<DelegatedClaimWires> {
+		std::mem::take(&mut self.delegated_claims)
+	}
+
+	/// Absorbs existing elements into this channel's Fiat-Shamir state, allocating nothing.
+	///
+	/// [`IPVerifierChannel::observe_many`] observes *concrete* values by allocating fresh input
+	/// wires. A batched discharge instead binds values already on wires — its children's claims —
+	/// before drawing its batching challenge, or a witness could pick claim values after seeing
+	/// it. One call absorbs the whole slice, turning the challenger exactly once, which is what
+	/// the native side's single scalar-slice observe does; recording, replay and the native prover
+	/// must all absorb the same flat run.
+	pub fn absorb_claim_elems(&mut self, elems: &[SymbolicElem]) {
+		let builder = &self.builder;
+		let words = elems
+			.iter()
+			.flat_map(|elem| {
+				let (lo, hi) = elem.to_wires(builder);
+				[lo, hi]
+			})
+			.collect::<Vec<_>>();
+		self.challenger.observe_words(&words);
 	}
 
 	/// Allocates the `(lo, hi)` pair one field element occupies, as circuit inputs.
@@ -405,10 +522,8 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 				// which half of the element it failed in.
 				let n = self.n_assertions;
 				self.n_assertions += 1;
-				self.builder
-					.assert_zero(format!("assert_zero[{n}].lo"), lo);
-				self.builder
-					.assert_zero(format!("assert_zero[{n}].hi"), hi);
+				self.builder.assert_zero(format!("assert_zero[{n}].lo"), lo);
+				self.builder.assert_zero(format!("assert_zero[{n}].hi"), hi);
 				Ok(())
 			}
 		}
@@ -426,25 +541,46 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 			// Taken as a claim. The replay computes the value natively and writes it here; nothing
 			// in the circuit ties it to `f`, which is the whole point and the whole danger.
 			//
-			// Inout, so the claim is visible to whoever checks the proof. A claim nobody can see
-			// is one nobody can discharge, and discharging it is the entire plan for making this
-			// policy sound.
+			// Under `Delegate` the claim is inout, so it is visible to whoever checks the proof. A
+			// claim nobody can see is one nobody can discharge, and discharging it is the entire
+			// plan for making this policy sound.
 			//
 			// The point goes out with the value. Discharging means evaluating `f` where the
 			// verifier said it was evaluated and comparing, so a value on its own is uncheckable —
 			// a prover would be free to pair an honest value with a point it never used. These are
 			// the challenge-derived inputs, so they are logarithmic in the circuit, and pinning
 			// each to its wire costs two zero constraints.
-			PublicValuePolicy::Delegate => {
+			//
+			// Under `Collect` nothing is published and nothing is pinned: the claim's point stays
+			// the elements the verifier already holds, its value is one free witness wire pair,
+			// and the pair goes to `take_delegated_claims` for this circuit's own batched
+			// discharge to consume.
+			PublicValuePolicy::Delegate | PublicValuePolicy::Collect => {
+				let publish = self.public_values == PublicValuePolicy::Delegate;
 				let builder = &self.builder;
+				let mut claim_inputs = Vec::with_capacity(inputs.len());
 				for (i, input) in inputs.iter().enumerate() {
-					let public: Element =
-						array::from_fn(|_| self.shared.inout_wire("public_value_input"));
-					let (lo, hi) = input.to_wires(builder);
-					builder.assert_eq_v(format!("public_value_input[{i}]"), [lo, hi], public);
+					if publish {
+						let public: Element =
+							array::from_fn(|_| self.shared.inout_wire("public_value_input"));
+						let (lo, hi) = input.to_wires(builder);
+						builder.assert_eq_v(format!("public_value_input[{i}]"), [lo, hi], public);
+						claim_inputs.push(self.elem(public));
+					} else {
+						claim_inputs.push(input.clone());
+					}
 				}
-				let element: Element = array::from_fn(|_| self.shared.inout_wire("public_value"));
-				self.elem(element)
+				let element: Element = if publish {
+					array::from_fn(|_| self.shared.inout_wire("public_value"))
+				} else {
+					array::from_fn(|_| self.shared.input_wire("public_value"))
+				};
+				let value = self.elem(element);
+				self.delegated_claims.push(DelegatedClaimWires {
+					inputs: claim_inputs,
+					value: value.clone(),
+				});
+				value
 			}
 		}
 	}

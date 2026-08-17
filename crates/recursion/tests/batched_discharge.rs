@@ -373,25 +373,345 @@ fn measure_batched_discharge_against_one_by_one() {
 			})
 			.collect::<Vec<_>>();
 
+		// Each side is timed as the best of several runs: single shots at this scale swing by 2x
+		// on scheduler noise, and the minimum is the run the machine did not interrupt.
+		let best_of = |mut run: Box<dyn FnMut()>| {
+			(0..7)
+				.map(|_| {
+					let start = Instant::now();
+					run();
+					start.elapsed()
+				})
+				.min()
+				.expect("seven runs")
+		};
+
 		// One-by-one: N monster evaluations, timed over the same parsed claims.
-		let one_by_one = Instant::now();
-		for elems in &claim_elems {
-			let (point, value) = elems.split_at(elems.len() - 1);
-			assert_eq!(
-				evaluate_monster::<B128>(inner_cs, InoutSegment::Public, point),
-				Some(value[0])
-			);
-		}
-		let one_by_one = one_by_one.elapsed();
+		let claim_elems_ref = &claim_elems;
+		let one_by_one = best_of(Box::new(move || {
+			for elems in claim_elems_ref {
+				let (point, value) = elems.split_at(elems.len() - 1);
+				assert_eq!(
+					evaluate_monster::<B128>(inner_cs, InoutSegment::Public, point),
+					Some(value[0])
+				);
+			}
+		}));
 
 		let proof = prove_batch(&fixture, &claim_elems);
-		let batched = Instant::now();
-		verify_batch(&fixture, &claim_elems, proof).expect("the extended batch must discharge");
-		let batched = batched.elapsed();
+		verify_batch(&fixture, &claim_elems, proof.clone())
+			.expect("the extended batch must discharge");
+		let fixture_ref = &fixture;
+		let batched = best_of(Box::new(move || {
+			verify_batch(fixture_ref, claim_elems_ref, proof.clone()).unwrap();
+		}));
 
 		println!(
 			"MEASURE n={n}: one-by-one {one_by_one:?}  batched-verify {batched:?}  ratio {:.2}x",
 			one_by_one.as_secs_f64() / batched.as_secs_f64()
 		);
 	}
+}
+
+/// A level batches its children's claims in-circuit and publishes ONE collapsed claim.
+///
+/// Three proofs are verified under the `Collect` policy — their monster claims stay on internal
+/// wires — and the level's own batched discharge, recorded into the same circuit, constrains
+/// those wires and delegates only its terminal's combined basis evaluation. The public statement
+/// then carries the three child statements and one collapsed claim, which discharges at the level
+/// above; without the collapse it carries one claim per child.
+///
+/// The rejections tell the story from three sides: a corrupted child claim leaves the circuit
+/// unsatisfiable (the in-circuit checks own it), a corrupted batch message likewise (the
+/// in-circuit sumcheck owns it), and a corrupted collapsed claim leaves the circuit satisfied —
+/// delegation is precisely the removal of that constraint — and is caught by
+/// `discharge_collapsed` one level up.
+#[test]
+fn a_level_collapses_its_childrens_claims_into_one() {
+	use binius_frontend::CircuitStat;
+	use binius_recursion::{
+		AggregationRecorder, WitnessFillerChannel as Filler,
+		batch::{claim_elems_flat, record_batched_discharge, replay_batched_discharge},
+	};
+	use binius_verifier::delegated_batch::{
+		Error as CollapsedError, collapsed_claim_words, discharge_collapsed,
+	};
+	use binius_verifier::delegated_claim::claim_words;
+
+	let proofs: Vec<Proved> = (0..3u64)
+		.map(|i| {
+			prove_crc64_message([
+				0x0123456789abcdef ^ i,
+				0xfedcba9876543210,
+				i + 1,
+				u64::MAX - i,
+			])
+		})
+		.collect();
+	let inner_cs = proofs[0].verifier.constraint_system().clone();
+
+	// --- record: children under Collect, the discharge under Delegate ---
+	let recorder = AggregationRecorder::with_collected_public_values();
+	let mut claim_wires = Vec::new();
+	for proved in &proofs {
+		let mut channel = proved
+			.verifier
+			.iop_compiler()
+			.create_channel(recorder.channel());
+		let inout = channel.observe_words(proved.witness.inout());
+		proved
+			.verifier
+			.iop_verifier()
+			.verify(&inout, &mut channel)
+			.expect("the symbolic run records rather than checks");
+		let mut inner = channel.finish().unwrap();
+		claim_wires.extend(inner.take_delegated_claims());
+	}
+	assert_eq!(claim_wires.len(), proofs.len(), "one claim per child");
+	{
+		let mut discharge = recorder.discharge_channel();
+		record_batched_discharge(&mut discharge, &inner_cs, InoutSegment::Public, &claim_wires)
+			.expect("recording a batched discharge cannot fail on wires");
+	}
+	drop(claim_wires);
+	let recorded = recorder.build();
+
+	// --- replay: the three proofs, then the batch over its own native proof ---
+	let replay_all = |tamper_batch_proof: bool| -> (binius_frontend::WitnessFiller<'_>, Vec<u8>) {
+		let mut filler = recorded.circuit.new_witness_filler();
+		let mut remaining = recorded.inputs.clone();
+		let mut claims: Vec<(Vec<B128>, B128)> = Vec::new();
+		for proved in &proofs {
+			let mut transcript =
+				VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
+			let filler_channel =
+				Filler::<_, StdChallenger, StdHashSuite>::with_collected_public_values(
+					&mut transcript,
+					&mut filler,
+					remaining,
+				);
+			let mut channel = proved
+				.verifier
+				.iop_compiler()
+				.create_channel(filler_channel);
+			let inout = channel.observe_words(proved.witness.inout());
+			proved
+				.verifier
+				.iop_verifier()
+				.verify(&inout, &mut channel)
+				.unwrap();
+			let mut inner = channel.finish().unwrap();
+			claims.extend(inner.take_delegated_claims());
+			remaining = inner.into_remaining();
+		}
+		assert_eq!(claims.len(), proofs.len());
+
+		// The level's own batch proof, over the claims the replays produced, bound the same way.
+		let key_collection = build_key_collection(&inner_cs, InoutSegment::Public);
+		let layout = MonsterEvalLayout::for_constraint_system(&inner_cs, InoutSegment::Public);
+		let parsed: Vec<DelegatedClaim<B128>> = claims
+			.iter()
+			.map(|(inputs, value)| {
+				let mut elems = inputs.clone();
+				elems.push(*value);
+				DelegatedClaim::parse(&layout, &elems).expect("a collected claim fits its layout")
+			})
+			.collect();
+		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
+		prover_transcript
+			.observe()
+			.write_scalar_slice(&claim_elems_flat(&claims));
+		prove_batched_discharge(
+			&inner_cs,
+			InoutSegment::Public,
+			&key_collection,
+			&parsed,
+			&mut prover_transcript,
+		);
+		let mut batch_proof = prover_transcript.finalize();
+		if tamper_batch_proof {
+			// The first per-operation sum, broken: the in-circuit sum gate must refuse it.
+			batch_proof[0] ^= 1;
+		}
+
+		let mut transcript = VerifierTranscript::new(StdChallenger::default(), batch_proof.clone());
+		let filler_channel = Filler::<_, StdChallenger, StdHashSuite>::with_delegated_public_values(
+			&mut transcript,
+			&mut filler,
+			remaining,
+		);
+		match replay_batched_discharge(filler_channel, &inner_cs, InoutSegment::Public, &claims) {
+			Ok(channel) => {
+				let remaining = channel.into_remaining();
+				assert!(remaining.is_empty(), "{} wires unfilled", remaining.len());
+			}
+			Err(error) => {
+				assert!(tamper_batch_proof, "an honest batch replay must not fail: {error}");
+			}
+		}
+		(filler, batch_proof)
+	};
+
+	let (mut filler, _batch_proof) = replay_all(false);
+	recorded
+		.circuit
+		.populate_wire_witness(&mut filler)
+		.expect("the collapsed level is satisfied by an honest replay");
+	let witness = filler.into_value_vec();
+
+	// --- THE COLLAPSE, measured ---
+	let public = witness.inout();
+	let n_statements: usize = proofs.iter().map(|p| p.witness.inout().len()).sum();
+	let collapsed = collapsed_claim_words(&inner_cs, InoutSegment::Public);
+	assert_eq!(
+		public.len(),
+		n_statements + collapsed,
+		"the statement must carry the child statements and ONE collapsed claim"
+	);
+	let per_child = claim_words(&inner_cs, InoutSegment::Public);
+	let uncollapsed = n_statements + proofs.len() * per_child;
+	println!(
+		"COLLAPSE k={}: statement {} words (was {}), collapsed claim {} vs {} per-child claims of {}",
+		proofs.len(),
+		public.len(),
+		uncollapsed,
+		collapsed,
+		proofs.len(),
+		per_child,
+	);
+
+	// --- the collapsed claim discharges at the level above, and only honestly ---
+	let to_elems = |words: &[Word]| -> Vec<B128> {
+		words
+			.chunks_exact(2)
+			.map(|pair| B128::new(u128::from(pair[0].0) | (u128::from(pair[1].0) << 64)))
+			.collect()
+	};
+	let collapsed_elems = to_elems(&public[n_statements..]);
+	discharge_collapsed(&inner_cs, InoutSegment::Public, &collapsed_elems)
+		.expect("an honest collapsed claim must discharge");
+
+	// A corrupted collapsed value: the circuit stays satisfied — the value is delegated, that is
+	// the point — and the level above is what rejects it.
+	let mut tampered = collapsed_elems.clone();
+	let last = tampered.len() - 1;
+	tampered[last] += B128::ONE;
+	assert!(matches!(
+		discharge_collapsed(&inner_cs, InoutSegment::Public, &tampered),
+		Err(CollapsedError::CollapsedMismatch)
+	));
+	// A corrupted input in the collapsed claim's point likewise.
+	let mut tampered = collapsed_elems.clone();
+	tampered[0] += B128::ONE;
+	assert!(
+		discharge_collapsed(&inner_cs, InoutSegment::Public, &tampered).is_err(),
+		"a moved collapsed point must be rejected"
+	);
+
+	// --- corrupting any one CHILD's claim leaves the circuit unsatisfiable ---
+	// The children's claim values are the first `public_value` wires (two per claim, low half
+	// first); the batch section's collapsed value comes after them.
+	let claim_value_wires: Vec<_> = recorded
+		.inputs
+		.iter()
+		.filter(|input| input.kind == "public_value")
+		.collect();
+	assert!(claim_value_wires.len() >= 2 * proofs.len() + 2);
+	for child in 0..proofs.len() {
+		let (mut filler, _) = replay_all(false);
+		let wire = claim_value_wires[2 * child].wire;
+		filler[wire] = Word(filler[wire].0 ^ 1);
+		recorded
+			.circuit
+			.populate_wire_witness(&mut filler)
+			.expect_err("a corrupted child claim must leave the circuit unsatisfiable");
+	}
+
+	// --- and so does a corrupted batch message, past the claims themselves ---
+	let (mut filler, _) = replay_all(true);
+	recorded
+		.circuit
+		.populate_wire_witness(&mut filler)
+		.expect_err("a corrupted per-operation sum must leave the circuit unsatisfiable");
+
+	// --- the batch section's in-circuit cost, against the uncollapsed shape ---
+	let uncollapsed_recorded = record_aggregate(&proofs);
+	let collapsed_stat = CircuitStat::collect(&recorded.circuit);
+	let uncollapsed_stat = CircuitStat::collect(&uncollapsed_recorded.circuit);
+	println!(
+		"COLLAPSE cost: gates {} (was {}), AND {} (was {}), BMUL {} (was {})",
+		collapsed_stat.n_gates,
+		uncollapsed_stat.n_gates,
+		collapsed_stat.n_and_constraints,
+		uncollapsed_stat.n_and_constraints,
+		collapsed_stat.n_bmul_constraints,
+		uncollapsed_stat.n_bmul_constraints,
+	);
+}
+
+/// A build and a replay disagreeing about the public-value policy fail loudly, in the new
+/// three-way world as in the old two-way one.
+///
+/// The mechanism is the wire cursor: `Delegate` allocates `public_value_input` wires before the
+/// `public_value`, `Collect` allocates only the `public_value`, and `Constrain` allocates
+/// neither, so a replay on the wrong policy fills a kind the build did not record at that
+/// position and the fill assertion names both sides. These two tests pin the two NEW mismatch
+/// directions — `Collect` against `Delegate` — since the `Constrain` pairs were loud before
+/// `Collect` existed and use the same cursor.
+#[test]
+#[should_panic(expected = "the replay diverged from the build")]
+fn a_collect_build_rejects_a_delegate_replay() {
+	let proved = prove_crc64_message([1, 2, 3, 4]);
+	let builder_channel = binius_recursion::Binius64BuilderChannel::with_collected_public_values();
+	let mut channel = proved
+		.verifier
+		.iop_compiler()
+		.create_channel(builder_channel);
+	let inout = channel.observe_words(proved.witness.inout());
+	proved
+		.verifier
+		.iop_verifier()
+		.verify(&inout, &mut channel)
+		.unwrap();
+	let recorded = channel.finish().unwrap().build();
+
+	let mut filler = recorded.circuit.new_witness_filler();
+	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
+	let filler_channel = binius_recursion::WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::
+		with_delegated_public_values(&mut transcript, &mut filler, recorded.inputs.clone());
+	let mut channel = proved
+		.verifier
+		.iop_compiler()
+		.create_channel(filler_channel);
+	let inout = channel.observe_words(proved.witness.inout());
+	let _ = proved.verifier.iop_verifier().verify(&inout, &mut channel);
+}
+
+#[test]
+#[should_panic(expected = "the replay diverged from the build")]
+fn a_delegate_build_rejects_a_collect_replay() {
+	let proved = prove_crc64_message([1, 2, 3, 4]);
+	let builder_channel = binius_recursion::Binius64BuilderChannel::with_delegated_public_values();
+	let mut channel = proved
+		.verifier
+		.iop_compiler()
+		.create_channel(builder_channel);
+	let inout = channel.observe_words(proved.witness.inout());
+	proved
+		.verifier
+		.iop_verifier()
+		.verify(&inout, &mut channel)
+		.unwrap();
+	let recorded = channel.finish().unwrap().build();
+
+	let mut filler = recorded.circuit.new_witness_filler();
+	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
+	let filler_channel = binius_recursion::WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::
+		with_collected_public_values(&mut transcript, &mut filler, recorded.inputs.clone());
+	let mut channel = proved
+		.verifier
+		.iop_compiler()
+		.create_channel(filler_channel);
+	let inout = channel.observe_words(proved.witness.inout());
+	let _ = proved.verifier.iop_verifier().verify(&inout, &mut channel);
 }

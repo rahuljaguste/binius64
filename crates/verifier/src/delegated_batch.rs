@@ -5,8 +5,8 @@
 //! [`crate::delegated_claim::discharge_all`] evaluates the monster once per claim, `O(N x CS)`
 //! work at the root. The claims are all evaluations of the same function, so they batch: a random
 //! coefficient collapses N claims into one sum, a sumcheck reduces that sum to a single point,
-//! and the root pays one monster-shaped evaluation plus `O(N log CS)` of equality-indicator
-//! arithmetic. At transaction scale that turns seconds of validator work into the cost of one
+//! and the root pays a monster-shaped evaluation per live operation — four at most, however many
+//! claims — plus `O(N log CS)` of equality-indicator arithmetic. At transaction scale that turns seconds of validator work into the cost of one
 //! discharge.
 //!
 //! ## The decomposition the argument runs over
@@ -354,9 +354,9 @@ where
 	}
 
 	// The basis side, as ONE value: a fresh challenge combines the per-operation checks, and the
-	// combined basis evaluation goes through the channel's public-value seam — natively that is
-	// one monster-shaped pass, in a circuit it is either constrained or left as this level's own
-	// collapsed claim.
+	// combined basis evaluation goes through the channel's public-value seam — natively that is a
+	// monster-shaped pass per live operation inside one call, in a circuit it is either
+	// constrained or left as this level's own collapsed claim.
 	//
 	// The combining challenge must come AFTER every sumcheck: the per-operation terminal errors
 	// are fixed by then, so a random combination of them vanishing means each vanished. Summing
@@ -475,7 +475,7 @@ pub struct BatchedBasisEvalFn<'a> {
 
 impl<'a> BatchedBasisEvalFn<'a> {
 	/// Wraps a constraint system for the batched terminal evaluation.
-	pub fn new(constraint_system: &'a ConstraintSystem, inout: InoutSegment) -> Self {
+	pub const fn new(constraint_system: &'a ConstraintSystem, inout: InoutSegment) -> Self {
 		Self {
 			constraint_system,
 			inout,

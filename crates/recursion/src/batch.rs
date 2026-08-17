@@ -1,0 +1,125 @@
+// Copyright 2026 The Binius Developers
+
+//! Recording and replaying a level's own batched discharge of its collected claims.
+//!
+//! A level that verifies k proofs under [`PublicValuePolicy::Collect`] holds k monster claims on
+//! internal wires. Running `binius_verifier::delegated_batch::verify_batched_discharge` over the
+//! same circuit — through [`AggregationRecorder::discharge_channel`] — constrains those k free
+//! value wires through the batched sumcheck, and leaves exactly one value unconstrained: the
+//! terminal's combined basis evaluation, published as the level's own collapsed claim. The
+//! statement then carries the k child statements and that one claim, instead of one claim per
+//! child; `discharge_collapsed` checks it one level up.
+//!
+//! Three runs must absorb the same claims before the batching challenge is drawn, or a witness
+//! could pick claim values after seeing it:
+//!
+//! - the recording, over claim *wires* ([`Binius64BuilderChannel::absorb_claim_elems`]);
+//! - the replay, over the concrete values, into the transcript without filling wires;
+//! - the native prover building that transcript, over the same values.
+//!
+//! [`claim_elems_flat`] fixes the shared flat order: each claim's point, then its value.
+//!
+//! [`PublicValuePolicy::Collect`]: crate::PublicValuePolicy::Collect
+//! [`AggregationRecorder::discharge_channel`]: crate::AggregationRecorder::discharge_channel
+
+use std::borrow::BorrowMut;
+
+use binius_core::constraint_system::{ConstraintSystem, InoutSegment};
+use binius_field::BinaryField128bGhash as B128;
+use binius_hash::binary_merkle_tree::HashSuite;
+use binius_transcript::{VerifierTranscript, fiat_shamir::Challenger};
+use binius_verifier::{
+	delegated_batch::{DelegatedClaim, Error as BatchError, verify_batched_discharge},
+	protocols::shift::MonsterEvalLayout,
+};
+
+use crate::{
+	WitnessFillerChannel,
+	channel::{Binius64BuilderChannel, DelegatedClaimWires},
+};
+
+/// The flat run all three sides absorb before the batching challenge: each claim's point, then
+/// its value, claims in collection order.
+pub fn claim_elems_flat(claims: &[(Vec<B128>, B128)]) -> Vec<B128> {
+	claims
+		.iter()
+		.flat_map(|(inputs, value)| inputs.iter().copied().chain([*value]))
+		.collect()
+}
+
+/// Parses collected claims against the inner system's layout, whatever the element type.
+fn parse_claims<E: Clone>(
+	layout: &MonsterEvalLayout,
+	claims: impl Iterator<Item = Vec<E>>,
+) -> Result<Vec<DelegatedClaim<E>>, BatchError> {
+	claims
+		.enumerate()
+		.map(|(index, elems)| {
+			DelegatedClaim::parse(layout, &elems).ok_or(BatchError::MalformedClaim { index })
+		})
+		.collect()
+}
+
+/// Records a batched discharge of the collected claims into the circuit the channel builds.
+///
+/// `channel` should come from
+/// [`AggregationRecorder::discharge_channel`](crate::AggregationRecorder::discharge_channel), so
+/// the terminal's combined basis evaluation is delegated and published as the level's collapsed
+/// claim. `constraint_system` is the *inner* one the claims are about — the system whose proofs
+/// this level verified.
+pub fn record_batched_discharge(
+	channel: &mut Binius64BuilderChannel,
+	constraint_system: &ConstraintSystem,
+	inout: InoutSegment,
+	claims: &[DelegatedClaimWires],
+) -> Result<(), BatchError> {
+	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+	// Bind every claim — wires here — before the batching challenge.
+	let flat = claims
+		.iter()
+		.flat_map(|claim| claim.inputs.iter().cloned().chain([claim.value.clone()]))
+		.collect::<Vec<_>>();
+	channel.absorb_claim_elems(&flat);
+	let parsed = parse_claims(
+		&layout,
+		claims.iter().map(|claim| {
+			let mut elems = claim.inputs.clone();
+			elems.push(claim.value.clone());
+			elems
+		}),
+	)?;
+	verify_batched_discharge(constraint_system, inout, &parsed, channel)
+}
+
+/// Replays a batched discharge over the transcript its native prover produced, filling the wires
+/// the recording allocated.
+///
+/// `claims` are the concrete values the per-proof replays collected
+/// ([`WitnessFillerChannel::take_delegated_claims`]); the transcript must hold a proof from
+/// `binius_prover::delegated_batch::prove_batched_discharge` over the same claims, bound with
+/// [`claim_elems_flat`]. Returns the channel for the caller to drain
+/// ([`WitnessFillerChannel::into_remaining`]).
+pub fn replay_batched_discharge<'a, 'c, T, Challenger_, H>(
+	mut channel: WitnessFillerChannel<'a, 'c, T, Challenger_, H>,
+	constraint_system: &ConstraintSystem,
+	inout: InoutSegment,
+	claims: &[(Vec<B128>, B128)],
+) -> Result<WitnessFillerChannel<'a, 'c, T, Challenger_, H>, BatchError>
+where
+	T: BorrowMut<VerifierTranscript<Challenger_>>,
+	Challenger_: Challenger,
+	H: HashSuite,
+{
+	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+	channel.absorb_claim_elems(&claim_elems_flat(claims));
+	let parsed = parse_claims(
+		&layout,
+		claims.iter().map(|(inputs, value)| {
+			let mut elems = inputs.clone();
+			elems.push(*value);
+			elems
+		}),
+	)?;
+	verify_batched_discharge(constraint_system, inout, &parsed, &mut channel)?;
+	Ok(channel)
+}

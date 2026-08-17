@@ -41,6 +41,7 @@
 //! witness satisfies the circuit, which is the property that matters and which wants a reader who
 //! can reason about the binding independently.
 
+pub mod batch;
 pub mod challenger;
 mod channel;
 mod filler;
@@ -50,7 +51,8 @@ mod shared;
 pub mod symbolic;
 
 pub use channel::{
-	AggregationRecorder, Binius64BuilderChannel, Commitment, PublicValuePolicy, Recorded,
+	AggregationRecorder, Binius64BuilderChannel, Commitment, DelegatedClaimWires,
+	PublicValuePolicy, Recorded,
 };
 pub use filler::WitnessFillerChannel;
 pub use symbolic::{SymbolicElem, SymbolicWord};

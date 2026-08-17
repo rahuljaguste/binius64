@@ -52,6 +52,12 @@ pub struct WitnessFillerChannel<'a, 'c, T, Challenger_, H: HashSuite> {
 	/// A mismatch is caught rather than silent: either a kind assertion fires or [`Self::finish`]
 	/// reports unfilled wires.
 	public_values: PublicValuePolicy,
+	/// The claims a delegating [`compute_public_value`] produced, as concrete values — the
+	/// counterpart of the builder channel's collection, for the replayer to hand to the native
+	/// batched-discharge prover.
+	///
+	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
+	delegated_claims: Vec<(Vec<B128>, B128)>,
 	_challenger_marker: PhantomData<Challenger_>,
 }
 
@@ -75,6 +81,19 @@ where
 		Self::with_public_value_policy(transcript, filler, wires, PublicValuePolicy::Delegate)
 	}
 
+	/// Replays against a build that kept its computed public values for an in-circuit batched
+	/// discharge.
+	///
+	/// See [`PublicValuePolicy::Collect`]; the claims come back from
+	/// [`Self::take_delegated_claims`] for the replayer to prove the batch over.
+	pub fn with_collected_public_values(
+		transcript: T,
+		filler: &'a mut WitnessFiller<'c>,
+		wires: Vec<Input>,
+	) -> Self {
+		Self::with_public_value_policy(transcript, filler, wires, PublicValuePolicy::Collect)
+	}
+
 	fn with_public_value_policy(
 		transcript: T,
 		filler: &'a mut WitnessFiller<'c>,
@@ -87,8 +106,31 @@ where
 			filler,
 			wires: wires.into_iter(),
 			public_values,
+			delegated_claims: Vec::new(),
 			_challenger_marker: PhantomData,
 		}
+	}
+
+	/// Hands over the claims the replay produced, as concrete values, in the order it reached
+	/// them — the filler-side counterpart of the builder channel's
+	/// [`take_delegated_claims`](crate::Binius64BuilderChannel::take_delegated_claims).
+	pub fn take_delegated_claims(&mut self) -> Vec<(Vec<B128>, B128)> {
+		std::mem::take(&mut self.delegated_claims)
+	}
+
+	/// Absorbs values into the transcript's Fiat-Shamir state without filling any wire.
+	///
+	/// The counterpart of the builder channel's
+	/// [`absorb_claim_elems`](crate::Binius64BuilderChannel::absorb_claim_elems): the build
+	/// absorbed existing wires and allocated nothing, so the replay must advance the native state
+	/// the same way and fill nothing. One call for the whole slice, exactly as the build turned
+	/// its challenger once.
+	pub fn absorb_claim_elems(&mut self, elems: &[B128])
+	where
+		T: BorrowMut<VerifierTranscript<Challenger_>>,
+		Challenger_: Challenger,
+	{
+		IPVerifierChannel::<B128>::observe_many(self.transcript.borrow_mut(), elems);
 	}
 
 	/// Checks that the replay consumed exactly the wires the build recorded.
@@ -196,6 +238,13 @@ where
 					self.fill_elem("public_value_input", input);
 				}
 				self.fill_elem("public_value", value);
+				self.delegated_claims.push((inputs.to_vec(), value));
+			}
+			// The build kept the claim internal: its point is the verifier's own wires, already
+			// filled wherever they came from, so only the free value wire is filled here.
+			PublicValuePolicy::Collect => {
+				self.fill_elem("public_value", value);
+				self.delegated_claims.push((inputs.to_vec(), value));
 			}
 		}
 		value
@@ -230,8 +279,7 @@ where
 
 	fn sample_bits(&mut self, bits: usize) -> Word {
 		// Derived in circuit, like `sample`, so no wire is recorded here either.
-		let value = WordIPVerifierChannel::<B128>::sample_bits(self.transcript.borrow_mut(), bits);
-		value
+		WordIPVerifierChannel::<B128>::sample_bits(self.transcript.borrow_mut(), bits)
 	}
 
 	// The build pairs up wires it already has, allocating none, so there is nothing to fill.
