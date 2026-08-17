@@ -41,6 +41,6 @@ mod verify;
 pub use error::Error;
 pub use shift_ind::evaluate_shift_inds;
 pub use verify::{
-	MonsterEvalLayout, OperatorData, VerifyOutput, check_eval, evaluate_monster, evaluate_words_mle,
-	verify,
+	MonsterEvalLayout, MonsterOperandScalars, OperatorData, VerifyOutput, check_eval,
+	evaluate_monster, evaluate_monster_basis, evaluate_words_mle, verify,
 };

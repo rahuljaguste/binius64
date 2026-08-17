@@ -370,6 +370,18 @@ pub struct ConstraintIndex {
 	constraint_index: u32,
 }
 
+impl ConstraintIndex {
+	/// The operand position within the constraint, below the operation's arity.
+	pub const fn operand_index(&self) -> usize {
+		self.operand_index as usize
+	}
+
+	/// The constraint's position within its operation's constraint list.
+	pub const fn constraint_index(&self) -> usize {
+		self.constraint_index as usize
+	}
+}
+
 /// Updates the list of `BuilderKey` objects with respect to an operand of an operation during
 /// `KeyCollection` construction.
 fn update_with_operand(

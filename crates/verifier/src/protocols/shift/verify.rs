@@ -496,6 +496,54 @@ pub fn evaluate_monster<F: BinaryField>(
 	Some(MonsterEvalFn::from_layout(constraint_system, inout, layout).call_native(point))
 }
 
+/// One explicit weight per operand slot of each operation, for [`evaluate_monster_basis`].
+///
+/// The monster derives these from its four lambdas — slot `k` of an operation carries
+/// `lambda^(k+1)` — so they never appear in its published point. A batched delegated-claim check
+/// needs them free: at its sumcheck's terminal point the operand axis carries equality-indicator
+/// weights, and isolating one operation means zero weights for the others.
+#[derive(Clone, Debug)]
+pub struct MonsterOperandScalars<F> {
+	/// The Zero operation's slot weights, `ZERO_ARITY` of them.
+	pub zero: Vec<F>,
+	/// The BitAnd operation's slot weights, `BITAND_ARITY` of them.
+	pub bitand: Vec<F>,
+	/// The IntMul operation's slot weights, `INTMUL_ARITY` of them.
+	pub intmul: Vec<F>,
+	/// The BinMul operation's slot weights, `BINMUL_ARITY` of them.
+	pub binmul: Vec<F>,
+}
+
+/// Evaluates the monster with explicit per-slot operand weights, natively.
+///
+/// This is [`evaluate_monster`] with the lambda fan-out replaced: instead of raising each
+/// operation's lambda to one power per operand slot, the slots take the weights the caller passes.
+/// With `operand_scalars` holding each lambda's powers the two functions agree exactly, which
+/// `evaluate_monster_basis_with_lambda_powers_is_evaluate_monster` pins.
+///
+/// A batched delegated-claim check calls this at its sumcheck's terminal point: the point's four
+/// lambda slots are dead (pass zeros), the slot weights carry the operand-axis equality
+/// indicator scaled per operation, and operations outside the batch's current claim carry zero
+/// weights. Everything else — the section layout, the segment cut of the word-index tensor, the
+/// shift-scalar tables — is exactly the monster's own.
+///
+/// Returns `None` if the point is not the length this constraint system's layout calls for.
+pub fn evaluate_monster_basis<F: BinaryField>(
+	constraint_system: &ConstraintSystem,
+	inout: InoutSegment,
+	point: &[F],
+	operand_scalars: &MonsterOperandScalars<F>,
+) -> Option<F> {
+	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+	if point.len() != layout.point_len() {
+		return None;
+	}
+	Some(
+		MonsterEvalFn::from_layout(constraint_system, inout, layout)
+			.call_native_with_operand_scalars(point, operand_scalars),
+	)
+}
+
 /// The monster multilinear evaluation, as a [`FieldFn`] over public-channel-derived inputs.
 ///
 /// The inputs are the flat concatenation of these sections, in order:
@@ -713,6 +761,49 @@ impl MonsterEvalFn<'_> {
 			binmul: binmul_input,
 		}
 	}
+
+	/// [`FieldFn::call_native`] with each operation's operand weights passed explicitly instead of
+	/// fanned out of the point's lambda slots, which are ignored. See [`evaluate_monster_basis`].
+	fn call_native_with_operand_scalars<F: BinaryField>(
+		&self,
+		vals: &[F],
+		operand_scalars: &MonsterOperandScalars<F>,
+	) -> F {
+		let OperationInputs {
+			zero: zero_input,
+			bitand: bitand_input,
+			intmul: intmul_input,
+			binmul: binmul_input,
+		} = self.operation_inputs(vals, |point, scale| {
+			// The packed expansion threads the tensor's multiplications.
+			// It applies over the base field, which is its own single-element packing.
+			scaled_eq_ind_partial_eval::<F>(point, scale).take_data()
+		});
+		let cs = &self.constraint_system;
+
+		let zero =
+			OperationEvalFn::new(&cs.zero_constraints, cs.n_const(), cs.n_inout, cs.n_private)
+				.call_native_with_operand_scalars(&zero_input, &operand_scalars.zero);
+		let bitand =
+			OperationEvalFn::new(&cs.and_constraints, cs.n_const(), cs.n_inout, cs.n_private)
+				.call_native_with_operand_scalars(&bitand_input, &operand_scalars.bitand);
+		let intmul = match intmul_input {
+			Some(input) => {
+				OperationEvalFn::new(&cs.imul_constraints, cs.n_const(), cs.n_inout, cs.n_private)
+					.call_native_with_operand_scalars(&input, &operand_scalars.intmul)
+			}
+			None => F::ZERO,
+		};
+		let binmul = match binmul_input {
+			Some(input) => {
+				OperationEvalFn::new(&cs.bmul_constraints, cs.n_const(), cs.n_inout, cs.n_private)
+					.call_native_with_operand_scalars(&input, &operand_scalars.binmul)
+			}
+			None => F::ZERO,
+		};
+
+		zero + bitand + intmul + binmul
+	}
 }
 
 impl<F: BinaryField> FieldFn<F> for MonsterEvalFn<'_> {
@@ -791,7 +882,11 @@ impl<F: BinaryField> FieldFn<F> for MonsterEvalFn<'_> {
 
 #[cfg(test)]
 mod tests {
-	use binius_field::Field;
+	use binius_core::constraint_system::{
+		AndConstraint, BmulConstraint, ImulConstraint, ShiftedValueIndex, ValueIndex,
+		ZeroConstraint,
+	};
+	use binius_field::{Field, util::powers};
 	use binius_math::test_utils::random_scalars;
 	use rand::{RngExt, SeedableRng, rngs::StdRng};
 
@@ -822,5 +917,118 @@ mod tests {
 		}
 
 		assert_eq!(evaluate_words_mle::<B128, B128>(&words, &r_j, &r_y), expected);
+	}
+
+	/// With each operation's slot weights set to its lambda's powers, the basis evaluation IS the
+	/// monster evaluation.
+	///
+	/// [`evaluate_monster_basis`] exists so a batched delegated-claim check can weight the operand
+	/// axis freely; this pins that the generalisation changed nothing at the point the monster
+	/// itself occupies. It also demonstrates the isolation a batched check relies on: zeroing every
+	/// operation's weights but one leaves exactly that operation's contribution, and the four
+	/// contributions sum back to the whole.
+	#[test]
+	fn evaluate_monster_basis_with_lambda_powers_is_evaluate_monster() {
+		let mut rng = StdRng::seed_from_u64(17);
+
+		// Every operation present, at non-power-of-two counts, over all three value segments.
+		let value = |i: u32| match i % 3 {
+			0 => ValueIndex::constant(i % 2),
+			1 => ValueIndex::inout(i % 2),
+			_ => ValueIndex::private(i % 3),
+		};
+		let term = |i: u32| {
+			if i % 2 == 0 {
+				ShiftedValueIndex::plain(value(i))
+			} else {
+				ShiftedValueIndex::srl(value(i), 1 + (i as usize % 60))
+			}
+		};
+		let operand = |i: u32| (0..1 + i % 2).map(|j| term(i + j)).collect::<Vec<_>>();
+		let cs = ConstraintSystem {
+			constants: vec![Word::ZERO; 2],
+			n_inout: 2,
+			n_private: 3,
+			zero_constraints: (0..3)
+				.map(|i| ZeroConstraint(std::array::from_fn(|j| operand(i + j as u32))))
+				.collect(),
+			and_constraints: (0..5)
+				.map(|i| AndConstraint(std::array::from_fn(|j| operand(i + j as u32))))
+				.collect(),
+			imul_constraints: (0..2)
+				.map(|i| ImulConstraint(std::array::from_fn(|j| operand(i + j as u32))))
+				.collect(),
+			bmul_constraints: (0..3)
+				.map(|i| BmulConstraint(std::array::from_fn(|j| operand(i + j as u32))))
+				.collect(),
+		};
+
+		for inout in [InoutSegment::Public, InoutSegment::Hidden] {
+			let layout = MonsterEvalLayout::for_constraint_system(&cs, inout);
+			let point = random_scalars::<B128>(&mut rng, layout.point_len());
+
+			let lambda_powers =
+				|lambda: B128, arity: usize| powers(lambda).skip(1).take(arity).collect::<Vec<_>>();
+			let scalars = MonsterOperandScalars {
+				zero: lambda_powers(point[0], ZERO_ARITY),
+				bitand: lambda_powers(point[1], BITAND_ARITY),
+				intmul: lambda_powers(point[2], INTMUL_ARITY),
+				binmul: lambda_powers(point[3], BINMUL_ARITY),
+			};
+
+			let monster = evaluate_monster(&cs, inout, &point).unwrap();
+			assert_eq!(evaluate_monster_basis(&cs, inout, &point, &scalars), Some(monster));
+			assert_ne!(monster, B128::ZERO, "a degenerate fixture would prove nothing");
+
+			// Isolating one operation at a time: the four isolated contributions sum to the whole,
+			// and at least one is nonzero on its own.
+			let zeros = MonsterOperandScalars {
+				zero: vec![B128::ZERO; ZERO_ARITY],
+				bitand: vec![B128::ZERO; BITAND_ARITY],
+				intmul: vec![B128::ZERO; INTMUL_ARITY],
+				binmul: vec![B128::ZERO; BINMUL_ARITY],
+			};
+			let isolated = [
+				MonsterOperandScalars {
+					zero: scalars.zero.clone(),
+					..zeros.clone()
+				},
+				MonsterOperandScalars {
+					bitand: scalars.bitand.clone(),
+					..zeros.clone()
+				},
+				MonsterOperandScalars {
+					intmul: scalars.intmul.clone(),
+					..zeros.clone()
+				},
+				MonsterOperandScalars {
+					binmul: scalars.binmul.clone(),
+					..zeros.clone()
+				},
+			]
+			.map(|scalars| evaluate_monster_basis(&cs, inout, &point, &scalars).unwrap());
+			assert_eq!(isolated.iter().copied().sum::<B128>(), monster);
+			assert!(
+				isolated
+					.iter()
+					.any(|&contribution| contribution != B128::ZERO)
+			);
+
+			// The length check survives the generalisation.
+			assert_eq!(evaluate_monster_basis(&cs, inout, &point[1..], &scalars), None);
+
+			// A random-weight sanity draw: the weights reach the evaluation (a fixed answer
+			// independent of them would pass everything above with a constant-zero IMUL section).
+			let random_scalars_struct = MonsterOperandScalars {
+				zero: random_scalars::<B128>(&mut rng, ZERO_ARITY),
+				bitand: random_scalars::<B128>(&mut rng, BITAND_ARITY),
+				intmul: random_scalars::<B128>(&mut rng, INTMUL_ARITY),
+				binmul: random_scalars::<B128>(&mut rng, BINMUL_ARITY),
+			};
+			assert_ne!(
+				evaluate_monster_basis(&cs, inout, &point, &random_scalars_struct),
+				Some(monster)
+			);
+		}
 	}
 }

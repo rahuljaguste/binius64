@@ -152,19 +152,28 @@ impl<E> Clone for ShiftScalars<'_, E> {
 
 impl<E> Copy for ShiftScalars<'_, E> {}
 
-impl<F, C, const ARITY: usize> FieldFn<F> for OperationEvalFn<'_, C, ARITY>
-where
-	F: BinaryField,
-	C: AsRef<[Operand; ARITY]> + Sync,
-{
-	fn call<E: FieldOps<Scalar = F> + From<F>>(&self, input: &[E]) -> E {
-		let (r_x_prime, lambda, shift_scalars, r_y_tensor) = self.split_input(input);
+impl<C, const ARITY: usize> OperationEvalFn<'_, C, ARITY> {
+	/// [`FieldFn::call`] with explicit per-slot operand weights in place of the encoded lambda's
+	/// powers.
+	///
+	/// The input is the same flat slice [`encode_operation_input`] builds; its lambda slot is
+	/// ignored. A batched delegated-claim check needs this: at its sumcheck's terminal point the
+	/// operand axis carries equality-indicator weights, which are not the powers of any single
+	/// coefficient.
+	pub fn call_with_operand_scalars<F, E>(&self, input: &[E], operand_scalars: &[E]) -> E
+	where
+		F: BinaryField,
+		C: AsRef<[Operand; ARITY]> + Sync,
+		E: FieldOps<Scalar = F> + From<F>,
+	{
+		assert_eq!(operand_scalars.len(), ARITY, "one weight per operand slot");
+		let (r_x_prime, _lambda, shift_scalars, r_y_tensor) = self.split_input(input);
 
 		let r_x_prime_tensor = eq_ind_partial_eval_scalars(r_x_prime);
-		// The batching coefficients fan into the inner table only, holding it to
+		// The operand weights fan into the inner table only, holding it to
 		// `SHIFT_COUNT * arity`; the outer weight multiplies in per term.
 		let operand_shift_scalars =
-			operand_shift_scalar_table(shift_scalars.inner, lambda.clone(), ARITY);
+			operand_shift_scalar_table(shift_scalars.inner, operand_scalars);
 
 		// One contribution per constraint.
 		// Each term is weighted by its two slots' shift scalars and its word-index tensor entry.
@@ -192,20 +201,21 @@ where
 		eval
 	}
 
-	/// Native fast path over the base field `F`.
-	///
-	/// Produces the identical result, but defers the `GF(2^128)` reductions: the per-constraint
-	/// contributions accumulate into a single *unreduced* wide element, reduced exactly once at the
-	/// end (reduction is `F`-linear, so this equals reducing each per-constraint product and
-	/// summing). The generic [`call`](FieldFn::call) can't do this because `E: FieldOps` does not
-	/// imply `WideMul`.
-	fn call_native(&self, input: &[F]) -> F {
-		let (r_x_prime, lambda, shift_scalars, r_y_tensor) = self.split_input(input);
+	/// [`FieldFn::call_native`] with explicit per-slot operand weights in place of the encoded
+	/// lambda's powers. See [`Self::call_with_operand_scalars`].
+	pub fn call_native_with_operand_scalars<F>(&self, input: &[F], operand_scalars: &[F]) -> F
+	where
+		F: BinaryField,
+		C: AsRef<[Operand; ARITY]> + Sync,
+	{
+		assert_eq!(operand_scalars.len(), ARITY, "one weight per operand slot");
+		let (r_x_prime, _lambda, shift_scalars, r_y_tensor) = self.split_input(input);
 
 		// The packed expansion threads the tensor's multiplications.
 		// It applies over the base field, which is its own single-element packing.
 		let r_x_prime_tensor = eq_ind_partial_eval::<F>(r_x_prime);
-		let operand_shift_scalars = operand_shift_scalar_table(shift_scalars.inner, *lambda, ARITY);
+		let operand_shift_scalars =
+			operand_shift_scalar_table(shift_scalars.inner, operand_scalars);
 
 		// One unreduced wide product per constraint. The constraints partition cleanly across
 		// rayon: each produces a single wide element and they are summed, so there is no large
@@ -240,6 +250,35 @@ where
 	}
 }
 
+impl<F, C, const ARITY: usize> FieldFn<F> for OperationEvalFn<'_, C, ARITY>
+where
+	F: BinaryField,
+	C: AsRef<[Operand; ARITY]> + Sync,
+{
+	fn call<E: FieldOps<Scalar = F> + From<F>>(&self, input: &[E]) -> E {
+		// The batching coefficient fans into one power per operand slot, starting at the first.
+		let (_, lambda, _, _) = self.split_input(input);
+		let operand_scalars = powers(lambda.clone())
+			.skip(1)
+			.take(ARITY)
+			.collect::<Vec<_>>();
+		self.call_with_operand_scalars(input, &operand_scalars)
+	}
+
+	/// Native fast path over the base field `F`.
+	///
+	/// Produces the identical result, but defers the `GF(2^128)` reductions: the per-constraint
+	/// contributions accumulate into a single *unreduced* wide element, reduced exactly once at the
+	/// end (reduction is `F`-linear, so this equals reducing each per-constraint product and
+	/// summing). The generic [`call`](FieldFn::call) can't do this because `E: FieldOps` does not
+	/// imply `WideMul`.
+	fn call_native(&self, input: &[F]) -> F {
+		let (_, lambda, _, _) = self.split_input(input);
+		let operand_scalars = powers(*lambda).skip(1).take(ARITY).collect::<Vec<_>>();
+		self.call_native_with_operand_scalars(input, &operand_scalars)
+	}
+}
+
 /// Builds the flat [`FieldFn`] input consumed by [`OperationEvalFn`].
 ///
 /// Concatenates `r_x_prime ++ [lambda] ++ inner_shift_scalars ++ outer_shift_scalars ++
@@ -270,23 +309,24 @@ pub fn encode_operation_input<E: Clone>(
 	input
 }
 
-/// Folds the operand batching coefficients (λ powers) into the inner slot's shift scalars,
-/// producing a table indexed by `(variant, amount, operand_id)` whose entry is
-/// `inner[variant * Word::BITS + amount] · λ^{operand_id + 1}`.
+/// Folds the per-slot operand weights into the inner slot's shift scalars, producing a table
+/// indexed by `(variant, amount, operand_id)` whose entry is
+/// `inner[variant * Word::BITS + amount] · operand_scalars[operand_id]`.
+///
+/// The shift reduction's weights are the batching coefficient's powers `λ^{operand_id + 1}`;
+/// a batched delegated-claim check passes equality-indicator weights instead.
 ///
 /// The fan-out stays on this one table.
 /// A term's outer-slot weight multiplies in where the term is read.
 /// So the table is `SHIFT_COUNT * arity` entries rather than `SHIFT_COUNT^2 * arity`.
 fn operand_shift_scalar_table<E: FieldOps>(
 	shift_scalars: &[E; SHIFT_COUNT],
-	lambda: E,
-	arity: usize,
+	operand_scalars: &[E],
 ) -> Vec<E> {
-	let lambda_powers = powers(lambda).skip(1).take(arity).collect::<Vec<_>>();
-	let mut table = Vec::with_capacity(shift_scalars.len() * arity);
+	let mut table = Vec::with_capacity(shift_scalars.len() * operand_scalars.len());
 	for shift_scalar in shift_scalars {
-		for lambda_power in &lambda_powers {
-			table.push(shift_scalar.clone() * lambda_power);
+		for operand_scalar in operand_scalars {
+			table.push(shift_scalar.clone() * operand_scalar);
 		}
 	}
 	table

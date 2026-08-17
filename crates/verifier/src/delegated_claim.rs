@@ -171,6 +171,38 @@ pub fn runs<'a>(
 		.map(move |run| &run[..statement_words]))
 }
 
+/// The delegated claim of every aggregated run, in slot order, as flat field elements.
+///
+/// Each item is one run's `[point.. | value]` tail, reassembled from the word pairs the witness
+/// filler wrote (low half first). This is the form a batched discharge
+/// ([`crate::delegated_batch`]) parses; [`discharge_all`] is the claim-by-claim checker over the
+/// same elements. The two read the same slots by construction: both slice with the stride
+/// [`claim_words`] fixes.
+pub fn claims<'a>(
+	constraint_system: &ConstraintSystem,
+	inout: InoutSegment,
+	public: &'a [Word],
+	statement_words: usize,
+) -> Result<impl Iterator<Item = Vec<B128>> + 'a, Error> {
+	let claim = claim_words(constraint_system, inout);
+	let stride = statement_words + claim;
+	if stride == 0 || public.len() < stride {
+		return Err(Error::TooShort {
+			got: public.len(),
+			needed: stride,
+		});
+	}
+	if !public.len().is_multiple_of(stride) {
+		return Err(Error::Ragged {
+			got: public.len(),
+			stride,
+		});
+	}
+	Ok(public
+		.chunks_exact(stride)
+		.map(move |run| words_to_elems(&run[stride - claim..])))
+}
+
 /// One level of a nested aggregation, as [`discharge_tree`] walks it.
 #[derive(Clone, Copy, Debug)]
 pub struct Level<'a> {

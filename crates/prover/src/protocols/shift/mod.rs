@@ -40,7 +40,7 @@ mod shift_ind;
 
 pub use claims::{OperatorClaims, PreparedOperatorClaims};
 pub use key_collection::{
-	DenseShiftEncoding, KeyCollection, KeySegment, Operation, build_key_collection,
+	ConstraintIndex, DenseShiftEncoding, KeyCollection, KeySegment, Operation, build_key_collection,
 };
 // The monster multilinear decoupled from this protocol's own sumcheck, for an independent
 // sumcheck (a delegated-claim batching argument) to fold. Unlike the `monster` module itself,

@@ -29,6 +29,7 @@
 #![warn(rustdoc::missing_crate_level_docs)]
 
 pub mod and_reduction;
+pub mod delegated_batch;
 mod error;
 pub mod fold_word;
 pub mod protocols;
