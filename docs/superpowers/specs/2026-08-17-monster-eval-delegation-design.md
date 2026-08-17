@@ -209,34 +209,64 @@ validator work per block against a proof that verifies in ~50 us. Batching is wh
 
 ### The structure that makes batching possible
 
-`operation_inputs` feeds each operator's tensor through `scaled_eq_ind_partial_eval_scalars(point,
-lambda)`, which is `lambda * eq(point)`. So the monster is **linear in each lambda**, and its
-per-operator term is an inner product against an eq-tensor:
+An earlier version of this section claimed the monster is *linear in each lambda*, on the strength
+of `operation_inputs` calling `scaled_eq_ind_partial_eval_scalars(point, lambda)`. **That was
+wrong**, from reading the function's signature rather than its call sites: at verify.rs:646-649 the
+scaled expansions are scaled by `public_scale` and `r_segment` — segment weights — and lambda never
+appears there.
+
+Lambda in fact enters at powers up to the operator's arity. `operand_shift_scalar_table`
+(crates/verifier/src/protocols/shift/monster.rs:284) computes `powers(lambda).skip(1).take(arity)`,
+so operand slot `k` carries `lambda^{k+1}`, up to `lambda^6` for BMUL. It could not have been
+otherwise: it must mirror `batched_eval` (verify.rs:90-93, `lambda * evaluate_univariate(evals,
+lambda)`), because the claimed sum and the hypercube sum are the same sum, and powers on one side
+only would be incoherent.
+
+**Batching survives, because linearity in lambda was never what it needed.** What it needs is
+linearity in a claim-weight tensor, and that tensor being a sum of cheaply-evaluable rank-1
+products. Writing `B_{op,k}` for the claim-independent multilinear whose cube values are the 0/1
+term indicator of operand slot `k`:
 
 ```text
-    M(p) = sum over op of  <basis_op(CS),  lambda_op * eq(r_op) (x) ...>
+    M(p) = sum_op sum_{k < A_op}  lambda_op^{k+1} * B_{op,k}(r_x'_op, r_s, r_v, r_y, r_seg)
 ```
 
-Linearity is what lets N claims collapse. With batching challenge `alpha`:
+so with batching challenge `alpha`:
 
 ```text
-    sum_i alpha^i M(p_i) = sum over op of  <basis_op(CS),  W_op>
-    where  W_op = sum_i alpha^i * lambda_op,i * eq(r_op,i)
+    sum_i alpha^i M(p_i) = sum_op <basis_op, W_op>
+    W_op = sum_i alpha^i * pow(lambda_op,i) (x) eq(r_x'_op,i) (x) eq(r_s_i) (x) eq(r_v_i)
+                         (x) eq(r_y_i ++ r_seg_i)
 ```
 
-One combined weight vector per operator, whatever N is. That is the whole trick, and it holds only
-because the lambdas enter linearly — worth checking again if the shift protocol ever changes how
-they are applied.
+with `pow(lambda) = (lambda, lambda^2, .., lambda^A)` on a small (<= 3 variable) operand axis. Still
+a sum of N rank-1 tensors; each factor evaluates at the terminal point in `O(len)`, the pow factor
+in `O(A)`.
+
+The condition that *would* collapse this is lambda entering **non-factorably** — eq evaluated at
+lambda-dependent points, say. It does not: lambda factors out per (operator, slot) as scalars the
+verifier computes itself.
+
+Two consequences for the protocol below. The per-claim weight carries the pow-vector on the operand
+axis rather than a bare multiplier; and the sumcheck runs over the full `(slot, constraint, amount,
+variant, word+segment)` space, not the constraint index alone — which is the only reading under
+which the terminal-cost accounting typechecks.
 
 ### The protocol
 
 1. Verifier samples `alpha` after every claim is bound (they are already in the public statement,
    which is absorbed).
-2. Prover materialises `W_op` for each operator — N eq-expansions summed, `O(N x CS)` work — and
-   runs a sumcheck on `<basis_op, W_op>` over the constraint index.
+2. Prover materialises `W_op` for each operator — N rank-1 tensors summed, `O(N x CS)` work — and
+   runs a sumcheck on `<basis_op, W_op>` over the full `(slot, constraint, amount, variant,
+   word+segment)` space. That axis ordering is the one the existing shift prover already has, which
+   is why decoupling it is the prerequisite rather than an incidental tidy-up.
 3. Verifier checks the sumcheck rounds, then at the terminal point evaluates
-   - `W_op`, which is N eq-evaluations: `O(N log CS)`, and
+   - `W_op`, which is N rank-1 factor evaluations: `O(N (log CS + A))`, and
    - `basis_op`, which is **one** monster-shaped evaluation: `O(CS)`.
+
+   That last one is `evaluate_monster`'s walk generalised to take per-slot weights `[w_1..w_A]`
+   instead of deriving them as lambda-powers. With `w_k = lambda^{k+1}` it *is* `evaluate_monster`,
+   which is both the reuse seam and a standing test that the generalisation has not drifted.
 
 Root cost goes from `N x O(CS)` to `O(CS) + O(N log CS)`. At N = 1000 that is ~1000x.
 
