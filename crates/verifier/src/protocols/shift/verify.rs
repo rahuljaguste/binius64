@@ -333,13 +333,33 @@ where
 	// The two bit-index factors scale every shift scalar of the monster; they multiply the result
 	// out here rather than entering the function, which keeps its input free of `r_i`.
 	let monster_eval = {
-		let zero_r_x_prime_len = zero_data.r_x_prime.len();
-		let bitand_r_x_prime_len = bitand_data.r_x_prime.len();
-		let intmul_r_x_prime_len = intmul_data.r_x_prime.len();
-		let binmul_r_x_prime_len = binmul_data.r_x_prime.len();
-		let r_s_len = r_s.len();
-		let r_v_len = r_v.len();
-		let r_y_len = r_y.len();
+		// The lengths this run observed, and the ones a discharger derives from the constraint
+		// system alone. They must agree: a delegated claim publishes its point as one flat vector,
+		// and the two sides would otherwise read it differently — quietly, since both slicings
+		// produce a field element.
+		let observed = MonsterEvalLayout {
+			zero_r_x_prime_len: zero_data.r_x_prime.len(),
+			bitand_r_x_prime_len: bitand_data.r_x_prime.len(),
+			intmul_r_x_prime_len: intmul_data.r_x_prime.len(),
+			binmul_r_x_prime_len: binmul_data.r_x_prime.len(),
+			r_s_len: r_s.len(),
+			r_v_len: r_v.len(),
+			r_y_len: r_y.len(),
+		};
+		assert_eq!(
+			observed,
+			MonsterEvalLayout::for_constraint_system(constraint_system, inout),
+			"the monster point's layout must be a function of the constraint system"
+		);
+		let MonsterEvalLayout {
+			zero_r_x_prime_len,
+			bitand_r_x_prime_len,
+			intmul_r_x_prime_len,
+			binmul_r_x_prime_len,
+			r_s_len,
+			r_v_len,
+			r_y_len,
+		} = observed;
 
 		let inputs: Vec<C::Elem> = iter::once(zero_lambda.clone())
 			.chain(iter::once(bitand_lambda.clone()))
@@ -395,6 +415,95 @@ where
 ///
 /// The h evaluation every shift scalar is scaled by is left out: it is a prover message, so
 /// [`check_eval`] multiplies it in outside.
+/// How the monster evaluation's point divides into its sections.
+///
+/// Every length is fixed by the constraint system, so anyone holding that can reconstruct the
+/// division without watching a verification run. That is what lets a *delegated* monster claim be
+/// discharged: the claim publishes its point as one flat vector, and this says how to read it.
+///
+/// [`Self::for_constraint_system`] is the single source of truth. [`verify`] asserts the lengths it
+/// actually observed against it, so the two cannot drift apart silently — a wrong derivation here
+/// fails the verifier's own tests rather than mis-slicing a discharger's point.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MonsterEvalLayout {
+	/// Length of the Zero operator's `r_x_prime` section.
+	pub zero_r_x_prime_len: usize,
+	/// Length of the BitAnd operator's `r_x_prime` section.
+	pub bitand_r_x_prime_len: usize,
+	/// Length of the IntMul operator's `r_x_prime` section.
+	pub intmul_r_x_prime_len: usize,
+	/// Length of the BinMul operator's `r_x_prime` section.
+	pub binmul_r_x_prime_len: usize,
+	/// Length of the `r_s` section (the shift-amount challenges).
+	pub r_s_len: usize,
+	/// Length of the `r_v` section (the shift-variant challenges).
+	pub r_v_len: usize,
+	/// Length of the `r_y` section (the column challenges).
+	pub r_y_len: usize,
+}
+
+impl MonsterEvalLayout {
+	/// Derives the division from the constraint system the evaluation is over.
+	pub const fn for_constraint_system(cs: &ConstraintSystem, inout: InoutSegment) -> Self {
+		// An absent constraint set contributes an empty point: the reduction hands
+		// `OperatorData::new(Vec::new(), ..)` through in that case, and `zero::reduction_point`
+		// returns exactly `log_zero_constraints` coordinates.
+		const fn or_zero(log: Option<usize>) -> usize {
+			match log {
+				Some(log) => log,
+				None => 0,
+			}
+		}
+		Self {
+			zero_r_x_prime_len: or_zero(cs.log_zero_constraints()),
+			bitand_r_x_prime_len: or_zero(cs.log_and_constraints()),
+			intmul_r_x_prime_len: or_zero(cs.log_imul_constraints()),
+			binmul_r_x_prime_len: or_zero(cs.log_bmul_constraints()),
+			// The sumcheck point runs word index, bit index, bit position, shift amount, shift
+			// variant. `r_s` takes one bit-position's worth and `r_v` the variant coordinates.
+			r_s_len: Word::LOG_BITS,
+			r_v_len: SHIFT_LOG_VARS - Word::LOG_BITS * 3,
+			// `r_y` spans the word index with its top coordinate — the segment selector — removed.
+			r_y_len: cs.log_segment_words(inout),
+		}
+	}
+
+	/// How many field elements the flat point holds.
+	///
+	/// Four scaling challenges, the four operator points, the three challenge runs, and the
+	/// segment selector. A discharger needs this to find where a published claim begins.
+	pub const fn point_len(&self) -> usize {
+		4 + self.zero_r_x_prime_len
+			+ self.bitand_r_x_prime_len
+			+ self.intmul_r_x_prime_len
+			+ self.binmul_r_x_prime_len
+			+ self.r_s_len
+			+ self.r_v_len
+			+ self.r_y_len
+			+ 1
+	}
+}
+
+/// Evaluates the constraint system's monster multilinear at a point, natively.
+///
+/// This is the check a delegated claim needs. A recursion circuit that takes the value as an input
+/// rather than computing it publishes the point alongside it; running this over that point and
+/// comparing is what ties the value back to the function it is supposed to be the value of.
+///
+/// `point` is the flat input vector the claim published, in the order [`verify`] assembles it.
+/// Returns `None` if it is not the length this constraint system's layout calls for.
+pub fn evaluate_monster<F: BinaryField>(
+	constraint_system: &ConstraintSystem,
+	inout: InoutSegment,
+	point: &[F],
+) -> Option<F> {
+	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+	if point.len() != layout.point_len() {
+		return None;
+	}
+	Some(MonsterEvalFn::from_layout(constraint_system, inout, layout).call_native(point))
+}
+
 struct MonsterEvalFn<'a> {
 	/// The AND, IMUL and BMUL constraints whose monster multilinears are evaluated.
 	constraint_system: &'a ConstraintSystem,
@@ -414,6 +523,27 @@ struct MonsterEvalFn<'a> {
 	r_v_len: usize,
 	/// Length of the `r_y` section (the column challenges).
 	r_y_len: usize,
+}
+
+impl<'a> MonsterEvalFn<'a> {
+	/// Builds the evaluation from a layout rather than from a live run's observed lengths.
+	const fn from_layout(
+		constraint_system: &'a ConstraintSystem,
+		inout: InoutSegment,
+		layout: MonsterEvalLayout,
+	) -> Self {
+		Self {
+			constraint_system,
+			inout,
+			zero_r_x_prime_len: layout.zero_r_x_prime_len,
+			bitand_r_x_prime_len: layout.bitand_r_x_prime_len,
+			intmul_r_x_prime_len: layout.intmul_r_x_prime_len,
+			binmul_r_x_prime_len: layout.binmul_r_x_prime_len,
+			r_s_len: layout.r_s_len,
+			r_v_len: layout.r_v_len,
+			r_y_len: layout.r_y_len,
+		}
+	}
 }
 
 /// The per-operation [`OperationEvalFn`] inputs [`MonsterEvalFn::operation_inputs`] splits out of

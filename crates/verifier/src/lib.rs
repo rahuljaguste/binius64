@@ -34,6 +34,7 @@
 #![warn(rustdoc::missing_crate_level_docs)]
 
 pub mod config;
+pub mod delegated_claim;
 mod error;
 pub mod protocols;
 pub mod reduction;

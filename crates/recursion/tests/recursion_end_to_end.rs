@@ -16,7 +16,10 @@
 //! The Merkle commitments are checked in-circuit, so tampering with their advice is rejected here.
 //! The Fiat-Shamir state is not, so a challenge is still whatever the replay supplies.
 
-use binius_core::{constraint_system::ValueVec, word::Word};
+use binius_core::{
+	constraint_system::{InoutSegment, ValueVec},
+	word::Word,
+};
 use binius_field::arch::OptimalPackedB128;
 use binius_frontend::{
 	Circuit, CircuitBuilder, CircuitStat, MAX_ASSERTION_FAILURES, PopulateError, Wire,
@@ -27,7 +30,11 @@ use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::Prover;
 use binius_recursion::{Binius64BuilderChannel, Recorded, WitnessFillerChannel};
 use binius_transcript::{ProverTranscript, VerifierTranscript};
-use binius_verifier::{Verifier, config::StdChallenger};
+use binius_verifier::{
+	Verifier,
+	config::StdChallenger,
+	delegated_claim::{Error as DischargeError, claim_words, discharge},
+};
 
 const LOG_INV_RATE: usize = 1;
 const N_INPUT_WORDS: usize = 4;
@@ -514,5 +521,49 @@ fn delegated_claims_accumulate_up_the_levels() {
 		inout2,
 		inout1 + claim_wires(&recorded2),
 		"level 2 must carry level 1's whole statement, claim included, and add its own"
+	);
+}
+
+/// A delegated claim is discharged by evaluating the same function at the point it published, and
+/// a claim that is not that evaluation is rejected.
+///
+/// This is what makes the delegated policy usable: the circuit stops saying anything about the
+/// value, and this says it instead.
+#[test]
+fn a_delegated_claim_discharges_and_a_wrong_one_does_not() {
+	let proved = prove_crc64();
+	let recorded = record_delegated(&proved);
+
+	let mut filler = recorded.circuit.new_witness_filler();
+	replay_delegated(&proved, &recorded, &mut filler);
+	recorded.circuit.populate_wire_witness(&mut filler).unwrap();
+	let witness = filler.into_value_vec();
+
+	let inner_cs = proved.verifier.constraint_system();
+	let public = witness.inout();
+
+	// The claim the honest replay published is the evaluation at the point it published.
+	discharge(inner_cs, InoutSegment::Public, public)
+		.expect("an honestly filled claim must discharge");
+
+	// Any other value is not. The value is the last element, so its low half is the second word
+	// from the end.
+	let mut tampered = public.to_vec();
+	let value_lo = tampered.len() - 2;
+	tampered[value_lo] = Word(tampered[value_lo].0 ^ 1);
+	assert_eq!(
+		discharge(inner_cs, InoutSegment::Public, &tampered),
+		Err(DischargeError::Mismatch),
+		"a claim that is not the evaluation must be rejected"
+	);
+
+	// So is an honest value claimed at a point it was not evaluated at.
+	let mut moved = public.to_vec();
+	let point_start = moved.len() - claim_words(inner_cs, InoutSegment::Public);
+	moved[point_start] = Word(moved[point_start].0 ^ 1);
+	assert_eq!(
+		discharge(inner_cs, InoutSegment::Public, &moved),
+		Err(DischargeError::Mismatch),
+		"a value must be claimed at the point it was evaluated at"
 	);
 }
