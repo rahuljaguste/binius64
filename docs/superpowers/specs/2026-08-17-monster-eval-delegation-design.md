@@ -147,9 +147,49 @@ integration.
   whose in-circuit verification cost nobody has counted. Expect less than 103x; how much less is
   the first thing to measure.
 
+## Measured: the batching argument costs ~1% of what it replaces
+
+This was the open question that decided between B and C, and it is now answered. Driving a
+degree-two multi-point batching sumcheck through the real channel — sample a batching challenge,
+`n` rounds of three received coefficients and one challenge each, then recombine the claims
+through their eq-indicators — costs:
+
+| n_vars | claims | constraints | of which BMUL |
+|---|---|---|---|
+| 20 | 1 | 22,661 | 43 |
+| 20 | 16 | 67,535 | 673 |
+| 24 | 16 | **80,591** | 801 |
+| 24 | 64 | 248,903 | 3,201 |
+
+At a k = 16 tree with 24 variables: **80,591 constraints against the 7,368,615 BMUL of monster it
+replaces, a 91x reduction.** Almost all of it is transcript hashing in the AND column; the field
+arithmetic is 801 constraints, consistent with sumcheck verification being noise.
+
+Applied to the measured level-2 circuit:
+
+```text
+    level 2 as measured:     15,476,615 constraints  (BMUL 7,368,615, all monster)
+    level 2 with batching:    8,188,591 constraints
+
+    growth level 1 -> 2, without:  951,914 -> 15,476,615  = 16.3x
+    growth level 1 -> 2, with:     951,914 ->  8,188,591  =  8.6x
+```
+
+The surviving 8.6x is Merkle tree depth and proof size, both logarithmic in the inner circuit —
+the inner grew 933x across those levels, and 8.6x is about what ten doublings of depth cost. The
+linear term is gone. Projecting level 3 on that basis gives roughly 9-11M constraints against
+level 2's 8.19M, i.e. approximately flat: **the tree nests.**
+
+So Option B is viable and Option C is not required. The failure condition — a batching cost within
+the same order as the evaluation it replaces — did not occur, by two orders of magnitude.
+
+Two limits on that result. The level-3 figure is arithmetic, not measurement; confirming it means
+proving an 8M-constraint circuit and recording over it, which is the natural next experiment. And
+what was measured is the argument's *shape* driven through the real channel, so its transcript and
+gate costs are real, but it is not yet a soundness-checked protocol and the constants may move.
+Not by 91x.
+
 ## Suggested first step
 
-Before building any of this, measure the batching argument's in-circuit verification cost against
-the 821,321 BMUL it would replace. If verifying the batched claim costs a significant fraction of
-evaluating the monster directly, the whole approach collapses and Option C becomes the only route.
-That measurement is cheap relative to the build and decides between B and C.
+Build the accumulation convention and the batching argument, in that order, and confirm the
+level-3 projection by measurement once level 2 is delegated.
