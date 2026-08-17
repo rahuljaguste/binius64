@@ -36,6 +36,9 @@ pub enum Error {
 	/// The statement is too short to hold a claim of the shape this constraint system calls for.
 	#[error("public statement holds {got} words, too few for a claim needing {needed}")]
 	TooShort { got: usize, needed: usize },
+	/// The statement does not divide into whole runs of statement-plus-claim.
+	#[error("public statement holds {got} words, not a multiple of the {stride}-word run")]
+	Ragged { got: usize, stride: usize },
 	/// The point was not the length this constraint system's layout calls for.
 	#[error("the published point does not fit this constraint system's layout")]
 	MalformedPoint,
@@ -51,37 +54,56 @@ pub const fn claim_words(constraint_system: &ConstraintSystem, inout: InoutSegme
 	(MonsterEvalLayout::for_constraint_system(constraint_system, inout).point_len() + 1) * 2
 }
 
-/// Reads a delegated claim off the end of a public statement and checks it.
+/// Checks every delegated claim in a recording circuit's public statement.
 ///
-/// `constraint_system` is the *inner* one — the system whose proof the recording circuit verified,
+/// `constraint_system` is the *inner* one — the system whose proofs the recording circuit verified,
 /// not the recording circuit's own. `public` is that circuit's public statement, as whoever
-/// verifies its proof holds it.
+/// verifies its proof holds it. `statement_words` is how many words one inner statement occupies.
 ///
-/// The claim sits at the end because the recording publishes the inner statement first and appends
-/// the point and value as it reaches them.
-pub fn discharge(
+/// A circuit aggregating several proofs lays its public segment down **per proof**, because each
+/// run publishes its statement and then reaches its own claim:
+///
+/// ```text
+///   [ statement | point | value ][ statement | point | value ] ...
+/// ```
+///
+/// So the claims are interleaved rather than gathered at the end, and reading one off the end would
+/// check the last proof's and quietly ignore the rest.
+///
+/// Returns how many claims were checked. **Compare it against the number of proofs you expect**: a
+/// statement that divides evenly into the wrong number of runs is otherwise indistinguishable from
+/// a correct one.
+pub fn discharge_all(
 	constraint_system: &ConstraintSystem,
 	inout: InoutSegment,
 	public: &[Word],
-) -> Result<(), Error> {
-	let needed = claim_words(constraint_system, inout);
-	if public.len() < needed {
+	statement_words: usize,
+) -> Result<usize, Error> {
+	let claim = claim_words(constraint_system, inout);
+	let stride = statement_words + claim;
+	if stride == 0 || public.len() < stride {
 		return Err(Error::TooShort {
 			got: public.len(),
-			needed,
+			needed: stride,
+		});
+	}
+	if !public.len().is_multiple_of(stride) {
+		return Err(Error::Ragged {
+			got: public.len(),
+			stride,
 		});
 	}
 
-	let elems = words_to_elems(&public[public.len() - needed..]);
-	let (point, value) = elems.split_at(elems.len() - 1);
-
-	let evaluated =
-		evaluate_monster::<B128>(constraint_system, inout, point).ok_or(Error::MalformedPoint)?;
-	if evaluated == value[0] {
-		Ok(())
-	} else {
-		Err(Error::Mismatch)
+	for run in public.chunks_exact(stride) {
+		let elems = words_to_elems(&run[statement_words..]);
+		let (point, value) = elems.split_at(elems.len() - 1);
+		let evaluated = evaluate_monster::<B128>(constraint_system, inout, point)
+			.ok_or(Error::MalformedPoint)?;
+		if evaluated != value[0] {
+			return Err(Error::Mismatch);
+		}
 	}
+	Ok(public.len() / stride)
 }
 
 /// Reassembles field elements from the word pairs a witness filler writes, low half first.

@@ -35,7 +35,7 @@ use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	Verifier,
 	config::StdChallenger,
-	delegated_claim::{Error as DischargeError, claim_words, discharge},
+	delegated_claim::{Error as DischargeError, claim_words, discharge_all},
 };
 
 const LOG_INV_RATE: usize = 1;
@@ -549,8 +549,12 @@ fn a_delegated_claim_discharges_and_a_wrong_one_does_not() {
 	let public = witness.inout();
 
 	// The claim the honest replay published is the evaluation at the point it published.
-	discharge(inner_cs, InoutSegment::Public, public)
-		.expect("an honestly filled claim must discharge");
+	let n_statement = proved.witness.inout().len();
+	assert_eq!(
+		discharge_all(inner_cs, InoutSegment::Public, public, n_statement),
+		Ok(1),
+		"an honestly filled claim must discharge"
+	);
 
 	// Any other value is not. The value is the last element, so its low half is the second word
 	// from the end.
@@ -558,7 +562,7 @@ fn a_delegated_claim_discharges_and_a_wrong_one_does_not() {
 	let value_lo = tampered.len() - 2;
 	tampered[value_lo] = Word(tampered[value_lo].0 ^ 1);
 	assert_eq!(
-		discharge(inner_cs, InoutSegment::Public, &tampered),
+		discharge_all(inner_cs, InoutSegment::Public, &tampered, n_statement),
 		Err(DischargeError::Mismatch),
 		"a claim that is not the evaluation must be rejected"
 	);
@@ -568,7 +572,7 @@ fn a_delegated_claim_discharges_and_a_wrong_one_does_not() {
 	let point_start = moved.len() - claim_words(inner_cs, InoutSegment::Public);
 	moved[point_start] = Word(moved[point_start].0 ^ 1);
 	assert_eq!(
-		discharge(inner_cs, InoutSegment::Public, &moved),
+		discharge_all(inner_cs, InoutSegment::Public, &moved, n_statement),
 		Err(DischargeError::Mismatch),
 		"a value must be claimed at the point it was evaluated at"
 	);
@@ -685,4 +689,51 @@ fn several_proofs_aggregate_into_one_circuit() {
 		.circuit
 		.populate_wire_witness(&mut filler)
 		.expect("the aggregate is satisfied by replaying every proof");
+}
+
+/// Every aggregated proof's claim is checked, not just the last one.
+///
+/// The public segment is laid down per proof, so the claims are interleaved rather than gathered
+/// at the end. Reading one claim off the end discharges the last proof's and silently passes over
+/// the rest — which is worse than not checking at all, because it reports success.
+#[test]
+fn every_aggregated_claim_is_discharged() {
+	let proofs: Vec<Proved> = (0..3u64)
+		.map(|i| {
+			prove_crc64_message([
+				0x0123456789abcdef ^ i,
+				0xfedcba9876543210,
+				i + 1,
+				u64::MAX - i,
+			])
+		})
+		.collect();
+	let recorded = record_aggregate(&proofs, true);
+	let mut filler = recorded.circuit.new_witness_filler();
+	replay_aggregate(&proofs, &recorded, &mut filler, true);
+	recorded.circuit.populate_wire_witness(&mut filler).unwrap();
+	let witness = filler.into_value_vec();
+
+	let inner_cs = proofs[0].verifier.constraint_system();
+	let n_statement = proofs[0].witness.inout().len();
+	let public = witness.inout();
+
+	// All three discharge, and the count is what says all three were looked at.
+	assert_eq!(
+		discharge_all(inner_cs, InoutSegment::Public, public, n_statement),
+		Ok(proofs.len()),
+		"every aggregated claim must be checked"
+	);
+
+	// Corrupting the *first* proof's claim must be caught. Reading a claim off the end would
+	// check only the third and report success here.
+	let stride = n_statement + claim_words(inner_cs, InoutSegment::Public);
+	let first_value_lo = stride - 2;
+	let mut tampered = public.to_vec();
+	tampered[first_value_lo] = Word(tampered[first_value_lo].0 ^ 1);
+	assert_eq!(
+		discharge_all(inner_cs, InoutSegment::Public, &tampered, n_statement),
+		Err(DischargeError::Mismatch),
+		"a bad claim on the first proof must be caught, not passed over"
+	);
 }
