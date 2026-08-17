@@ -189,7 +189,68 @@ what was measured is the argument's *shape* driven through the real channel, so 
 gate costs are real, but it is not yet a soundness-checked protocol and the constants may move.
 Not by 91x.
 
-## Suggested first step
+## What is built, and what batching still needs
 
-Build the accumulation convention and the batching argument, in that order, and confirm the
-level-3 projection by measurement once level 2 is delegated.
+Everything except the batching now exists and is tested:
+
+| piece | state |
+|---|---|
+| Delegation seam (`PublicValuePolicy`) | built, gated |
+| Public statement, and the claim published with its point | built |
+| Accumulation | free — a level names the level below's whole statement |
+| Discharge, one claim | built |
+| Discharge across an aggregate, and across nesting (`discharge_tree`) | built |
+| k-proof aggregation (`AggregationRecorder`) | built, linear in k |
+| **Batching** | **not built** |
+
+Measured discharge cost: `4 us + 14.5 ns per inner constraint`, so ~2.2 ms for a
+transaction-sized circuit. The root carries one claim per proof, so at N = 1000 that is 2.2 s of
+validator work per block against a proof that verifies in ~50 us. Batching is what removes it.
+
+### The structure that makes batching possible
+
+`operation_inputs` feeds each operator's tensor through `scaled_eq_ind_partial_eval_scalars(point,
+lambda)`, which is `lambda * eq(point)`. So the monster is **linear in each lambda**, and its
+per-operator term is an inner product against an eq-tensor:
+
+```text
+    M(p) = sum over op of  <basis_op(CS),  lambda_op * eq(r_op) (x) ...>
+```
+
+Linearity is what lets N claims collapse. With batching challenge `alpha`:
+
+```text
+    sum_i alpha^i M(p_i) = sum over op of  <basis_op(CS),  W_op>
+    where  W_op = sum_i alpha^i * lambda_op,i * eq(r_op,i)
+```
+
+One combined weight vector per operator, whatever N is. That is the whole trick, and it holds only
+because the lambdas enter linearly — worth checking again if the shift protocol ever changes how
+they are applied.
+
+### The protocol
+
+1. Verifier samples `alpha` after every claim is bound (they are already in the public statement,
+   which is absorbed).
+2. Prover materialises `W_op` for each operator — N eq-expansions summed, `O(N x CS)` work — and
+   runs a sumcheck on `<basis_op, W_op>` over the constraint index.
+3. Verifier checks the sumcheck rounds, then at the terminal point evaluates
+   - `W_op`, which is N eq-evaluations: `O(N log CS)`, and
+   - `basis_op`, which is **one** monster-shaped evaluation: `O(CS)`.
+
+Root cost goes from `N x O(CS)` to `O(CS) + O(N log CS)`. At N = 1000 that is ~1000x.
+
+### What remains to build
+
+- **A sumcheck prover over the monster.** `crates/prover/src/protocols/shift/monster.rs` already
+  materialises it (`build_monster_segments`, `build_h`, `shift_operator_table`), but coupled to the
+  shift protocol's own sumcheck rather than exposed as a foldable multilinear. That coupling is the
+  bulk of the work.
+- **The verifier side**, measured at 80,591 constraints for a 24-variable, 16-claim instance —
+  though note that measurement was of the generic degree-two batching shape, taken before the
+  structure above was worked out. It should be re-taken against the real protocol.
+- **A soundness argument.** Batching evaluations at distinct points has its own error term, and it
+  composes with the deferred-check obligation below.
+
+This is the first piece of the plan that adds a protocol rather than rewiring an existing one, and
+it should be scoped as such.
