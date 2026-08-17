@@ -47,17 +47,11 @@ pub fn constrain(data: &GateData, builder: &mut ConstraintBuilder) {
 
 	// Constraint: Select operation
 	//
-	// (cond >> 63) · (t ⊕ f) = out ⊕ f, over the GHASH field.
+	// (cond ~>> 63) ∧ (t ⊕ f) = out ⊕ f.
 	//
-	// Every factor fits in the low word, so each high word is the empty operand.
-	builder.bmul(
-		expr::srl(*cond, 63),
-		expr::empty(),
-		expr::xor2(*t, *f),
-		expr::empty(),
-		expr::xor2(*out, *f),
-		expr::empty(),
-	);
+	// The arithmetic shift broadcasts the MSB across the word, so the mask is all-ones or
+	// all-zeros and the AND selects `t` or `f` exactly as the GHASH product did.
+	builder.and(expr::sar(*cond, 63), expr::xor2(*t, *f), expr::xor2(*out, *f));
 }
 
 pub fn emit_eval_bytecode(
