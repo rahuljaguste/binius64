@@ -702,9 +702,12 @@ fn verify_opening_rejects_a_wrong_index() {
 	}
 }
 
-/// AND constraints one climbed level of an opening costs.
+/// AND constraints the node hash of one climbed level costs.
 ///
-/// The module docs derive the layer-depth trade-off from this number, so a change here means the
+/// Not the whole level: a level also orders its pair, which is eight selects, so the figure the
+/// module docs quote for a climbed level is `LEVEL_AND + 8 = 746`. The assertion below adds them.
+///
+/// The module docs derive the layer-depth trade-off from that total, so a change here means the
 /// trade-off needs re-deriving.
 const LEVEL_AND: usize = 738;
 
