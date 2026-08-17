@@ -562,7 +562,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	// --- THE COLLAPSE, measured ---
 	let public = witness.inout();
 	let n_statements: usize = proofs.iter().map(|p| p.witness.inout().len()).sum();
-	let collapsed = collapsed_claim_words(&inner_cs, InoutSegment::Public);
+	let collapsed = collapsed_claim_words(&[(&inner_cs, InoutSegment::Public)]);
 	assert_eq!(
 		public.len(),
 		n_statements + collapsed,
@@ -588,7 +588,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 			.collect()
 	};
 	let collapsed_elems = to_elems(&public[n_statements..]);
-	discharge_collapsed(&inner_cs, InoutSegment::Public, &collapsed_elems)
+	discharge_collapsed(&[(&inner_cs, InoutSegment::Public)], &collapsed_elems)
 		.expect("an honest collapsed claim must discharge");
 
 	// A corrupted collapsed value: the circuit stays satisfied — the value is delegated, that is
@@ -597,14 +597,14 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	let last = tampered.len() - 1;
 	tampered[last] += B128::ONE;
 	assert!(matches!(
-		discharge_collapsed(&inner_cs, InoutSegment::Public, &tampered),
+		discharge_collapsed(&[(&inner_cs, InoutSegment::Public)], &tampered),
 		Err(CollapsedError::CollapsedMismatch)
 	));
 	// A corrupted input in the collapsed claim's point likewise.
 	let mut tampered = collapsed_elems.clone();
 	tampered[0] += B128::ONE;
 	assert!(
-		discharge_collapsed(&inner_cs, InoutSegment::Public, &tampered).is_err(),
+		discharge_collapsed(&[(&inner_cs, InoutSegment::Public)], &tampered).is_err(),
 		"a moved collapsed point must be rejected"
 	);
 

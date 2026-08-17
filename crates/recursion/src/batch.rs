@@ -29,7 +29,10 @@ use binius_field::BinaryField128bGhash as B128;
 use binius_hash::binary_merkle_tree::HashSuite;
 use binius_transcript::{VerifierTranscript, fiat_shamir::Challenger};
 use binius_verifier::{
-	delegated_batch::{DelegatedClaim, Error as BatchError, verify_batched_discharge},
+	delegated_batch::{
+		BasisClaim, DelegatedClaim, Error as BatchError, verify_batched_basis_discharge,
+		verify_batched_discharge,
+	},
 	protocols::shift::MonsterEvalLayout,
 };
 
@@ -121,5 +124,45 @@ where
 		}),
 	)?;
 	verify_batched_discharge(constraint_system, inout, &parsed, &mut channel)?;
+	Ok(channel)
+}
+
+/// Records a batched discharge across constraint-system groups into the circuit the channel
+/// builds.
+///
+/// The grouped form of [`record_batched_discharge`], for a level whose claims span several
+/// systems — fresh monster claims about the system it verifies alongside inherited collapsed
+/// claims about the systems below. The claims arrive already lowered into the batch's vocabulary;
+/// `bound` is every claim's raw elements in the caller's canonical order, absorbed here — wires,
+/// allocating nothing — before the batching challenge is drawn. Replay and the native prover must
+/// absorb the same run.
+pub fn record_batched_basis_discharge(
+	channel: &mut Binius64BuilderChannel,
+	groups: &[(&ConstraintSystem, InoutSegment)],
+	bound: &[crate::SymbolicElem],
+	claims: &[BasisClaim<crate::SymbolicElem>],
+) -> Result<(), BatchError> {
+	channel.absorb_claim_elems(bound);
+	verify_batched_basis_discharge(groups, claims, channel)
+}
+
+/// Replays a batched discharge across groups over the transcript its native prover produced.
+///
+/// The grouped form of [`replay_batched_discharge`]: `bound` is the same canonical run of claim
+/// elements — concrete values now — and the transcript must hold a proof from
+/// `binius_prover::delegated_batch::prove_batched_basis_discharge` over the same lowered claims.
+pub fn replay_batched_basis_discharge<'a, 'c, T, Challenger_, H>(
+	mut channel: WitnessFillerChannel<'a, 'c, T, Challenger_, H>,
+	groups: &[(&ConstraintSystem, InoutSegment)],
+	bound: &[B128],
+	claims: &[BasisClaim<B128>],
+) -> Result<WitnessFillerChannel<'a, 'c, T, Challenger_, H>, BatchError>
+where
+	T: BorrowMut<VerifierTranscript<Challenger_>>,
+	Challenger_: Challenger,
+	H: HashSuite,
+{
+	channel.absorb_claim_elems(bound);
+	verify_batched_basis_discharge(groups, claims, &mut channel)?;
 	Ok(channel)
 }

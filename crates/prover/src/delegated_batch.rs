@@ -3,10 +3,13 @@
 //! Proving a batched discharge of delegated monster claims.
 //!
 //! The counterpart of `binius_verifier::delegated_batch`; see that module for the protocol and
-//! the decomposition it runs over. This side's work is the sumcheck prover: for each live
-//! operation, one degree-2 sumcheck over the axes
+//! the decomposition it runs over. This side's work is the sumcheck prover: for each (group, live
+//! operation) pair, one degree-2 sumcheck over the axes
 //! `(operand slot | constraint | word+segment | amount | variant)`, whose two factors are the
-//! operation's claim-independent term basis and the claims' combined weight tensor.
+//! operation's claim-independent term basis and the claims' combined weight tensor. Claims arrive
+//! in the batch's own vocabulary ([`BasisClaim`]), so fresh monster claims and inherited
+//! collapsed claims ride the same machinery once their lowerings said which groups they speak
+//! for.
 //!
 //! Neither factor is ever materialised over the full space — at transaction scale it has ~50
 //! variables. Instead the prover works in three phases, in the rounds' own binding order, each
@@ -16,11 +19,11 @@
 //!    each shift key contributes its constraint-and-operand accumulation
 //!    ([`Key::accumulate`](crate::protocols::shift::KeySegment)) times its word's
 //!    equality-indicator weight, into its `(variant, amount)` cell. The weight side is the
-//!    claim's own `eq(r_v) (x) eq(r_s)` table.
+//!    claim's own `eq(v) (x) eq(s)` table.
 //! 2. **Word and segment**. With the variant and amount bound, the basis contraction *is* the
 //!    decoupled monster: [`MonsterMultilinear::build`] at the bound challenges, isolated to this
 //!    operation by zero operand weights on the others, scaled by the claim's folded coefficient.
-//!    The weight side is the claim's `eq(r_w)` expansion.
+//!    The weight side is the claim's `eq(w)` expansion.
 //! 3. **Constraint and operand slot**. The claim coefficients collapse: the basis folds to one
 //!    dense `(slot, constraint)` table (a walk over the operation's keys), the weights sum into
 //!    the single combined table `W_op`, and the shared bivariate-product prover runs the
@@ -54,7 +57,10 @@ use binius_math::{
 	},
 };
 use binius_verifier::{
-	delegated_batch::{DelegatedClaim, OperationSlot, live_operations},
+	delegated_batch::{
+		BasisClaim, DelegatedClaim, OperationSlot, OperationWeight, live_operations,
+		validate_basis_claims,
+	},
 	protocols::shift::{LOG_SHIFT_VARIANT_COUNT, MonsterEvalLayout},
 };
 
@@ -83,60 +89,54 @@ const OPERATIONS: [Operation; 4] = [
 /// The number of variables the first phase binds: the shift variant, then the shift amount.
 const VS_ROUNDS: usize = LOG_SHIFT_VARIANT_COUNT + Word::LOG_BITS;
 
-/// One claim's reusable expansions, shared by every operation's phases.
-struct PreparedClaim<F: Field> {
-	/// Each operation's constraint-point tensor, over the padded constraint count.
-	eq_x: [Vec<F>; 4],
-	/// Each operation's operand weights: the claim's lambda fanned into one power per slot.
-	lambda_powers: [Vec<F>; 4],
-	/// The word-index tensor of `r_w`, public words addressed at the base of the low half and
-	/// hidden words at the base of the high half.
+/// One claim's expansions for one operation of one group.
+struct PreparedWeight<F: Field> {
+	/// The scalar in front of the whole rank-1 tensor.
+	coefficient: F,
+	/// One weight per operand slot, as the claim gave them.
+	operand_scalars: Vec<F>,
+	/// The constraint-point tensor, over the padded constraint count.
+	eq_x: Vec<F>,
+	/// The word-and-segment tensor: public words addressed at the base of the low half, hidden at
+	/// the base of the high half.
 	eq_w: Vec<F>,
-	/// The shift-amount tensor of `r_s`.
+	/// The shift-amount tensor.
 	eq_s: Vec<F>,
-	/// The shift-variant tensor of `r_v`.
+	/// The shift-variant tensor.
 	eq_v: Vec<F>,
+	/// The unexpanded points, for the transitions' equality-indicator evaluations at the bound
+	/// challenges.
+	s: Vec<F>,
+	v: Vec<F>,
+	w: Vec<F>,
 }
 
-impl<F: BinaryField> PreparedClaim<F> {
-	fn new(claim: &DelegatedClaim<F>) -> Self {
-		let arities = OPERATIONS.map(operation_arity);
+impl<F: BinaryField> PreparedWeight<F> {
+	fn new(weight: &OperationWeight<F>) -> Self {
 		Self {
-			eq_x: std::array::from_fn(|op| eq_ind_partial_eval_scalars(&claim.r_x_primes[op])),
-			lambda_powers: std::array::from_fn(|op| {
-				powers(claim.lambdas[op])
-					.skip(1)
-					.take(arities[op])
-					.collect()
-			}),
-			eq_w: eq_ind_partial_eval_scalars(&claim.r_w),
-			eq_s: eq_ind_partial_eval_scalars(&claim.r_s),
-			eq_v: eq_ind_partial_eval_scalars(&claim.r_v),
+			coefficient: weight.coefficient,
+			operand_scalars: weight.operand_scalars.clone(),
+			eq_x: eq_ind_partial_eval_scalars(&weight.x),
+			eq_w: eq_ind_partial_eval_scalars(&weight.w),
+			eq_s: eq_ind_partial_eval_scalars(&weight.s),
+			eq_v: eq_ind_partial_eval_scalars(&weight.v),
+			s: weight.s.clone(),
+			v: weight.v.clone(),
+			w: weight.w.clone(),
 		}
 	}
 }
 
-/// The arity the shift reduction fixes for an operation.
-const fn operation_arity(operation: Operation) -> usize {
-	use binius_verifier::protocols::shift::{BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, ZERO_ARITY};
-	match operation {
-		Operation::Zero => ZERO_ARITY,
-		Operation::BitwiseAnd => BITAND_ARITY,
-		Operation::IntegerMul => INTMUL_ARITY,
-		Operation::BinMul => BINMUL_ARITY,
-	}
+/// One claim's expansions for one group: a [`PreparedWeight`] per live operation.
+struct PreparedGroup<F: Field> {
+	weights: Vec<PreparedWeight<F>>,
 }
 
-/// Proves a batched discharge of `claims` against one constraint system.
+/// Proves a batched discharge of monster `claims` against one constraint system.
 ///
-/// Mirrors `verify_batched_discharge` round for round; the module docs describe the phases. The
-/// claims must already be bound to the channel's Fiat-Shamir state, exactly as on the verifier's
-/// side.
-///
-/// # Panics
-///
-/// Panics if a claim's sections do not match the constraint system's layout, or if `claims` is
-/// empty — both are caller bugs on this side, not adversarial inputs.
+/// The single-group form of [`prove_batched_basis_discharge`], with the claims lowered from the
+/// monster's own vocabulary. The claims must already be bound to the channel's Fiat-Shamir state,
+/// exactly as on the verifier's side.
 pub fn prove_batched_discharge<F, Channel>(
 	constraint_system: &ConstraintSystem,
 	inout: InoutSegment,
@@ -147,48 +147,119 @@ pub fn prove_batched_discharge<F, Channel>(
 	F: BinaryField,
 	Channel: IPProverChannel<F>,
 {
-	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
-	assert!(!claims.is_empty(), "a batched discharge needs at least one claim");
-	for claim in claims {
-		assert_eq!(claim.r_w.len(), layout.r_y_len + 1, "claim does not match the layout");
-	}
+	let lowered = claims
+		.iter()
+		.map(|claim| claim.to_basis_claim(0, 1, constraint_system, inout))
+		.collect::<Vec<_>>();
+	prove_batched_basis_discharge(&[(constraint_system, inout, key_collection)], &lowered, channel)
+}
+
+/// Proves one batched discharge across constraint-system groups.
+///
+/// Mirrors `verify_batched_basis_discharge` round for round; the module docs describe the phases.
+/// Every claim must already be bound to the channel's Fiat-Shamir state.
+///
+/// # Panics
+///
+/// Panics if a claim's weights do not fit the groups' layouts, or if `claims` or `groups` is
+/// empty — caller bugs on this side, not adversarial inputs.
+pub fn prove_batched_basis_discharge<F, Channel>(
+	groups: &[(&ConstraintSystem, InoutSegment, &KeyCollection)],
+	claims: &[BasisClaim<F>],
+	channel: &mut Channel,
+) where
+	F: BinaryField,
+	Channel: IPProverChannel<F>,
+{
+	assert!(!claims.is_empty() && !groups.is_empty(), "a batched discharge needs claims");
+	let shapes = groups
+		.iter()
+		.map(|&(constraint_system, inout, _)| {
+			let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+			(layout, live_operations(constraint_system, &layout))
+		})
+		.collect::<Vec<_>>();
+	validate_basis_claims(
+		&groups
+			.iter()
+			.map(|&(constraint_system, inout, _)| (constraint_system, inout))
+			.collect::<Vec<_>>(),
+		claims,
+	)
+	.expect("the claims fit the groups' layouts");
 
 	let alpha = channel.sample();
 	let alpha_powers = powers(alpha).take(claims.len()).collect::<Vec<F>>();
-	let prepared = claims.iter().map(PreparedClaim::new).collect::<Vec<_>>();
 
-	// Every live operation's first-phase tables, before anything reaches the channel: the claimed
-	// sums all precede the first sumcheck.
-	let live = live_operations(constraint_system, &layout);
-	let states = live
+	// Per claim, per group it speaks for, the expansions every phase reads.
+	let prepared = claims
 		.iter()
-		.map(|&slot| {
-			let pairs = std::iter::zip(&prepared, &alpha_powers)
-				.map(|(prep, &alpha_power)| {
-					variant_amount_pair(key_collection, &layout, slot, prep, alpha_power)
+		.map(|claim| {
+			claim
+				.groups
+				.iter()
+				.map(|weights| {
+					(!weights.is_empty()).then(|| PreparedGroup {
+						weights: weights.iter().map(PreparedWeight::new).collect(),
+					})
+				})
+				.collect::<Vec<_>>()
+		})
+		.collect::<Vec<_>>();
+
+	// Every pair's first-phase tables, before anything reaches the channel: the claimed sums all
+	// precede the first sumcheck.
+	let mut states = Vec::new();
+	for (group, (&(_, _, key_collection), (layout, live))) in
+		std::iter::zip(groups, &shapes).enumerate()
+	{
+		for (position, &slot) in live.iter().enumerate() {
+			let included = prepared
+				.iter()
+				.enumerate()
+				.filter_map(|(i, claim_groups)| {
+					claim_groups[group]
+						.as_ref()
+						.map(|prepared_group| (prepared_group, alpha_powers[i]))
+				})
+				.collect::<Vec<_>>();
+			let pairs = included
+				.iter()
+				.map(|&(prepared_group, alpha_power)| {
+					variant_amount_pair(
+						key_collection,
+						layout,
+						slot,
+						&prepared_group.weights[position],
+						alpha_power,
+					)
 				})
 				.collect::<Vec<_>>();
 			let sum = pairs
 				.iter()
-				.map(|[g, h]| inner_product_buffers(g, h))
+				.map(|[marginal, weight]| inner_product_buffers(marginal, weight))
 				.sum::<F>();
-			(slot, pairs, sum)
-		})
-		.collect::<Vec<_>>();
+			states.push((group, position, slot, included, pairs, sum));
+		}
+	}
 
-	let sums = states.iter().map(|(_, _, sum)| *sum).collect::<Vec<_>>();
+	let sums = states
+		.iter()
+		.map(|(.., sum)| *sum)
+		.collect::<Vec<_>>();
 	channel.send_many(&sums);
 
-	for (slot, pairs, sum) in states {
+	for (group, position, slot, included, pairs, sum) in states {
+		let (layout, live) = &shapes[group];
 		let prover = OpBatchProver {
 			operation: OPERATIONS[slot.index],
 			slot,
-			layout,
-			key_collection,
-			claims,
-			prepared: &prepared,
-			alpha_powers: &alpha_powers,
-			n_total: slot.n_vars(&layout),
+			position,
+			live: live.clone(),
+			layout: *layout,
+			key_collection: groups[group].2,
+			included,
+			n_total: slot.n_vars(layout),
 			challenges: Vec::new(),
 			stage: Some(Stage::Pairs {
 				pairs,
@@ -200,27 +271,28 @@ pub fn prove_batched_discharge<F, Channel>(
 		prove_single(prover, channel);
 	}
 
-	// The verifier draws a challenge combining the per-operation terminal checks after every
-	// sumcheck; the prover has nothing to send at the terminal — the verifier evaluates both
-	// factors itself — but must draw the same challenge to keep the Fiat-Shamir state in step.
+	// The verifier draws a challenge combining the per-pair terminal checks after every sumcheck;
+	// the prover has nothing to send at the terminal — the verifier evaluates both factors itself
+	// — but must draw the same challenge to keep the Fiat-Shamir state in step.
 	let _rho = channel.sample();
 }
 
-/// One claim's first-phase pair for one operation: the `(variant, amount)` marginal of the basis
+/// One claim's first-phase pair for one pair: the `(variant, amount)` marginal of the basis
 /// against the claim's weights, and the claim's own `(variant, amount)` weight table.
 ///
 /// The marginal's cell for a shift key is the key's constraint-and-operand accumulation times the
-/// key's word weight — everything of the claim except its `eq(r_v)` and `eq(r_s)` factors, which
-/// form the pair's other half. The batching coefficient is folded into the marginal here, so the
-/// pairs sum directly.
+/// key's word weight — everything of the claim except its `eq(v)` and `eq(s)` factors, which form
+/// the pair's other half. The batching power and the claim's own coefficient are folded into the
+/// marginal here, so the pairs sum directly.
 fn variant_amount_pair<F: BinaryField>(
 	key_collection: &KeyCollection,
 	layout: &MonsterEvalLayout,
 	slot: OperationSlot,
-	prep: &PreparedClaim<F>,
+	weight: &PreparedWeight<F>,
 	alpha_power: F,
 ) -> [Buffer<F>; 2] {
 	let operation = OPERATIONS[slot.index];
+	let scale = alpha_power * weight.coefficient;
 	let mut marginal = vec![F::ZERO; 1 << VS_ROUNDS];
 	for (segment, base) in segments_with_bases(key_collection, layout) {
 		for (word, range) in segment.key_ranges.iter().enumerate() {
@@ -236,24 +308,24 @@ fn variant_amount_pair<F: BinaryField>(
 				}
 				let acc = key.accumulate(
 					&segment.constraint_indices,
-					&prep.eq_x[slot.index],
-					&prep.lambda_powers[slot.index],
+					&weight.eq_x,
+					&weight.operand_scalars,
 				);
 				marginal[(inner.variant as usize) * Word::BITS + inner.amount as usize] +=
-					prep.eq_w[base + word] * acc;
+					weight.eq_w[base + word] * acc;
 			}
 		}
 	}
 	for cell in &mut marginal {
-		*cell *= alpha_power;
+		*cell *= scale;
 	}
 
 	// The weight table shares the marginal's layout: the amount in the low six variables, the
 	// variant above, matching the shift reduction's own shift-scalar indexing.
-	let weights = prep
+	let weights = weight
 		.eq_v
 		.iter()
-		.flat_map(|&eq_v| prep.eq_s.iter().map(move |&eq_s| eq_v * eq_s))
+		.flat_map(|&eq_v| weight.eq_s.iter().map(move |&eq_s| eq_v * eq_s))
 		.collect::<Vec<_>>();
 
 	[
@@ -274,16 +346,20 @@ const fn segments_with_bases<'c>(
 	]
 }
 
-/// The batched-discharge sumcheck prover for one operation, over
+/// The batched-discharge sumcheck prover for one (group, operation) pair, over
 /// `(operand slot | constraint | word+segment | amount | variant)`, highest axis bound first.
 struct OpBatchProver<'a, F: BinaryField> {
 	operation: Operation,
 	slot: OperationSlot,
+	/// The slot's position within its group's live list, which is how a claim's weights index it.
+	position: usize,
+	/// The group's live operations, for mapping weights back to operations by statement rather
+	/// than by shape.
+	live: Vec<OperationSlot>,
 	layout: MonsterEvalLayout,
 	key_collection: &'a KeyCollection,
-	claims: &'a [DelegatedClaim<F>],
-	prepared: &'a [PreparedClaim<F>],
-	alpha_powers: &'a [F],
+	/// The claims speaking for this pair's group, with their batching powers.
+	included: Vec<(&'a PreparedGroup<F>, F)>,
 	/// The full variable count, of which `challenges` are bound.
 	n_total: usize,
 	/// The bound challenges, in binding order.
@@ -309,7 +385,7 @@ enum Stage<F: BinaryField> {
 }
 
 impl<F: BinaryField> OpBatchProver<'_, F> {
-	/// The first-phase challenges, as the `(r_s, r_v)` point the next phases evaluate at.
+	/// The first-phase challenges, as the `(s, v)` point the next phases evaluate at.
 	///
 	/// The rounds bound the variant first, so reversing each run turns binding order into
 	/// coordinate order.
@@ -331,25 +407,42 @@ impl<F: BinaryField> OpBatchProver<'_, F> {
 	fn word_stage(&self, claim: F) -> Stage<F> {
 		let (s_star, v_star) = self.vs_point();
 		let zero_scalars = OPERATIONS.map(|operation| vec![F::ZERO; operation_arity(operation)]);
+		let one = [F::ONE];
 
-		let pairs = std::iter::zip(self.prepared, self.alpha_powers)
-			.enumerate()
-			.map(|(i, (prep, &alpha_power))| {
-				// The claim's folded coefficient: its batching power times its own weight tables'
-				// evaluations at the bound challenges.
+		let pairs = self
+			.included
+			.iter()
+			.map(|&(prepared_group, alpha_power)| {
+				let weight = &prepared_group.weights[self.position];
+				// The claim's folded coefficient: its batching power, its own coefficient, and its
+				// weight tables' evaluations at the bound challenges.
 				let scale = alpha_power
-					* eq_ind(&self.claims[i].r_s, &s_star)
-					* eq_ind(&self.claims[i].r_v, &v_star);
-				// The decoupled monster, isolated to this operation by zero operand weights on
-				// the others. Their constraint tensors still ride along: a key of another
-				// operation reads its tensor before its zero weight annihilates it.
-				let operator = |op: usize| MonsterOperatorWeights {
-					r_x_prime_tensor: &prep.eq_x[op],
-					operand_scalars: if op == self.slot.index {
-						&prep.lambda_powers[op]
+					* weight.coefficient
+					* eq_ind(&weight.s, &s_star)
+					* eq_ind(&weight.v, &v_star);
+				// The decoupled monster, isolated to this pair's operation by zero operand weights
+				// on the others. The group's other live operations lend their constraint tensors —
+				// a key of another operation reads its tensor before its zero weight annihilates
+				// it — and operations with no constraints have no keys, so a single one serves.
+				// Which weight belongs to which operation is the live list's say, stated, not
+				// inferred from shapes.
+				let by_operation: [(&[F], &[F]); 4] = std::array::from_fn(|op| {
+					if op == self.slot.index {
+						(weight.eq_x.as_slice(), weight.operand_scalars.as_slice())
+					} else if let Some(position) =
+						self.live.iter().position(|slot| slot.index == op)
+					{
+						(
+							prepared_group.weights[position].eq_x.as_slice(),
+							zero_scalars[op].as_slice(),
+						)
 					} else {
-						&zero_scalars[op]
-					},
+						(one.as_slice(), zero_scalars[op].as_slice())
+					}
+				});
+				let operator = |op: usize| MonsterOperatorWeights {
+					r_x_prime_tensor: by_operation[op].0,
+					operand_scalars: by_operation[op].1,
 				};
 				let weights = MonsterWeights {
 					zero: operator(0),
@@ -366,7 +459,7 @@ impl<F: BinaryField> OpBatchProver<'_, F> {
 					&v_star,
 				)
 				.into_combined(&GLOBAL);
-				let eq_w = FieldBuffer::from_values_in(&GLOBAL, &prep.eq_w);
+				let eq_w = FieldBuffer::from_values_in(&GLOBAL, &weight.eq_w);
 				[monster, eq_w]
 			})
 			.collect::<Vec<_>>();
@@ -433,35 +526,45 @@ impl<F: BinaryField> OpBatchProver<'_, F> {
 
 		// The combined weight table: each claim's remaining rank-1 factors, scaled by its bound
 		// ones. This is the `W_op` of the design — the point where N claims become one table.
-		let mut weight = vec![F::ZERO; basis.len()];
-		for (i, (prep, &alpha_power)) in
-			std::iter::zip(self.prepared, self.alpha_powers).enumerate()
-		{
+		let mut weight_table = vec![F::ZERO; basis.len()];
+		for &(prepared_group, alpha_power) in &self.included {
+			let weight = &prepared_group.weights[self.position];
 			let coefficient = alpha_power
-				* eq_ind(&self.claims[i].r_s, &s_star)
-				* eq_ind(&self.claims[i].r_v, &v_star)
-				* eq_ind(&self.claims[i].r_w, &w_star);
-			let eq_x = &prep.eq_x[self.slot.index];
-			let lambda_powers = &prep.lambda_powers[self.slot.index];
-			for (x, &eq_x_entry) in eq_x.iter().enumerate() {
+				* weight.coefficient
+				* eq_ind(&weight.s, &s_star)
+				* eq_ind(&weight.v, &v_star)
+				* eq_ind(&weight.w, &w_star);
+			for (x, &eq_x_entry) in weight.eq_x.iter().enumerate() {
 				let row = coefficient * eq_x_entry;
-				for (k, &lambda_power) in lambda_powers.iter().enumerate() {
-					weight[(x << log_arity) | k] += row * lambda_power;
+				for (k, &operand_scalar) in weight.operand_scalars.iter().enumerate() {
+					weight_table[(x << log_arity) | k] += row * operand_scalar;
 				}
 			}
 		}
 
 		let basis = FieldBuffer::from_values_in(&GLOBAL, &basis);
-		let weight = FieldBuffer::from_values_in(&GLOBAL, &weight);
+		let weight_table = FieldBuffer::from_values_in(&GLOBAL, &weight_table);
 		debug_assert_eq!(
-			inner_product_buffers(&basis, &weight),
+			inner_product_buffers(&basis, &weight_table),
 			claim,
 			"the collapsed product does not continue the word rounds"
 		);
 
-		Stage::Final(bivariate_product_prover(&GLOBAL, [basis, weight], claim))
+		Stage::Final(bivariate_product_prover(&GLOBAL, [basis, weight_table], claim))
 	}
 }
+
+/// The arity the shift reduction fixes for an operation.
+const fn operation_arity(operation: Operation) -> usize {
+	use binius_verifier::protocols::shift::{BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, ZERO_ARITY};
+	match operation {
+		Operation::Zero => ZERO_ARITY,
+		Operation::BitwiseAnd => BITAND_ARITY,
+		Operation::IntegerMul => INTMUL_ARITY,
+		Operation::BinMul => BINMUL_ARITY,
+	}
+}
+
 
 impl<F: BinaryField> SumcheckProver<F> for OpBatchProver<'_, F> {
 	fn n_vars(&self) -> usize {

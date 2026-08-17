@@ -6,8 +6,8 @@
 //! work at the root. The claims are all evaluations of the same function, so they batch: a random
 //! coefficient collapses N claims into one sum, a sumcheck reduces that sum to a single point,
 //! and the root pays a monster-shaped evaluation per live operation — four at most, however many
-//! claims — plus `O(N log CS)` of equality-indicator arithmetic. At transaction scale that turns seconds of validator work into the cost of one
-//! discharge.
+//! claims — plus `O(N log CS)` of equality-indicator arithmetic. At transaction scale that turns
+//! seconds of validator work into the cost of one discharge.
 //!
 //! ## The decomposition the argument runs over
 //!
@@ -42,10 +42,23 @@
 //! `alpha`), and the sums the prover can actually prove are fixed by the basis, so some
 //! operation's sumcheck or terminal check must fail.
 //!
-//! This handles the claims of **one aggregation level against one constraint system**. A nested
-//! tree runs one batched discharge per level, grouping each level's claims exactly as
-//! [`crate::delegated_claim::discharge_tree`] walks them; claims against different constraint
-//! systems never share a basis and cannot share a batch.
+//! ## Groups, and claims of more than one kind
+//!
+//! A nesting level holds claims about several constraint systems at once — fresh monster claims
+//! about the system it verifies, inherited collapsed claims about the systems below — and claims
+//! about different systems can never share a sumcheck, because they weight different bases. So
+//! the full form, [`verify_batched_basis_discharge`], runs over a chain of **groups**, one per
+//! system: one global batching challenge over every claim, one claimed sum per (group, live
+//! operation) pair with the claim-sum gate global across them — which is what lets a claim
+//! spanning several groups count its value once — one sumcheck per pair, and ONE combined
+//! terminal across all of them, published as a single collapsed claim spanning the chain.
+//!
+//! Both claim kinds enter through explicit lowerings into [`BasisClaim`] — a value plus per-group
+//! rank-1 weight tensors — so the batch itself never infers a claim's kind from its shape or
+//! position. A monster claim's operand weights are its lambda's powers; a collapsed claim's are
+//! an equality tensor, with `rho^pos * W` on the coefficient. Closure is what makes the tree
+//! bottom out: a collapsed claim is again a [`BasisClaim`] over the same bases, so each level
+//! re-batches everything below it and the root discharges one claim per chain.
 
 use binius_core::constraint_system::{ConstraintSystem, InoutSegment};
 use binius_field::{
@@ -225,58 +238,253 @@ pub fn live_operations(
 		.collect()
 }
 
-/// Checks that every claim's sections match the layout.
-fn validate_claims<F>(
-	layout: &MonsterEvalLayout,
-	claims: &[DelegatedClaim<F>],
+/// One operation's share of a basis claim's weight tensor: a scalar coefficient, one weight per
+/// operand slot, and an equality-indicator point per remaining axis group.
+///
+/// The claim asserts its value equals `sum coefficient * <basis_op, operand_scalars (x) eq(x) (x)
+/// eq(w) (x) eq(s) (x) eq(v)>` over its operations. A monster claim's operand scalars are its
+/// lambda's powers and its coefficient is one; an inherited collapsed claim's operand scalars are
+/// an equality tensor over its terminal's operand axis and its coefficient carries `rho^pos *
+/// W_op`. The batch never needs to know which it was given: the kinds are distinguished where
+/// they are parsed and lowered, by type, not here by position.
+#[derive(Clone, Debug)]
+pub struct OperationWeight<E> {
+	/// The scalar in front of the whole rank-1 tensor.
+	pub coefficient: E,
+	/// One weight per operand slot — exactly the operation's arity of them.
+	pub operand_scalars: Vec<E>,
+	/// The constraint-axis point.
+	pub x: Vec<E>,
+	/// The word-and-segment-axis point.
+	pub w: Vec<E>,
+	/// The shift-amount-axis point.
+	pub s: Vec<E>,
+	/// The shift-variant-axis point.
+	pub v: Vec<E>,
+}
+
+impl<E: FieldOps> OperationWeight<E> {
+	/// The weight tensor's evaluation at one terminal point, split into its axis sections.
+	///
+	/// `eq_kk` is the expansion of the terminal's operand-axis section; the operand scalars dot
+	/// against it, which is the small vector's multilinear extension there — for lambda powers,
+	/// the power map's MLE, which is where the monster's non-linearity in lambda lives.
+	fn eval_at(&self, eq_kk: &[E], x_star: &[E], w_star: &[E], s_star: &[E], v_star: &[E]) -> E {
+		let operand_mle = self
+			.operand_scalars
+			.iter()
+			.zip(eq_kk)
+			.map(|(scalar, eq)| scalar.clone() * eq)
+			.sum::<E>();
+		self.coefficient.clone()
+			* operand_mle
+			* eq_ind(&self.x, x_star)
+			* eq_ind(&self.s, s_star)
+			* eq_ind(&self.v, v_star)
+			* eq_ind(&self.w, w_star)
+	}
+}
+
+/// One claim in the batch's own vocabulary: a value asserted to equal a known-coefficient
+/// combination of basis evaluations across the batch's constraint-system groups.
+///
+/// `groups` runs parallel to the protocol's group list; entry `g` is either empty — the claim
+/// says nothing about that system — or holds one [`OperationWeight`] per live operation of that
+/// system, in [`live_operations`] order. A fresh monster claim occupies one group; an inherited
+/// collapsed claim occupies the groups of the chain it was published over.
+#[derive(Clone, Debug)]
+pub struct BasisClaim<E> {
+	/// The claimed value, counted once however many groups the claim spans.
+	pub value: E,
+	/// Per group, this claim's weights over that group's bases, or empty.
+	pub groups: Vec<Vec<OperationWeight<E>>>,
+}
+
+impl<E: FieldOps> DelegatedClaim<E> {
+	/// Lowers a monster claim into the batch's vocabulary, occupying `group` of `n_groups`.
+	///
+	/// Per live operation: coefficient one, the lambda's powers on the operand slots, and the
+	/// claim's own sections on the other axes — `r_s`, `r_v` and `r_w` shared across operations,
+	/// as the monster draws them.
+	pub fn to_basis_claim(
+		&self,
+		group: usize,
+		n_groups: usize,
+		constraint_system: &ConstraintSystem,
+		inout: InoutSegment,
+	) -> BasisClaim<E> {
+		let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+		let weights = live_operations(constraint_system, &layout)
+			.iter()
+			.map(|slot| OperationWeight {
+				coefficient: E::one(),
+				operand_scalars: powers(self.lambdas[slot.index].clone())
+					.skip(1)
+					.take(slot.arity)
+					.collect(),
+				x: self.r_x_primes[slot.index].clone(),
+				w: self.r_w.clone(),
+				s: self.r_s.clone(),
+				v: self.r_v.clone(),
+			})
+			.collect();
+		let mut groups = vec![Vec::new(); n_groups];
+		groups[group] = weights;
+		BasisClaim {
+			value: self.value.clone(),
+			groups,
+		}
+	}
+}
+
+/// A collapsed claim, parsed into its terminals: what a level's batched discharge published.
+///
+/// The flat layout over the chain of groups it was published for is
+///
+/// ```text
+///   rho | per (group, live operation), flat in chain order:  W  |  terminal point  ||  value
+/// ```
+///
+/// and the value it asserts is `sum over pairs of rho^pos * W * basis(terminal point)`, which
+/// [`discharge_collapsed`] checks directly and [`Self::to_basis_claim`] hands to the next level's
+/// batch.
+#[derive(Clone, Debug)]
+pub struct CollapsedClaim<E> {
+	/// The combining challenge the publishing level drew.
+	pub rho: E,
+	/// Per (group, live operation) pair of the claim's own chain: the weight evaluation the
+	/// publishing level computed, and the terminal point its sumcheck bound.
+	pub terminals: Vec<(E, Vec<E>)>,
+	/// The claimed combined basis evaluation.
+	pub value: E,
+}
+
+impl<E: Clone> CollapsedClaim<E> {
+	/// Parses one collapsed claim from its flat `[inputs.. | value]` elements, against the chain
+	/// of groups it was published over.
+	///
+	/// Returns `None` unless the elements are exactly the chain's terminal layout plus one value.
+	pub fn parse(groups: &[(&ConstraintSystem, InoutSegment)], elems: &[E]) -> Option<Self> {
+		if elems.len() != collapsed_input_len(groups) + 1 {
+			return None;
+		}
+		let rho = elems[0].clone();
+		let mut off = 1;
+		let mut terminals = Vec::new();
+		for &(constraint_system, inout) in groups {
+			let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+			for slot in live_operations(constraint_system, &layout) {
+				let weight_eval = elems[off].clone();
+				off += 1;
+				let point = elems[off..off + slot.n_vars(&layout)].to_vec();
+				off += slot.n_vars(&layout);
+				terminals.push((weight_eval, point));
+			}
+		}
+		let value = elems[off].clone();
+		Some(Self {
+			rho,
+			terminals,
+			value,
+		})
+	}
+}
+
+impl<E: FieldOps> CollapsedClaim<E> {
+	/// Lowers a collapsed claim into the batch's vocabulary.
+	///
+	/// `own_groups` is the chain the claim was published over; `group_map[g]` names the target
+	/// batch's group holding the same constraint system as the claim's own group `g` — the
+	/// caller's correspondence, stated rather than inferred. Each terminal becomes one
+	/// [`OperationWeight`]: coefficient `rho^pos * W`, the terminal's operand-axis section
+	/// expanded into per-slot weights, and its other sections as the equality points.
+	pub fn to_basis_claim(
+		&self,
+		own_groups: &[(&ConstraintSystem, InoutSegment)],
+		group_map: &[usize],
+		n_groups: usize,
+	) -> BasisClaim<E> {
+		assert_eq!(own_groups.len(), group_map.len(), "one target per own group");
+		let mut groups = vec![Vec::new(); n_groups];
+		let mut terminals = self.terminals.iter();
+		let mut rho_powers = powers(self.rho.clone());
+		for (&(constraint_system, inout), &target) in own_groups.iter().zip(group_map) {
+			let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+			let weights = live_operations(constraint_system, &layout)
+				.iter()
+				.map(|slot| {
+					let (weight_eval, point) =
+						terminals.next().expect("parse checked the terminal count");
+					let rho_power = rho_powers.next().expect("powers are unbounded");
+					let (kk, rest) = point.split_at(slot.log_arity);
+					let (x, rest) = rest.split_at(slot.r_x_prime_len);
+					let (w, rest) = rest.split_at(layout.r_y_len + 1);
+					let (s, v) = rest.split_at(layout.r_s_len);
+					OperationWeight {
+						coefficient: rho_power * weight_eval,
+						operand_scalars: eq_ind_partial_eval_scalars(kk)[..slot.arity].to_vec(),
+						x: x.to_vec(),
+						w: w.to_vec(),
+						s: s.to_vec(),
+						v: v.to_vec(),
+					}
+				})
+				.collect();
+			groups[target] = weights;
+		}
+		BasisClaim {
+			value: self.value.clone(),
+			groups,
+		}
+	}
+}
+
+/// Checks that every claim's weights fit the groups' layouts: per group, empty or one
+/// correctly-sized weight per live operation.
+///
+/// Public because the prover asserts the same shapes before building tables over them.
+pub fn validate_basis_claims<E>(
+	groups: &[(&ConstraintSystem, InoutSegment)],
+	claims: &[BasisClaim<E>],
 ) -> Result<(), Error> {
+	let shapes = groups
+		.iter()
+		.map(|&(constraint_system, inout)| {
+			let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+			(layout, live_operations(constraint_system, &layout))
+		})
+		.collect::<Vec<_>>();
 	for (index, claim) in claims.iter().enumerate() {
-		let sections_match = claim.r_x_primes[0].len() == layout.zero_r_x_prime_len
-			&& claim.r_x_primes[1].len() == layout.bitand_r_x_prime_len
-			&& claim.r_x_primes[2].len() == layout.intmul_r_x_prime_len
-			&& claim.r_x_primes[3].len() == layout.binmul_r_x_prime_len
-			&& claim.r_s.len() == layout.r_s_len
-			&& claim.r_v.len() == layout.r_v_len
-			&& claim.r_w.len() == layout.r_y_len + 1;
-		if !sections_match {
+		if claim.groups.len() != groups.len() {
 			return Err(Error::MalformedClaim { index });
+		}
+		for ((layout, live), weights) in shapes.iter().zip(&claim.groups) {
+			if weights.is_empty() {
+				continue;
+			}
+			if weights.len() != live.len() {
+				return Err(Error::MalformedClaim { index });
+			}
+			for (slot, weight) in live.iter().zip(weights) {
+				let sections_match = weight.operand_scalars.len() == slot.arity
+					&& weight.x.len() == slot.r_x_prime_len
+					&& weight.w.len() == layout.r_y_len + 1
+					&& weight.s.len() == layout.r_s_len
+					&& weight.v.len() == layout.r_v_len;
+				if !sections_match {
+					return Err(Error::MalformedClaim { index });
+				}
+			}
 		}
 	}
 	Ok(())
 }
 
-/// `W_op` at one claim and one terminal point: the claim's weight tensor evaluated coordinate by
-/// coordinate.
+/// Verifies a batched discharge of monster `claims` against one constraint system.
 ///
-/// The operand-axis factor is the power map's multilinear extension,
-/// `sum_k lambda^(k+1) eq(kk; k)`, which is where the monster's lambda powers live in the batch.
-fn claim_weight_eval<E: FieldOps>(
-	claim: &DelegatedClaim<E>,
-	slot: &OperationSlot,
-	eq_kk: &[E],
-	x_star: &[E],
-	w_star: &[E],
-	s_star: &[E],
-	v_star: &[E],
-) -> E {
-	let pow_mle = powers(claim.lambdas[slot.index].clone())
-		.skip(1)
-		.take(slot.arity)
-		.zip(eq_kk)
-		.map(|(lambda_power, eq)| lambda_power * eq)
-		.sum::<E>();
-	pow_mle
-		* eq_ind(&claim.r_x_primes[slot.index], x_star)
-		* eq_ind(&claim.r_s, s_star)
-		* eq_ind(&claim.r_v, v_star)
-		* eq_ind(&claim.r_w, w_star)
-}
-
-/// Verifies a batched discharge of `claims` against one constraint system.
-///
-/// The counterpart of `binius_prover`'s `prove_batched_discharge`; see the module docs for the
-/// protocol. On success every claim's value is the monster's evaluation at its published point,
-/// up to the argument's soundness error.
+/// The single-group form of [`verify_batched_basis_discharge`], with the claims lowered from the
+/// monster's own vocabulary. On success every claim's value is the monster's evaluation at its
+/// published point, up to the argument's soundness error.
 ///
 /// ## Preconditions
 ///
@@ -295,87 +503,135 @@ where
 	C: IPVerifierChannel<F>,
 	C::Elem: FieldOps<Scalar = F> + From<F>,
 {
+	let lowered = claims
+		.iter()
+		.map(|claim| claim.to_basis_claim(0, 1, constraint_system, inout))
+		.collect::<Vec<_>>();
+	verify_batched_basis_discharge(&[(constraint_system, inout)], &lowered, channel)
+}
+
+/// Verifies one batched discharge across constraint-system groups.
+///
+/// This is the whole argument: one batching challenge over every claim, one claimed sum per
+/// (group, live operation) pair whose total must equal the batched claim values, one degree-2
+/// sumcheck per pair, and one combined terminal — a single value through the channel's
+/// public-value seam covering every pair's basis evaluation, which is what a level publishes as
+/// its collapsed claim. Claims of different kinds and about different systems ride together;
+/// their lowerings ([`DelegatedClaim::to_basis_claim`], [`CollapsedClaim::to_basis_claim`]) said
+/// which groups each speaks for.
+///
+/// ## Preconditions
+///
+/// * Every claim is bound to the channel's Fiat-Shamir state before this call — fresh claims by
+///   the caller's absorb, inherited ones by the observed statements that carry them, all before
+///   the batching challenge is drawn.
+/// * `claims[i].groups` runs parallel to `groups`.
+pub fn verify_batched_basis_discharge<F, C>(
+	groups: &[(&ConstraintSystem, InoutSegment)],
+	claims: &[BasisClaim<C::Elem>],
+	channel: &mut C,
+) -> Result<(), Error>
+where
+	F: BinaryField,
+	C: IPVerifierChannel<F>,
+	C::Elem: FieldOps<Scalar = F> + From<F>,
+{
 	// The same guard the one-by-one discharge applies, for the same reason: the terminal basis
 	// evaluation asserts on a doubly-shifted term, and a library entry point taking the
-	// constraint system as a parameter must error rather than abort. Checked before anything
+	// constraint systems as parameters must error rather than abort. Checked before anything
 	// touches the channel.
-	if !is_dischargeable(constraint_system) {
-		return Err(Error::Unsupported);
+	for &(constraint_system, _) in groups {
+		if !is_dischargeable(constraint_system) {
+			return Err(Error::Unsupported);
+		}
 	}
-
-	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
-	if claims.is_empty() {
+	if claims.is_empty() || groups.is_empty() {
 		return Err(Error::NoClaims);
 	}
-	validate_claims(&layout, claims)?;
+	validate_basis_claims(groups, claims)?;
 
-	// The batching challenge, and the value the per-operation sums must explain.
+	// The batching challenge, and the value the claimed sums must explain. A claim's value counts
+	// once however many groups it spans; the sums it must match are spread over those groups'
+	// sumchecks, which is what lets one collapsed claim ride into several batches.
 	let alpha = channel.sample();
 	let alpha_powers = powers(alpha).take(claims.len()).collect::<Vec<_>>();
 	let batched_value = std::iter::zip(claims, &alpha_powers)
 		.map(|(claim, alpha_power)| claim.value.clone() * alpha_power)
 		.sum::<C::Elem>();
 
-	let live = live_operations(constraint_system, &layout);
-	let per_operation_sums = channel.recv_many(live.len())?;
+	let shapes = groups
+		.iter()
+		.map(|&(constraint_system, inout)| {
+			let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+			(layout, live_operations(constraint_system, &layout))
+		})
+		.collect::<Vec<_>>();
+	let n_pairs = shapes.iter().map(|(_, live)| live.len()).sum::<usize>();
+	let sums = channel.recv_many(n_pairs)?;
 	channel
-		.assert_zero(batched_value - per_operation_sums.iter().cloned().sum::<C::Elem>())
+		.assert_zero(batched_value - sums.iter().cloned().sum::<C::Elem>())
 		.map_err(|_| Error::ClaimSumMismatch)?;
 
-	// Each live operation's sumcheck, reduced to its final claim and the two terminal factors'
-	// ingredients: the claims' weight evaluation, computed here, and the basis evaluation, which
-	// waits for the combining challenge below.
-	let mut terminals = Vec::with_capacity(live.len());
-	for (slot, sum) in std::iter::zip(&live, per_operation_sums) {
-		let SumcheckOutput {
-			eval,
-			mut challenges,
-		} = verify_sumcheck(slot.n_vars(&layout), 2, sum, channel)?;
+	// Each pair's sumcheck, reduced to its final claim and the claims' weight evaluation at its
+	// terminal point; the basis side waits for the combining challenge below.
+	let mut terminals = Vec::with_capacity(n_pairs);
+	let mut sums = sums.into_iter();
+	for (group, (layout, live)) in shapes.iter().enumerate() {
+		for (position, slot) in live.iter().enumerate() {
+			let sum = sums.next().expect("one sum per pair was received");
+			let SumcheckOutput {
+				eval,
+				mut challenges,
+			} = verify_sumcheck(slot.n_vars(layout), 2, sum, channel)?;
 
-		// Reverse the challenges into the evaluation point, whose axes then run lowest first.
-		challenges.reverse();
-		let point = challenges;
-		let weight_eval = {
-			let (kk_star, rest) = point.split_at(slot.log_arity);
-			let (x_star, rest) = rest.split_at(slot.r_x_prime_len);
-			let (w_star, rest) = rest.split_at(layout.r_y_len + 1);
-			let (s_star, v_star) = rest.split_at(layout.r_s_len);
+			// Reverse the challenges into the evaluation point, whose axes then run lowest first.
+			challenges.reverse();
+			let point = challenges;
+			let weight_eval = {
+				let (kk_star, rest) = point.split_at(slot.log_arity);
+				let (x_star, rest) = rest.split_at(slot.r_x_prime_len);
+				let (w_star, rest) = rest.split_at(layout.r_y_len + 1);
+				let (s_star, v_star) = rest.split_at(layout.r_s_len);
 
-			// The claims' side: N equality-indicator products against the terminal point.
-			let eq_kk = eq_ind_partial_eval_scalars(kk_star);
-			std::iter::zip(claims, &alpha_powers)
-				.map(|(claim, alpha_power)| {
-					claim_weight_eval(claim, slot, &eq_kk, x_star, w_star, s_star, v_star)
-						* alpha_power
-				})
-				.sum::<C::Elem>()
-		};
-		terminals.push((eval, weight_eval, point));
+				// The claims' side: one equality-indicator product per claim speaking for this
+				// group, silence contributing zero.
+				let eq_kk = eq_ind_partial_eval_scalars(kk_star);
+				std::iter::zip(claims, &alpha_powers)
+					.filter(|(claim, _)| !claim.groups[group].is_empty())
+					.map(|(claim, alpha_power)| {
+						claim.groups[group][position]
+							.eval_at(&eq_kk, x_star, w_star, s_star, v_star)
+							* alpha_power
+					})
+					.sum::<C::Elem>()
+			};
+			terminals.push((eval, weight_eval, point));
+		}
 	}
 
-	// The basis side, as ONE value: a fresh challenge combines the per-operation checks, and the
+	// The basis side, as ONE value: a fresh challenge combines the per-pair checks, and the
 	// combined basis evaluation goes through the channel's public-value seam — natively that is a
-	// monster-shaped pass per live operation inside one call, in a circuit it is either
-	// constrained or left as this level's own collapsed claim.
+	// monster-shaped pass per pair inside one call, in a circuit it is either constrained or left
+	// as this level's own collapsed claim, spanning every group.
 	//
-	// The combining challenge must come AFTER every sumcheck: the per-operation terminal errors
-	// are fixed by then, so a random combination of them vanishing means each vanished. Summing
-	// the checks without it would be unsound in characteristic two — a prover can move an error
-	// from one operation's terminal into another's last round polynomial, because the round sum
-	// check picks up the error twice and 2x = 0.
+	// The combining challenge must come AFTER every sumcheck: the per-pair terminal errors are
+	// fixed by then, so a random combination of them vanishing means each vanished. Summing the
+	// checks without it would be unsound in characteristic two — a prover can move an error from
+	// one pair's terminal into another's last round polynomial, because the round sum check picks
+	// up the error twice and 2x = 0.
 	let rho = channel.sample();
 	let mut combined_eval = C::Elem::zero();
-	let mut inputs = Vec::with_capacity(collapsed_input_len(constraint_system, inout));
+	let mut inputs = Vec::with_capacity(collapsed_input_len(groups));
 	inputs.push(rho.clone());
 	for ((eval, weight_eval, point), rho_power) in
-		std::iter::zip(terminals, powers(rho).take(live.len()))
+		std::iter::zip(terminals, powers(rho).take(n_pairs))
 	{
 		combined_eval += eval * &rho_power;
 		inputs.push(weight_eval);
 		inputs.extend(point);
 	}
 	let combined_basis =
-		channel.compute_public_value(&inputs, BatchedBasisEvalFn::new(constraint_system, inout));
+		channel.compute_public_value(&inputs, BatchedBasisEvalFn::new(groups.to_vec()));
 	channel
 		.assert_zero(combined_eval - combined_basis)
 		.map_err(|_| Error::TerminalMismatch)?;
@@ -401,16 +657,23 @@ fn operand_scalars_for<E: FieldOps>(index: usize, weights: Vec<E>) -> MonsterOpe
 	scalars
 }
 
-/// The number of field elements the batched terminal's public-value input holds.
+/// The number of field elements the batched terminal's public-value input holds, over a chain of
+/// groups.
 ///
-/// The combining challenge, then per live operation its weight evaluation followed by its
-/// terminal point. A discharger needs this to find where a published collapsed claim begins;
-/// everything in it is fixed by the constraint system.
-pub fn collapsed_input_len(constraint_system: &ConstraintSystem, inout: InoutSegment) -> usize {
-	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
-	1 + live_operations(constraint_system, &layout)
+/// The combining challenge, then per (group, live operation) pair — flat in chain order — its
+/// weight evaluation followed by its terminal point. A discharger needs this to find where a
+/// published collapsed claim begins; everything in it is fixed by the constraint systems. A
+/// single-group chain reproduces the layout a one-system batch publishes.
+pub fn collapsed_input_len(groups: &[(&ConstraintSystem, InoutSegment)]) -> usize {
+	1 + groups
 		.iter()
-		.map(|slot| 1 + slot.n_vars(&layout))
+		.map(|&(constraint_system, inout)| {
+			let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+			live_operations(constraint_system, &layout)
+				.iter()
+				.map(|slot| 1 + slot.n_vars(&layout))
+				.sum::<usize>()
+		})
 		.sum::<usize>()
 }
 
@@ -418,12 +681,12 @@ pub fn collapsed_input_len(constraint_system: &ConstraintSystem, inout: InoutSeg
 ///
 /// Two per field element: the terminal inputs, then the one combined value — the same convention
 /// as [`crate::delegated_claim::claim_words`] for a monster claim.
-pub fn collapsed_claim_words(constraint_system: &ConstraintSystem, inout: InoutSegment) -> usize {
-	(collapsed_input_len(constraint_system, inout) + 1) * 2
+pub fn collapsed_claim_words(groups: &[(&ConstraintSystem, InoutSegment)]) -> usize {
+	(collapsed_input_len(groups) + 1) * 2
 }
 
 /// Checks a collapsed claim: that its value is the batched basis evaluation at its published
-/// inputs.
+/// inputs, over the chain of groups the publishing level batched.
 ///
 /// This is to a batching level what [`crate::delegated_claim::discharge_all`] is to a delegating
 /// one. A circuit that verifies a batched discharge in-circuit under the delegating policy leaves
@@ -434,18 +697,19 @@ pub fn collapsed_claim_words(constraint_system: &ConstraintSystem, inout: InoutS
 ///
 /// `elems` is the flat `[inputs.. | value]` run, as the claim is published.
 pub fn discharge_collapsed(
-	constraint_system: &ConstraintSystem,
-	inout: InoutSegment,
+	groups: &[(&ConstraintSystem, InoutSegment)],
 	elems: &[B128],
 ) -> Result<(), Error> {
-	if !is_dischargeable(constraint_system) {
-		return Err(Error::Unsupported);
+	for &(constraint_system, _) in groups {
+		if !is_dischargeable(constraint_system) {
+			return Err(Error::Unsupported);
+		}
 	}
-	if elems.len() != collapsed_input_len(constraint_system, inout) + 1 {
+	if elems.len() != collapsed_input_len(groups) + 1 {
 		return Err(Error::MalformedCollapsedClaim);
 	}
 	let (inputs, value) = elems.split_at(elems.len() - 1);
-	let evaluated = BatchedBasisEvalFn::new(constraint_system, inout).call_native(inputs);
+	let evaluated = BatchedBasisEvalFn::new(groups.to_vec()).call_native(inputs);
 	if evaluated != value[0] {
 		return Err(Error::CollapsedMismatch);
 	}
@@ -457,83 +721,89 @@ pub fn discharge_collapsed(
 /// The inputs are the flat concatenation
 ///
 /// ```text
-///   rho | per live operation:  W_op  |  its terminal point (kk* | x* | w* | s* | v*)
+///   rho | per (group, live operation) pair:  W  |  its terminal point (kk* | x* | w* | s* | v*)
 /// ```
 ///
-/// and the value is `sum_op rho^op_position * W_op * basis_op(terminal point)`, each operation's
-/// basis evaluated with the operand axis carrying `eq(kk*)` weights and the other operations
-/// zeroed — one monster-shaped pass per live operation, sharing nothing across them because each
-/// sumcheck drew its own challenges.
+/// and the value is `sum over pairs of rho^pos * W * basis(terminal point)`, each pair's basis
+/// evaluated over its own group's system with the operand axis carrying `eq(kk*)` weights and the
+/// group's other operations zeroed — one monster-shaped pass per pair, sharing nothing across
+/// them because each sumcheck drew its own challenges.
 ///
 /// The weight evaluations ride as inputs rather than being recomputed so that the value is a
 /// function of this flat vector alone: a collapsed claim publishes exactly these inputs, and
 /// [`discharge_collapsed`] re-evaluates this function over them without needing the child claims.
 pub struct BatchedBasisEvalFn<'a> {
-	constraint_system: &'a ConstraintSystem,
-	inout: InoutSegment,
+	groups: Vec<(&'a ConstraintSystem, InoutSegment)>,
 }
 
 impl<'a> BatchedBasisEvalFn<'a> {
-	/// Wraps a constraint system for the batched terminal evaluation.
-	pub const fn new(constraint_system: &'a ConstraintSystem, inout: InoutSegment) -> Self {
-		Self {
-			constraint_system,
-			inout,
-		}
+	/// Wraps a chain of constraint-system groups for the batched terminal evaluation.
+	pub const fn new(groups: Vec<(&'a ConstraintSystem, InoutSegment)>) -> Self {
+		Self { groups }
 	}
 
-	/// Splits the flat input and evaluates, with the per-operation basis evaluation supplied by
-	/// the caller — the generic and native paths differ only there.
+	/// Splits the flat input and evaluates, with the per-pair basis evaluation supplied by the
+	/// caller — the generic and native paths differ only there.
 	fn evaluate<E: FieldOps>(
 		&self,
 		vals: &[E],
-		mut basis: impl FnMut(&OperationSlot, &[E] /* flat point */, Vec<E> /* eq_kk */) -> E,
+		mut basis: impl FnMut(
+			&ConstraintSystem,
+			InoutSegment,
+			&OperationSlot,
+			&[E], /* flat point */
+			Vec<E>, /* eq_kk */
+		) -> E,
 	) -> E {
-		let layout = MonsterEvalLayout::for_constraint_system(self.constraint_system, self.inout);
-		let live = live_operations(self.constraint_system, &layout);
 		assert_eq!(
 			vals.len(),
-			collapsed_input_len(self.constraint_system, self.inout),
+			collapsed_input_len(&self.groups),
 			"the input is the terminal layout's flat vector"
 		);
 
-		let section_offsets = {
-			let zero = 4;
-			let bitand = zero + layout.zero_r_x_prime_len;
-			let intmul = bitand + layout.bitand_r_x_prime_len;
-			let binmul = intmul + layout.intmul_r_x_prime_len;
-			[zero, bitand, intmul, binmul]
-		};
-		let off_s = section_offsets[3] + layout.binmul_r_x_prime_len;
-		let off_v = off_s + layout.r_s_len;
-		let off_w = off_v + layout.r_v_len;
-
 		let rho = vals[0].clone();
+		let mut rho_powers = powers(rho);
 		let mut off = 1;
 		let mut acc = E::zero();
-		for (slot, rho_power) in std::iter::zip(&live, powers(rho)) {
-			let weight_eval = vals[off].clone();
-			off += 1;
-			let point = &vals[off..off + slot.n_vars(&layout)];
-			off += slot.n_vars(&layout);
+		for &(constraint_system, inout) in &self.groups {
+			let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+			let section_offsets = {
+				let zero = 4;
+				let bitand = zero + layout.zero_r_x_prime_len;
+				let intmul = bitand + layout.bitand_r_x_prime_len;
+				let binmul = intmul + layout.intmul_r_x_prime_len;
+				[zero, bitand, intmul, binmul]
+			};
+			let off_s = section_offsets[3] + layout.binmul_r_x_prime_len;
+			let off_v = off_s + layout.r_s_len;
+			let off_w = off_v + layout.r_v_len;
 
-			let (kk_star, rest) = point.split_at(slot.log_arity);
-			let (x_star, rest) = rest.split_at(slot.r_x_prime_len);
-			let (w_star, rest) = rest.split_at(layout.r_y_len + 1);
-			let (s_star, v_star) = rest.split_at(layout.r_s_len);
+			for slot in live_operations(constraint_system, &layout) {
+				let rho_power = rho_powers.next().expect("powers are unbounded");
+				let weight_eval = vals[off].clone();
+				off += 1;
+				let point = &vals[off..off + slot.n_vars(&layout)];
+				off += slot.n_vars(&layout);
 
-			// The operation's basis at its terminal point: the flat monster point with this
-			// operation's sections filled, the lambda slots dead, and the other operations' `r_x'`
-			// sections read but weighted by zero.
-			let mut flat = vec![E::zero(); layout.point_len()];
-			flat[section_offsets[slot.index]..section_offsets[slot.index] + slot.r_x_prime_len]
-				.clone_from_slice(x_star);
-			flat[off_s..off_s + layout.r_s_len].clone_from_slice(s_star);
-			flat[off_v..off_v + layout.r_v_len].clone_from_slice(v_star);
-			flat[off_w..off_w + layout.r_y_len + 1].clone_from_slice(w_star);
-			let eq_kk = eq_ind_partial_eval_scalars(kk_star);
+				let (kk_star, rest) = point.split_at(slot.log_arity);
+				let (x_star, rest) = rest.split_at(slot.r_x_prime_len);
+				let (w_star, rest) = rest.split_at(layout.r_y_len + 1);
+				let (s_star, v_star) = rest.split_at(layout.r_s_len);
 
-			acc += basis(slot, &flat, eq_kk) * weight_eval * rho_power;
+				// The pair's basis at its terminal point: the flat monster point with this
+				// operation's sections filled, the lambda slots dead, and the group's other
+				// operations' `r_x'` sections read but weighted by zero.
+				let mut flat = vec![E::zero(); layout.point_len()];
+				flat[section_offsets[slot.index]..section_offsets[slot.index] + slot.r_x_prime_len]
+					.clone_from_slice(x_star);
+				flat[off_s..off_s + layout.r_s_len].clone_from_slice(s_star);
+				flat[off_v..off_v + layout.r_v_len].clone_from_slice(v_star);
+				flat[off_w..off_w + layout.r_y_len + 1].clone_from_slice(w_star);
+				let eq_kk = eq_ind_partial_eval_scalars(kk_star);
+
+				acc += basis(constraint_system, inout, &slot, &flat, eq_kk)
+					* weight_eval * rho_power;
+			}
 		}
 		debug_assert_eq!(off, vals.len());
 		acc
@@ -542,17 +812,17 @@ impl<'a> BatchedBasisEvalFn<'a> {
 
 impl<F: BinaryField> FieldFn<F> for BatchedBasisEvalFn<'_> {
 	fn call<E: FieldOps<Scalar = F> + From<F>>(&self, vals: &[E]) -> E {
-		self.evaluate(vals, |slot, flat, eq_kk| {
+		self.evaluate(vals, |constraint_system, inout, slot, flat, eq_kk| {
 			let scalars = operand_scalars_for(slot.index, eq_kk[..slot.arity].to_vec());
-			evaluate_monster_basis_in(self.constraint_system, self.inout, flat, &scalars)
+			evaluate_monster_basis_in(constraint_system, inout, flat, &scalars)
 				.expect("the flat point was built to the layout's length")
 		})
 	}
 
 	fn call_native(&self, vals: &[F]) -> F {
-		self.evaluate(vals, |slot, flat, eq_kk| {
+		self.evaluate(vals, |constraint_system, inout, slot, flat, eq_kk| {
 			let scalars = operand_scalars_for(slot.index, eq_kk[..slot.arity].to_vec());
-			evaluate_monster_basis(self.constraint_system, self.inout, flat, &scalars)
+			evaluate_monster_basis(constraint_system, inout, flat, &scalars)
 				.expect("the flat point was built to the layout's length")
 		})
 	}
