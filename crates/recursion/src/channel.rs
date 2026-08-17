@@ -398,11 +398,9 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 				// which half of the element it failed in.
 				let n = self.n_assertions;
 				self.n_assertions += 1;
-				self.shared
-					.builder()
+				self.builder
 					.assert_zero(format!("assert_zero[{n}].lo"), lo);
-				self.shared
-					.builder()
+				self.builder
 					.assert_zero(format!("assert_zero[{n}].hi"), hi);
 				Ok(())
 			}

@@ -403,18 +403,6 @@ where
 	Ok(())
 }
 
-/// The monster multilinear evaluation, as a [`FieldFn`] over public-channel-derived inputs.
-///
-/// The inputs are the flat concatenation of these sections, in order:
-///
-/// ```text
-/// zero_lambda | bitand_lambda | intmul_lambda | binmul_lambda | zero_r_x_prime.. | bitand_r_x_prime.. | intmul_r_x_prime.. | binmul_r_x_prime.. | r_s.. | r_v.. | r_y..
-/// ```
-///
-/// The stored lengths recover each variable-length section from that flat slice.
-///
-/// The h evaluation every shift scalar is scaled by is left out: it is a prover message, so
-/// [`check_eval`] multiplies it in outside.
 /// How the monster evaluation's point divides into its sections.
 ///
 /// Every length is fixed by the constraint system, so anyone holding that can reconstruct the
@@ -508,6 +496,22 @@ pub fn evaluate_monster<F: BinaryField>(
 	Some(MonsterEvalFn::from_layout(constraint_system, inout, layout).call_native(point))
 }
 
+/// The monster multilinear evaluation, as a [`FieldFn`] over public-channel-derived inputs.
+///
+/// The inputs are the flat concatenation of these sections, in order:
+///
+/// ```text
+/// zero_lambda | bitand_lambda | intmul_lambda | binmul_lambda | zero_r_x_prime.. |
+///   bitand_r_x_prime.. | intmul_r_x_prime.. | binmul_r_x_prime.. | r_s.. | r_v.. | r_y.. |
+///   r_segment
+/// ```
+///
+/// [`MonsterEvalLayout`] recovers each variable-length section from that flat slice, and
+/// [`MonsterEvalLayout::point_len`] counts the whole thing — the trailing `r_segment` included,
+/// which an earlier version of this diagram omitted.
+///
+/// The h evaluation every shift scalar is scaled by is left out: it is a prover message, so
+/// [`check_eval`] multiplies it in outside.
 struct MonsterEvalFn<'a> {
 	/// The AND, IMUL and BMUL constraints whose monster multilinears are evaluated.
 	constraint_system: &'a ConstraintSystem,

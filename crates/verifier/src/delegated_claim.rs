@@ -79,31 +79,109 @@ pub fn discharge_all(
 	public: &[Word],
 	statement_words: usize,
 ) -> Result<usize, Error> {
-	let claim = claim_words(constraint_system, inout);
-	let stride = statement_words + claim;
-	if stride == 0 || public.len() < stride {
+	discharge_tree(
+		&[Level {
+			constraint_system,
+			arity: {
+				let stride = statement_words + claim_words(constraint_system, inout);
+				if stride == 0 || public.len() < stride {
+					return Err(Error::TooShort {
+						got: public.len(),
+						needed: stride,
+					});
+				}
+				if !public.len().is_multiple_of(stride) {
+					return Err(Error::Ragged {
+						got: public.len(),
+						stride,
+					});
+				}
+				public.len() / stride
+			},
+		}],
+		inout,
+		public,
+		statement_words,
+	)
+}
+
+/// One level of a nested aggregation, as [`discharge_tree`] walks it.
+#[derive(Clone, Copy, Debug)]
+pub struct Level<'a> {
+	/// The constraint system whose proofs *this* level verified — the one below it, not its own.
+	pub constraint_system: &'a ConstraintSystem,
+	/// How many proofs this level aggregated.
+	pub arity: usize,
+}
+
+/// Checks every delegated claim in a nested aggregation, at every level.
+///
+/// [`discharge_all`] handles one level. It is not enough for a tree, and the way it falls short is
+/// quiet: at level two, level one's claim sits *inside* what level two calls its statement, so
+/// `discharge_all` walks straight past it and returns success. Measured on a two-level chain,
+/// corrupting the level-one claim left the level-two check returning `Ok(1)`, unchanged.
+///
+/// That matters because nothing else can catch it. The circuit places no constraint tying a
+/// delegated value to the function it is the value of — that is the definition of delegating — so
+/// after a level is proved, the root check is the only thing that will ever say anything about its
+/// claim.
+///
+/// `levels` runs **outermost first**. Each level peels its own claims off the end of each run and
+/// hands what remains to the level below:
+///
+/// ```text
+///   [ [ leaf statement | claim of level 1 ] | claim of level 2 ]
+///     \_____________ level 1's whole statement ______________/
+/// ```
+///
+/// `leaf_statement_words` is the innermost statement's length, which is what the walk stops on.
+/// Returns the total number of claims checked, across every level.
+pub fn discharge_tree(
+	levels: &[Level<'_>],
+	inout: InoutSegment,
+	public: &[Word],
+	leaf_statement_words: usize,
+) -> Result<usize, Error> {
+	let Some((level, below)) = levels.split_first() else {
+		// Past the innermost level, what remains must be the statement itself.
+		return if public.len() == leaf_statement_words {
+			Ok(0)
+		} else {
+			Err(Error::Ragged {
+				got: public.len(),
+				stride: leaf_statement_words,
+			})
+		};
+	};
+
+	let claim = claim_words(level.constraint_system, inout);
+	if level.arity == 0 || public.len() < level.arity * claim {
 		return Err(Error::TooShort {
 			got: public.len(),
-			needed: stride,
+			needed: level.arity * claim,
 		});
 	}
-	if !public.len().is_multiple_of(stride) {
+	if !public.len().is_multiple_of(level.arity) {
 		return Err(Error::Ragged {
 			got: public.len(),
-			stride,
+			stride: level.arity,
 		});
 	}
 
+	let stride = public.len() / level.arity;
+	let mut checked = 0;
 	for run in public.chunks_exact(stride) {
-		let elems = words_to_elems(&run[statement_words..]);
+		let (inner, mine) = run.split_at(stride - claim);
+		let elems = words_to_elems(mine);
 		let (point, value) = elems.split_at(elems.len() - 1);
-		let evaluated = evaluate_monster::<B128>(constraint_system, inout, point)
+		let evaluated = evaluate_monster::<B128>(level.constraint_system, inout, point)
 			.ok_or(Error::MalformedPoint)?;
 		if evaluated != value[0] {
 			return Err(Error::Mismatch);
 		}
+		checked += 1 + discharge_tree(below, inout, inner, leaf_statement_words)?;
 	}
-	Ok(public.len() / stride)
+	Ok(checked)
 }
 
 /// Reassembles field elements from the word pairs a witness filler writes, low half first.

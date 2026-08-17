@@ -35,7 +35,7 @@ use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	Verifier,
 	config::StdChallenger,
-	delegated_claim::{Error as DischargeError, claim_words, discharge_all},
+	delegated_claim::{Error as DischargeError, Level, claim_words, discharge_all, discharge_tree},
 };
 
 const LOG_INV_RATE: usize = 1;
@@ -783,6 +783,33 @@ fn an_unsatisfied_aggregate_names_the_proof_that_failed() {
 		paths.iter().any(|p| p.contains("proof[2]")),
 		"the failure must name which proof it came from: {paths:?}"
 	);
+
+	// A layer digest reaches no arithmetic, so that failure surfaces in `verify_layer`. The final
+	// check lands in `assert_zero` instead, which is emitted separately — so tamper something that
+	// reaches it, or the namespacing of the case that matters most goes untested.
+	let recorded = record_aggregate(&proofs, true);
+	let mut filler = recorded.circuit.new_witness_filler();
+	replay_aggregate(&proofs, &recorded, &mut filler, true);
+	let claim = recorded
+		.inputs
+		.iter()
+		.filter(|input| input.kind == "public_value")
+		.next_back()
+		.expect("a delegated run must record a claim");
+	filler[claim.wire] = Word(filler[claim.wire].0 ^ 1);
+	let PopulateError { failures, .. } = recorded
+		.circuit
+		.populate_wire_witness(&mut filler)
+		.expect_err("a tampered claim must be unsatisfied");
+	let paths: Vec<String> = failures.into_iter().map(|f| f.path).collect();
+	assert!(
+		paths.iter().any(|p| p.contains("assert_zero")),
+		"a tampered claim must fail the final check: {paths:?}"
+	);
+	assert!(
+		paths.iter().any(|p| p.contains("proof[2]")),
+		"even the final check must name the proof it came from: {paths:?}"
+	);
 	assert!(
 		!paths.iter().any(|p| p.contains("proof[0]")),
 		"an untouched proof must not be blamed: {paths:?}"
@@ -836,4 +863,84 @@ fn a_statement_the_proof_was_not_about_does_not_fit_the_circuit() {
 		.circuit
 		.populate_wire_witness(&mut filler)
 		.expect_err("a proof of one statement must not satisfy the circuit for another");
+}
+
+/// A nested chain's claims are all checked, including the ones buried inside a statement.
+///
+/// At level two, level one's claim sits inside what level two calls its statement. A one-level
+/// discharge walks straight past it and reports success — and nothing else can catch it, because
+/// delegating is precisely the removal of any circuit constraint on that value.
+#[test]
+fn a_nested_chain_discharges_every_level() {
+	let proved0 = prove_crc64();
+	let leaf_statement = proved0.witness.inout().len();
+
+	let recorded1 = record_delegated(&proved0);
+	let mut filler1 = recorded1.circuit.new_witness_filler();
+	replay_delegated(&proved0, &recorded1, &mut filler1);
+	recorded1.circuit.populate_wire_witness(&mut filler1).unwrap();
+	let witness1 = filler1.into_value_vec();
+	let level1_statement = witness1.inout().len();
+
+	let verifier1 =
+		Verifier::<StdHashSuite>::setup(recorded1.circuit.constraint_system().clone(), LOG_INV_RATE)
+			.unwrap();
+	let prover1 = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier1.clone()).unwrap();
+	let mut pt = ProverTranscript::new(StdChallenger::default());
+	prover1.prove(&witness1, &mut pt).unwrap();
+	let proved1 = Proved {
+		verifier: verifier1,
+		witness: witness1,
+		proof: pt.finalize(),
+	};
+
+	let recorded2 = record_delegated(&proved1);
+	let mut filler2 = recorded2.circuit.new_witness_filler();
+	replay_delegated(&proved1, &recorded2, &mut filler2);
+	recorded2.circuit.populate_wire_witness(&mut filler2).unwrap();
+	let witness2 = filler2.into_value_vec();
+
+	let cs0 = proved0.verifier.constraint_system();
+	let cs1 = proved1.verifier.constraint_system();
+	let levels = [
+		Level {
+			constraint_system: cs1,
+			arity: 1,
+		},
+		Level {
+			constraint_system: cs0,
+			arity: 1,
+		},
+	];
+	let public = witness2.inout();
+
+	// Two levels, two claims.
+	assert_eq!(
+		discharge_tree(&levels, InoutSegment::Public, public, leaf_statement),
+		Ok(2),
+		"a two-level chain must have both its claims checked"
+	);
+
+	// A one-level discharge sees only the outer one. Kept as a live demonstration of why the
+	// nested walk exists rather than a comment claiming it.
+	assert_eq!(
+		discharge_all(cs1, InoutSegment::Public, public, level1_statement),
+		Ok(1),
+		"one level checks one claim"
+	);
+
+	// The buried claim is the one that matters: corrupt it and the nested walk must object.
+	let inner_value_lo = level1_statement - 2;
+	let mut tampered = public.to_vec();
+	tampered[inner_value_lo] = Word(tampered[inner_value_lo].0 ^ 1);
+	assert_eq!(
+		discharge_tree(&levels, InoutSegment::Public, &tampered, leaf_statement),
+		Err(DischargeError::Mismatch),
+		"a corrupted level-one claim must be caught"
+	);
+	assert_eq!(
+		discharge_all(cs1, InoutSegment::Public, &tampered, level1_statement),
+		Ok(1),
+		"and a one-level discharge must be seen not to catch it"
+	);
 }
