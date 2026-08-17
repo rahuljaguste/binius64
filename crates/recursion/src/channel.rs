@@ -70,6 +70,33 @@ pub struct Binius64BuilderChannel {
 	scheme: BinaryMerkleTreeScheme<B128, StdHashSuite>,
 	/// Merkle verifications emitted so far, used to name subcircuits.
 	n_merkle_checks: usize,
+	/// Whether [`compute_public_value`] hands back a claim instead of a computation.
+	///
+	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
+	public_values: PublicValuePolicy,
+}
+
+/// What the channel does with a value the verifier computes from public data.
+///
+/// The verifier reaches [`IPVerifierChannel::compute_public_value`] for values it derives rather
+/// than reads, the dominant one being the constraint system's monster multilinear. Evaluating that
+/// symbolically is what makes a recursion circuit grow with the *inner* circuit — 7.74 BMUL per
+/// inner constraint — and so what stops recursion nesting: one level of composition measures 27x
+/// in gates and 647x in BMUL, essentially all of it this one function.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PublicValuePolicy {
+	/// Evaluate the function over wires, so the circuit constrains the result.
+	///
+	/// Sound on its own, and the reason the circuit does not nest.
+	Constrain,
+	/// Take the result as an input wire, leaving a claim for someone else to discharge.
+	///
+	/// **A circuit built this way is not sound on its own.** Nothing ties the wire to the function
+	/// it is supposed to be the value of, so a prover chooses it freely. It is usable only with an
+	/// accumulation that carries the claim to a verifier able to check it — see
+	/// `docs/superpowers/specs/2026-08-17-monster-eval-delegation-design.md`. That machinery does
+	/// not exist yet, so this exists to measure what it would buy, not to be deployed.
+	Delegate,
 }
 
 impl Binius64BuilderChannel {
@@ -79,11 +106,24 @@ impl Binius64BuilderChannel {
 	/// through `From<Word>`, so it reaches the channel already concrete and is baked in. Taking it
 	/// as inout wires is BINIUS-433.
 	pub fn new() -> Self {
+		Self::with_public_value_policy(PublicValuePolicy::Constrain)
+	}
+
+	/// Creates a channel that leaves computed public values as claims rather than constraining
+	/// them.
+	///
+	/// See [`PublicValuePolicy::Delegate`] for why the result is not a sound circuit.
+	pub fn with_delegated_public_values() -> Self {
+		Self::with_public_value_policy(PublicValuePolicy::Delegate)
+	}
+
+	fn with_public_value_policy(public_values: PublicValuePolicy) -> Self {
 		let shared = Rc::new(Shared::new());
 		let challenger = Sha256Challenger::new(shared.builder());
 		Self {
 			shared,
 			challenger,
+			public_values,
 			n_assertions: 0,
 			scheme: BinaryMerkleTreeScheme::new(),
 			n_merkle_checks: 0,
@@ -244,10 +284,14 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 		inputs: &[SymbolicElem],
 		f: impl FieldFn<B128>,
 	) -> SymbolicElem {
-		// Evaluated symbolically rather than hinted, so the circuit constrains it. For the
-		// constraint system's monster multilinear that is proportional to the inner circuit's
-		// size, which is what an accumulation or Spark argument would remove.
-		f.call::<SymbolicElem>(inputs)
+		match self.public_values {
+			// Evaluated symbolically, so the circuit constrains it. For the constraint system's
+			// monster multilinear that is proportional to the inner circuit's size.
+			PublicValuePolicy::Constrain => f.call::<SymbolicElem>(inputs),
+			// Taken as a claim. The replay computes the value natively and writes it here; nothing
+			// in the circuit ties it to `f`, which is the whole point and the whole danger.
+			PublicValuePolicy::Delegate => self.input_elem("public_value"),
+		}
 	}
 }
 

@@ -18,6 +18,7 @@ use binius_utils::{DeserializeBytes, FixedSizeSerializeBytes};
 use digest::Output;
 
 use crate::{
+	channel::PublicValuePolicy,
 	merkle::{DIGEST_WORDS, digest_words},
 	shared::Input,
 };
@@ -47,6 +48,10 @@ pub struct WitnessFillerChannel<'a, 'c, T, Challenger_, H: HashSuite> {
 	scheme: BinaryMerkleTreeScheme<B128, H>,
 	filler: &'a mut WitnessFiller<'c>,
 	wires: std::vec::IntoIter<Input>,
+	/// Must match the policy the build ran under, or the two disagree about which wires exist.
+	/// A mismatch is caught rather than silent: either a kind assertion fires or [`Self::finish`]
+	/// reports unfilled wires.
+	public_values: PublicValuePolicy,
 	_challenger_marker: PhantomData<Challenger_>,
 }
 
@@ -56,11 +61,32 @@ where
 {
 	/// Replays over a transcript, filling `wires` in the order the build recorded them.
 	pub fn new(transcript: T, filler: &'a mut WitnessFiller<'c>, wires: Vec<Input>) -> Self {
+		Self::with_public_value_policy(transcript, filler, wires, PublicValuePolicy::Constrain)
+	}
+
+	/// Replays against a build that took its computed public values as claims.
+	///
+	/// See [`PublicValuePolicy::Delegate`]; the circuit this fills is not sound on its own.
+	pub fn with_delegated_public_values(
+		transcript: T,
+		filler: &'a mut WitnessFiller<'c>,
+		wires: Vec<Input>,
+	) -> Self {
+		Self::with_public_value_policy(transcript, filler, wires, PublicValuePolicy::Delegate)
+	}
+
+	fn with_public_value_policy(
+		transcript: T,
+		filler: &'a mut WitnessFiller<'c>,
+		wires: Vec<Input>,
+		public_values: PublicValuePolicy,
+	) -> Self {
 		Self {
 			transcript,
 			scheme: BinaryMerkleTreeScheme::new(),
 			filler,
 			wires: wires.into_iter(),
+			public_values,
 			_challenger_marker: PhantomData,
 		}
 	}
@@ -119,8 +145,7 @@ where
 	fn sample(&mut self) -> B128 {
 		// The circuit derives its own challenges now, so this records no wire. The value is still
 		// drawn, because the replay must advance the native transcript in step.
-		let value = IPVerifierChannel::<B128>::sample(self.transcript.borrow_mut());
-		value
+		IPVerifierChannel::<B128>::sample(self.transcript.borrow_mut())
 	}
 
 	/// Mirrors the build's [`observe_many`], which turns the channel once for the whole slice.
@@ -151,8 +176,14 @@ where
 	}
 
 	fn compute_public_value(&mut self, inputs: &[B128], f: impl FieldFn<B128>) -> B128 {
-		// The builder evaluates this symbolically, so it records no wires and none are filled.
-		self.transcript.borrow_mut().compute_public_value(inputs, f)
+		let value = self.transcript.borrow_mut().compute_public_value(inputs, f);
+		match self.public_values {
+			// The build evaluated this symbolically, so it recorded no wire and none is filled.
+			PublicValuePolicy::Constrain => {}
+			// The build took a claim, and this is the value it is claiming.
+			PublicValuePolicy::Delegate => self.fill_elem("public_value", value),
+		}
+		value
 	}
 }
 

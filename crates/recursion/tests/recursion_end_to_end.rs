@@ -290,3 +290,85 @@ fn a_tampered_committed_vector_leaves_the_circuit_unsatisfied() {
 		"a corrupted committed value must fail the rebuilt tree: {paths:?}"
 	);
 }
+
+/// Records the verifier run with computed public values left as claims.
+fn record_delegated(proved: &Proved) -> Recorded {
+	let builder_channel = Binius64BuilderChannel::with_delegated_public_values();
+	let mut channel = proved
+		.verifier
+		.iop_compiler()
+		.create_channel(builder_channel);
+	let inout = channel.observe_words(proved.witness.inout());
+	proved
+		.verifier
+		.iop_verifier()
+		.verify(&inout, &mut channel)
+		.expect("the symbolic run records rather than checks, so it cannot fail");
+	channel.finish().unwrap().build()
+}
+
+/// Replays against a delegated build, writing the claimed values into their wires.
+fn replay_delegated(proved: &Proved, recorded: &Recorded, filler: &mut WitnessFiller) {
+	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
+	let filler_channel =
+		WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::with_delegated_public_values(
+			&mut transcript,
+			filler,
+			recorded.inputs.clone(),
+		);
+	let mut channel = proved
+		.verifier
+		.iop_compiler()
+		.create_channel(filler_channel);
+	let inout = channel.observe_words(proved.witness.inout());
+	proved
+		.verifier
+		.iop_verifier()
+		.verify(&inout, &mut channel)
+		.unwrap();
+	channel.finish().unwrap().finish();
+}
+
+/// Delegating the computed public values leaves a circuit the replay still satisfies, and shows
+/// what constraining them costs.
+///
+/// The delegated circuit is *not* sound — nothing ties the claim wires to the function they are
+/// supposed to be the value of. This measures the prize, and pins the claim count so that the
+/// accumulation which will discharge them knows how many it must carry.
+#[test]
+fn delegating_public_values_removes_the_inner_proportional_cost() {
+	let proved = prove_crc64();
+
+	let constrained = CircuitStat::collect(&record(&proved).circuit);
+	let recorded = record_delegated(&proved);
+	let delegated = CircuitStat::collect(&recorded.circuit);
+
+	let claims = recorded
+		.inputs
+		.iter()
+		.filter(|input| input.kind == "public_value")
+		.count();
+	println!(
+		"constrained: gates={} BMUL={}\ndelegated:   gates={} BMUL={}  ({} claim wires)",
+		constrained.n_gates,
+		constrained.n_bmul_constraints,
+		delegated.n_gates,
+		delegated.n_bmul_constraints,
+		claims,
+	);
+
+	assert!(claims > 0, "delegation must leave claims behind");
+	assert!(
+		delegated.n_bmul_constraints < constrained.n_bmul_constraints,
+		"delegation must remove field arithmetic, not add it"
+	);
+
+	// The delegated circuit is still a circuit: the replay fills every wire it recorded, claims
+	// included, and everything else it constrains still holds.
+	let mut filler = recorded.circuit.new_witness_filler();
+	replay_delegated(&proved, &recorded, &mut filler);
+	recorded
+		.circuit
+		.populate_wire_witness(&mut filler)
+		.expect("the delegated circuit is satisfied by the replayed witness");
+}
