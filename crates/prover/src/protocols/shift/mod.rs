@@ -42,5 +42,9 @@ pub use claims::{OperatorClaims, PreparedOperatorClaims};
 pub use key_collection::{
 	DenseShiftEncoding, KeyCollection, KeySegment, Operation, build_key_collection,
 };
+// The monster multilinear decoupled from this protocol's own sumcheck, for an independent
+// sumcheck (a delegated-claim batching argument) to fold. Unlike the `monster` module itself,
+// this seam is meant to be depended on.
+pub use monster::{MonsterMultilinear, MonsterOperatorWeights, MonsterWeights};
 pub use prove::{OperatorData, PreparedOperatorData, prove};
 pub use shift_ind::{Phase3Output, ShiftIndSumcheck};
