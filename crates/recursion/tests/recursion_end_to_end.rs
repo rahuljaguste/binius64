@@ -35,7 +35,7 @@ use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	Verifier,
 	config::StdChallenger,
-	delegated_claim::{Error as DischargeError, Level, claim_words, discharge_all, discharge_tree},
+	delegated_claim::{Error as DischargeError, Level, claim_words, discharge_all, discharge_tree, runs},
 };
 
 const LOG_INV_RATE: usize = 1;
@@ -724,6 +724,17 @@ fn every_aggregated_claim_is_discharged() {
 		Ok(proofs.len()),
 		"every aggregated claim must be checked"
 	);
+
+	// The count is a shape quantity, not a distinctness certificate: `runs` is how a caller reads
+	// the slots and checks whatever its protocol needs.
+	let statements: Vec<&[Word]> = runs(inner_cs, InoutSegment::Public, public, n_statement)
+		.expect("a well-formed aggregate must divide into runs")
+		.collect();
+	assert_eq!(statements.len(), proofs.len());
+	for (slot, proved) in statements.iter().zip(&proofs) {
+		assert_eq!(*slot, proved.witness.inout(), "each slot must name its own proof's statement");
+	}
+	assert_ne!(statements[0], statements[1], "the fixture's statements must differ");
 
 	// Corrupting the *first* proof's claim must be caught. Reading a claim off the end would
 	// check only the third and report success here.

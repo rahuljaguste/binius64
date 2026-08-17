@@ -70,9 +70,17 @@ pub const fn claim_words(constraint_system: &ConstraintSystem, inout: InoutSegme
 /// So the claims are interleaved rather than gathered at the end, and reading one off the end would
 /// check the last proof's and quietly ignore the rest.
 ///
-/// Returns how many claims were checked. **Compare it against the number of proofs you expect**: a
-/// statement that divides evenly into the wrong number of runs is otherwise indistinguishable from
-/// a correct one.
+/// Returns how many claims were checked. That number is a **shape** quantity — `public.len()`
+/// divided by the stride — and comparing it against the number of proofs you expected catches a
+/// deployment mismatch, a wrong constraint system or a wrong statement length. It does **not**
+/// certify that many *distinct* proofs. An aggregate holding one proof in every slot discharges
+/// cleanly and returns the full count; measured, two identical runs give `Ok(2)` with the two
+/// halves byte-identical.
+///
+/// That is not a defect in the circuit — the slots are independent sub-statements by construction,
+/// so a prover may put any valid proof in any of them. Distinctness is the application's business,
+/// and usually falls out of statements carrying a nonce. Use [`runs`] to read each slot's statement
+/// and check whatever distinctness your protocol needs.
 pub fn discharge_all(
 	constraint_system: &ConstraintSystem,
 	inout: InoutSegment,
@@ -103,6 +111,36 @@ pub fn discharge_all(
 		public,
 		statement_words,
 	)
+}
+
+/// The statement each aggregated run names, in slot order.
+///
+/// [`discharge_all`] returns a count and nothing else, so a caller wanting the statements had to
+/// re-derive the stride from [`claim_words`] and slice by hand. That duplicated arithmetic is what
+/// produced a bug where a discharger read one claim off the end and passed silently over the rest,
+/// so it lives here once instead.
+pub fn runs<'a>(
+	constraint_system: &ConstraintSystem,
+	inout: InoutSegment,
+	public: &'a [Word],
+	statement_words: usize,
+) -> Result<impl Iterator<Item = &'a [Word]>, Error> {
+	let stride = statement_words + claim_words(constraint_system, inout);
+	if stride == 0 || public.len() < stride {
+		return Err(Error::TooShort {
+			got: public.len(),
+			needed: stride,
+		});
+	}
+	if !public.len().is_multiple_of(stride) {
+		return Err(Error::Ragged {
+			got: public.len(),
+			stride,
+		});
+	}
+	Ok(public
+		.chunks_exact(stride)
+		.map(move |run| &run[..statement_words]))
 }
 
 /// One level of a nested aggregation, as [`discharge_tree`] walks it.

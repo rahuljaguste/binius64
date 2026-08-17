@@ -208,6 +208,19 @@ pub enum PublicValuePolicy {
 	Constrain,
 	/// Take the result as an input wire, leaving a claim for someone else to discharge.
 	///
+	/// **The recording stops depending on the inner constraint system's content.** The system
+	/// reaches a recording through two doors: its constants, which are lifted onto wires and stay,
+	/// and its constraints, which arrive only through the monster evaluation. This closes the
+	/// second. Measured: two systems differing only in the order of two AND constraints record
+	/// bit-identical delegated circuits, where under [`Constrain`](Self::Constrain) they differ.
+	///
+	/// So a delegated recording is a statement about a program *of that shape*, and the constraint
+	/// system a discharger is handed is what picks out *which* program. That parameter is part of
+	/// the verification's configuration, like a verifying key: fix it at deployment, and never
+	/// derive it from anything the prover influences. There is no digest that would tighten this —
+	/// absorbing one would make the circuit's challenger diverge from the native verifier's, and an
+	/// unconstrained public one is a label a prover chooses.
+	///
 	/// **A circuit built this way is not sound on its own.** Nothing ties the wire to the function
 	/// it is supposed to be the value of, so a prover chooses it freely. It is usable only with an
 	/// accumulation that carries the claim to a verifier able to check it — see
