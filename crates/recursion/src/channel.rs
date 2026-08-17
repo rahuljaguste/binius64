@@ -324,12 +324,6 @@ impl Binius64BuilderChannel {
 		array::from_fn(|_| self.shared.input_wire(kind))
 	}
 
-	/// Allocates one field element as circuit inputs, in the form the protocol reads.
-	fn input_elem(&mut self, kind: &'static str) -> SymbolicElem {
-		let element = self.input_element(kind);
-		self.elem(element)
-	}
-
 	/// Lifts a wire pair to the element type the protocol sees.
 	fn elem(&self, [lo, hi]: Element) -> SymbolicElem {
 		SymbolicElem::wires(&self.shared, lo, hi)
