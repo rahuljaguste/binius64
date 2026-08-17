@@ -421,9 +421,13 @@ where
 /// division without watching a verification run. That is what lets a *delegated* monster claim be
 /// discharged: the claim publishes its point as one flat vector, and this says how to read it.
 ///
-/// [`Self::for_constraint_system`] is the single source of truth. [`verify`] asserts the lengths it
-/// actually observed against it, so the two cannot drift apart silently — a wrong derivation here
-/// fails the verifier's own tests rather than mis-slicing a discharger's point.
+/// [`Self::for_constraint_system`] is the single source of truth, and [`check_eval`] asserts the
+/// lengths it actually observed against it, so the two cannot drift apart silently.
+///
+/// **That guard does not live in this crate's tests.** Every test under `-p binius-verifier` is a
+/// unit test of a helper; none builds a proof, so none reaches [`check_eval`], and a broken
+/// derivation leaves them all green. It is caught by `-p binius-prover` (`prove_verify`, the only
+/// coverage of a non-empty IMUL set) and by `-p binius-recursion`. Run those after touching this.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MonsterEvalLayout {
 	/// Length of the Zero operator's `r_x_prime` section.

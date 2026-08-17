@@ -52,9 +52,9 @@ impl Recorded {
 	///
 	/// # Panics
 	///
-	/// If anything still holds the builder — another channel, or a [`SymbolicElem`] or
-	/// [`SymbolicWord`] derived from one. They keep weak handles, so using one afterwards panics
-	/// anyway; this catches it at the boundary instead.
+	/// If a channel is still alive. [`SymbolicElem`] and [`SymbolicWord`] hold weak handles, so
+	/// they never keep the builder alive and cannot trip this — using one after the build is what
+	/// panics for them, and separately.
 	fn from_shared(shared: Rc<Shared>) -> Self {
 		let shared = Rc::try_unwrap(shared).unwrap_or_else(|_| {
 			panic!("a channel, SymbolicElem or SymbolicWord is still holding the builder")
@@ -98,6 +98,12 @@ pub struct Binius64BuilderChannel {
 	/// The naming counters below restart per run, so several runs sharing one circuit would
 	/// otherwise give byte-identical names — `layer[0]`, `assert_zero[0].lo` — to different
 	/// constraints, and an unsatisfied aggregate could not say which proof failed.
+	///
+	/// It reaches what the channel emits, which is the Merkle checks and the assertions. It does
+	/// not reach gates emitted by [`SymbolicElem`] and [`SymbolicWord`]: those find the builder
+	/// through their owning `Shared`, which is the root, so the verifier's field arithmetic stays
+	/// unnamespaced. Those gates carry no per-run counter, so they collide with nothing; the
+	/// diagnostics that matter — a failed assertion, a failed Merkle check — are the ones covered.
 	builder: CircuitBuilder,
 	/// Whether [`compute_public_value`] hands back a claim instead of a computation.
 	///
@@ -153,7 +159,19 @@ impl AggregationRecorder {
 	}
 
 	/// A channel for one more proof, recording into the same circuit.
+	///
+	/// # Panics
+	///
+	/// If the previous channel is still alive. Runs must be recorded one after another: both
+	/// [`Recorded::inputs`] and the public segment are laid down in the order operations happen,
+	/// and a replay walks the first with one cursor while a discharger slices the second by a
+	/// fixed stride. Interleaving two recordings interleaves both.
 	pub fn channel(&self) -> Binius64BuilderChannel {
+		assert_eq!(
+			Rc::strong_count(&self.shared),
+			1,
+			"the previous run's channel must be dropped before the next is taken"
+		);
 		let run = self.next_run.get();
 		self.next_run.set(run + 1);
 		Binius64BuilderChannel::joining(Rc::clone(&self.shared), self.public_values, Some(run))

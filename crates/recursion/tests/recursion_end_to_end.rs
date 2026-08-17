@@ -788,3 +788,52 @@ fn an_unsatisfied_aggregate_names_the_proof_that_failed() {
 		"an untouched proof must not be blamed: {paths:?}"
 	);
 }
+
+/// The named statement is what the circuit verified, not merely a public word beside it.
+///
+/// The sibling test — flipping a word of the public statement and watching the *proof* fail —
+/// passes for a weaker reason than it claims: Binius64 folds the whole public segment into
+/// `public_eval`, so any change to any public word breaks the final check whether or not that word
+/// reaches a single constraint. A circuit with a dangling inout wire passes that test.
+///
+/// This one holds the proof fixed and substitutes the statement at the wire level. The tie it
+/// exercises is that `observe_words` absorbs the *same* wires the verifier goes on to fold in, so a
+/// statement the proof was not about cannot be made to fit.
+#[test]
+fn a_statement_the_proof_was_not_about_does_not_fit_the_circuit() {
+	let proved = prove_crc64_message([1, 2, 3, 4]);
+	let other = prove_crc64_message([1, 2, 3, 5]);
+	assert_ne!(
+		proved.witness.inout(),
+		other.witness.inout(),
+		"the two statements must differ for this to test anything"
+	);
+
+	let recorded = record(&proved);
+	let mut filler = recorded.circuit.new_witness_filler();
+	replay(&proved, &recorded, &mut filler);
+
+	// Honest first: the statement it was recorded for satisfies it.
+	recorded
+		.circuit
+		.populate_wire_witness(&mut filler)
+		.expect("the recorded statement must satisfy its own circuit");
+
+	// Now swap only the statement wires, leaving every byte of the proof in place.
+	let mut filler = recorded.circuit.new_witness_filler();
+	replay(&proved, &recorded, &mut filler);
+	let statement: Vec<_> = recorded
+		.inputs
+		.iter()
+		.filter(|input| input.kind == "observe_words")
+		.collect();
+	assert_eq!(statement.len(), other.witness.inout().len());
+	for (input, &word) in statement.iter().zip(other.witness.inout()) {
+		filler[input.wire] = word;
+	}
+
+	recorded
+		.circuit
+		.populate_wire_witness(&mut filler)
+		.expect_err("a proof of one statement must not satisfy the circuit for another");
+}
