@@ -737,3 +737,54 @@ fn every_aggregated_claim_is_discharged() {
 		"a bad claim on the first proof must be caught, not passed over"
 	);
 }
+
+/// An unsatisfied aggregate says which proof failed.
+///
+/// The naming counters restart per run, so without namespacing every run would call its first
+/// Merkle check `layer[0]` and a diagnostic could not tell proof 0's failure from proof 2's.
+#[test]
+fn an_unsatisfied_aggregate_names_the_proof_that_failed() {
+	let proofs: Vec<Proved> = (0..3u64)
+		.map(|i| {
+			prove_crc64_message([
+				0x0123456789abcdef ^ i,
+				0xfedcba9876543210,
+				i + 1,
+				u64::MAX - i,
+			])
+		})
+		.collect();
+	let recorded = record_aggregate(&proofs, false);
+	let mut filler = recorded.circuit.new_witness_filler();
+	replay_aggregate(&proofs, &recorded, &mut filler, false);
+
+	// Break the *last* proof's first layer digest, so a run-agnostic name would point at the
+	// first proof's check instead.
+	let target = recorded
+		.inputs
+		.iter()
+		.filter(|input| input.kind == "merkle_layer")
+		.next_back()
+		.expect("the query phase must record layer digests");
+	filler[target.wire] = Word(filler[target.wire].0 ^ 1);
+
+	let error = recorded
+		.circuit
+		.populate_wire_witness(&mut filler)
+		.expect_err("a tampered aggregate must be unsatisfied");
+	let PopulateError { failures, .. } = error;
+	let paths: Vec<String> = failures.into_iter().map(|f| f.path).collect();
+
+	assert!(
+		paths.iter().any(|p| p.contains("verify_layer")),
+		"the failure must name the Merkle check that broke: {paths:?}"
+	);
+	assert!(
+		paths.iter().any(|p| p.contains("proof[2]")),
+		"the failure must name which proof it came from: {paths:?}"
+	);
+	assert!(
+		!paths.iter().any(|p| p.contains("proof[0]")),
+		"an untouched proof must not be blamed: {paths:?}"
+	);
+}

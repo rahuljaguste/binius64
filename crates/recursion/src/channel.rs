@@ -92,6 +92,13 @@ pub struct Binius64BuilderChannel {
 	scheme: BinaryMerkleTreeScheme<B128, StdHashSuite>,
 	/// Merkle verifications emitted so far, used to name subcircuits.
 	n_merkle_checks: usize,
+	/// Where this run's gates are emitted.
+	///
+	/// A handle over the same circuit as [`Self::shared`]'s, but positioned at this run's path.
+	/// The naming counters below restart per run, so several runs sharing one circuit would
+	/// otherwise give byte-identical names — `layer[0]`, `assert_zero[0].lo` — to different
+	/// constraints, and an unsatisfied aggregate could not say which proof failed.
+	builder: CircuitBuilder,
 	/// Whether [`compute_public_value`] hands back a claim instead of a computation.
 	///
 	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
@@ -119,6 +126,8 @@ pub struct Binius64BuilderChannel {
 pub struct AggregationRecorder {
 	shared: Rc<Shared>,
 	public_values: PublicValuePolicy,
+	/// Which run the next channel is, so each is named apart from the others.
+	next_run: std::cell::Cell<usize>,
 }
 
 impl AggregationRecorder {
@@ -139,12 +148,15 @@ impl AggregationRecorder {
 		Self {
 			shared: Rc::new(Shared::new()),
 			public_values,
+			next_run: std::cell::Cell::new(0),
 		}
 	}
 
 	/// A channel for one more proof, recording into the same circuit.
 	pub fn channel(&self) -> Binius64BuilderChannel {
-		Binius64BuilderChannel::joining(Rc::clone(&self.shared), self.public_values)
+		let run = self.next_run.get();
+		self.next_run.set(run + 1);
+		Binius64BuilderChannel::joining(Rc::clone(&self.shared), self.public_values, Some(run))
 	}
 
 	/// Compiles everything recorded so far.
@@ -208,7 +220,7 @@ impl Binius64BuilderChannel {
 	}
 
 	fn with_public_value_policy(public_values: PublicValuePolicy) -> Self {
-		Self::joining(Rc::new(Shared::new()), public_values)
+		Self::joining(Rc::new(Shared::new()), public_values, None)
 	}
 
 	/// A channel recording into a circuit that may already hold other recordings.
@@ -217,10 +229,17 @@ impl Binius64BuilderChannel {
 	/// its own transcript, so verifying several in one circuit means several challengers, not one
 	/// driven several times. Sharing a challenger across proofs would derive challenges no prover
 	/// ever used and leave the circuit unsatisfiable.
-	fn joining(shared: Rc<Shared>, public_values: PublicValuePolicy) -> Self {
-		let challenger = Sha256Challenger::new(shared.builder());
+	fn joining(shared: Rc<Shared>, public_values: PublicValuePolicy, run: Option<usize>) -> Self {
+		// A standalone recording keeps the root path, so its names are unchanged. A run within an
+		// aggregate is namespaced by which proof it is.
+		let builder = match run {
+			Some(run) => shared.builder().subcircuit(format!("proof[{run}]")),
+			None => shared.builder().clone(),
+		};
+		let challenger = Sha256Challenger::new(&builder);
 		Self {
 			shared,
+			builder,
 			challenger,
 			public_values,
 			n_assertions: 0,
@@ -239,7 +258,7 @@ impl Binius64BuilderChannel {
 	/// mistake — satisfiable, and bound to nothing. Reversing first cancels that.
 	fn observe_digest(&mut self, kind: &'static str) -> Digest {
 		let digest = self.input_digest(kind);
-		let builder = self.shared.builder();
+		let builder = &self.builder;
 		let stream: Digest = digest.map(|wire| swap_bytes_32(builder, wire));
 		self.challenger.observe_words(&stream);
 		digest
@@ -290,7 +309,7 @@ impl Binius64BuilderChannel {
 		// A distinct name per check keeps a failing assertion traceable to the check that broke.
 		let name = format!("{what}[{}]", self.n_merkle_checks);
 		self.n_merkle_checks += 1;
-		self.shared.builder().subcircuit(name)
+		self.builder.subcircuit(name)
 	}
 }
 
@@ -394,7 +413,7 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 			// the challenge-derived inputs, so they are logarithmic in the circuit, and pinning
 			// each to its wire costs two zero constraints.
 			PublicValuePolicy::Delegate => {
-				let builder = self.shared.builder();
+				let builder = &self.builder;
 				for (i, input) in inputs.iter().enumerate() {
 					let public: Element =
 						array::from_fn(|_| self.shared.inout_wire("public_value_input"));
@@ -447,7 +466,7 @@ impl WordIPVerifierChannel<B128> for Binius64BuilderChannel {
 
 		// Each element is kept or dropped by its own bit, and the survivors are summed. The sum is
 		// XOR, which the constraint system absorbs, so the cost is the keep-or-drop.
-		let builder = self.shared.builder();
+		let builder = &self.builder;
 		let (zero_lo, zero_hi) = SymbolicElem::zero().to_wires(builder);
 		(0..elems.len())
 			.map(|bit| {
@@ -473,7 +492,7 @@ impl WordIPVerifierChannel<B128> for Binius64BuilderChannel {
 
 		// One multiplexer over the `(lo, hi)` pairs, which is the same select-gate tree per wire
 		// position with the index bits read inside.
-		let builder = self.shared.builder();
+		let builder = &self.builder;
 		let pairs = elems
 			.iter()
 			.map(|elem| {
@@ -498,7 +517,7 @@ impl WordIPVerifierChannel<B128> for Binius64BuilderChannel {
 		// A `SymbolicElem` *is* the low and high wire of a 128-bit element, and a word fills half
 		// of it, so packing is pairing the wires up. It costs no gates, and a trailing odd word
 		// takes the low half against a zero high half.
-		let builder = self.shared.builder();
+		let builder = &self.builder;
 		words
 			.chunks(ELEMENT_WORDS)
 			.map(|chunk| {
