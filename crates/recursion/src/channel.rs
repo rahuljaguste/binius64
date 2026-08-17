@@ -297,7 +297,20 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 			// Inout, so the claim is visible to whoever checks the proof. A claim nobody can see
 			// is one nobody can discharge, and discharging it is the entire plan for making this
 			// policy sound.
+			//
+			// The point goes out with the value. Discharging means evaluating `f` where the
+			// verifier said it was evaluated and comparing, so a value on its own is uncheckable —
+			// a prover would be free to pair an honest value with a point it never used. These are
+			// the challenge-derived inputs, so they are logarithmic in the circuit, and pinning
+			// each to its wire costs two zero constraints.
 			PublicValuePolicy::Delegate => {
+				let builder = self.shared.builder();
+				for (i, input) in inputs.iter().enumerate() {
+					let public: Element =
+						array::from_fn(|_| self.shared.inout_wire("public_value_input"));
+					let (lo, hi) = input.to_wires(builder);
+					builder.assert_eq_v(format!("public_value_input[{i}]"), [lo, hi], public);
+				}
 				let element: Element = array::from_fn(|_| self.shared.inout_wire("public_value"));
 				self.elem(element)
 			}

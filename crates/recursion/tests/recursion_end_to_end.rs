@@ -392,12 +392,19 @@ fn the_recorded_circuit_names_the_statement_it_verified() {
 		"the inner statement must be the recorded circuit's public statement"
 	);
 
-	// Delegation adds the claim to it: one B128 over two wires. A claim nobody can read is a
-	// claim nobody can discharge.
+	// Delegation adds the claim to it, point and value both: a value without the point it was
+	// evaluated at is uncheckable, so the pair goes out together.
 	let delegated = record_delegated(&proved);
+	let claim_wires = delegated
+		.inputs
+		.iter()
+		.filter(|i| i.kind == "public_value" || i.kind == "public_value_input")
+		.count();
+	println!("claim occupies {claim_wires} wires ({} field elements)", claim_wires / 2);
+	assert!(claim_wires > 2, "the point must be published, not just the value");
 	assert_eq!(
 		delegated.circuit.constraint_system().n_inout,
-		n_statement + 2,
+		n_statement + claim_wires,
 		"a delegated claim must be public alongside the statement"
 	);
 
@@ -459,9 +466,20 @@ fn delegated_claims_accumulate_up_the_levels() {
 	let proved0 = prove_crc64();
 	let n_statement = proved0.witness.inout().len();
 
+	let claim_wires = |r: &Recorded| {
+		r.inputs
+			.iter()
+			.filter(|i| i.kind == "public_value" || i.kind == "public_value_input")
+			.count()
+	};
+
 	let recorded1 = record_delegated(&proved0);
 	let inout1 = recorded1.circuit.constraint_system().n_inout;
-	assert_eq!(inout1, n_statement + 2, "level 1 names the statement and its own claim");
+	assert_eq!(
+		inout1,
+		n_statement + claim_wires(&recorded1),
+		"level 1 names the statement and its own claim"
+	);
 
 	let mut filler1 = recorded1.circuit.new_witness_filler();
 	replay_delegated(&proved0, &recorded1, &mut filler1);
@@ -494,7 +512,7 @@ fn delegated_claims_accumulate_up_the_levels() {
 	// nothing needs a side channel.
 	assert_eq!(
 		inout2,
-		inout1 + 2,
+		inout1 + claim_wires(&recorded2),
 		"level 2 must carry level 1's whole statement, claim included, and add its own"
 	);
 }

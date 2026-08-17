@@ -180,8 +180,14 @@ where
 		match self.public_values {
 			// The build evaluated this symbolically, so it recorded no wire and none is filled.
 			PublicValuePolicy::Constrain => {}
-			// The build took a claim, and this is the value it is claiming.
-			PublicValuePolicy::Delegate => self.fill_elem("public_value", value),
+			// The build took a claim. It named the point first and the value after, so fill in
+			// that order — the cursor is what keeps the two runs aligned.
+			PublicValuePolicy::Delegate => {
+				for &input in inputs {
+					self.fill_elem("public_value_input", input);
+				}
+				self.fill_elem("public_value", value);
+			}
 		}
 		value
 	}
