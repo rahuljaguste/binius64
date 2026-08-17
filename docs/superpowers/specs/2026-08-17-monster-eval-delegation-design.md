@@ -1,0 +1,131 @@
+# Delegating the monster evaluation out of the recursion circuit
+
+Status: design. No implementation yet.
+
+## The problem
+
+`crates/recursion` builds a Binius64 circuit that verifies a Binius64 proof. Its dominant
+cost is one function: the monster multilinear evaluation, reached through
+`IPVerifierChannel::compute_public_value`.
+
+Measured at a 512-word inner circuit, `log_inv_rate = 1`:
+
+| | BMUL |
+|---|---|
+| Whole circuit, fixed part | 831,986 |
+| Monster eval alone | 821,321 (98.7%) |
+
+The number that matters is not the size but the slope: **the monster eval costs about 6.3 BMUL
+per inner constraint, and grows linearly with the inner circuit.** Everything else in the
+recursion circuit grows logarithmically or not at all. So the cost of verifying a proof in
+circuit scales with the size of the statement that proof was about, which is precisely the
+property succinctness is supposed to remove. Left alone it is what makes an aggregation tree
+expensive.
+
+Both the seam and the workaround are already flagged in the source.
+`crates/verifier/src/protocols/shift/verify.rs:327-331`:
+
+> `monster_eval` is a function of purely public-channel-derived elements (`bitand_lambda`,
+> `intmul_lambda`, the operator data's `r_x_prime` vectors, `r_s`, `r_v`, `r_y`) plus the constant
+> `constraint_system`. Trade those Elems for plain field values, run the MLE evaluation in
+> plaintext, and materialize the result as a single inout wire instead of building the entire
+> sub-circuit in wrapper channels.
+
+and `crates/ip/src/channel.rs:114-116` calls `compute_public_value` itself
+"a temporary hack to fix a performance regression… should be killed and handled more elegantly".
+
+Replacing the symbolic evaluation with an input wire has been measured: BMUL falls to 17,039
+total, 103x below baseline, and gates fall from 10.82M to 8.62M.
+
+## Why this is only now a well-posed question
+
+Before `96be0d98` the recursion circuit's Fiat-Shamir challenges were free wires. Making the
+monster eval a free wire too would have handed a prover two unconstrained values with no relation
+between them — not a delegation, just a hole.
+
+Now that challenges are derived in circuit, they are bound. The monster eval is therefore a
+deterministic function of bound challenges and a build-time constant constraint system, and the
+delegation question reduces to a single well-formed one:
+
+> Prove that a claimed value equals `f(bound_challenges, fixed_CS)` without evaluating `f` in
+> circuit.
+
+That is a **sparse multilinear evaluation argument**. The monster is sparse in the relevant
+sense: its nonzero entries are constraint terms, so their count is proportional to the constraint
+count rather than to `2^vars` (measured on a sample inner system: 98,304 terms across 32,768 AND
+constraints, 293,888 across 97,792 ZERO constraints).
+
+## Options
+
+### A. Public input, recomputed by whoever verifies
+
+Expose the claim as an inout wire; the verifier of the recursion proof recomputes it.
+
+Sound and nearly free for **one** level, where the final verifier is native and holds the
+constraint system. It does not nest. A level-2 circuit verifying a level-1 proof must check
+level-1's public inputs, and checking this one means evaluating it — reintroducing the O(inner CS)
+cost one level up, in circuit, which is the cost we removed.
+
+Adequate only for depth-1 aggregation. Model A wants a k-ary tree of depth 2-3, so this is
+insufficient on its own.
+
+### B. Accumulate the claims, batch-check once at the root
+
+Each level defers its claim upward rather than checking it. The root's native verifier discharges
+all of them.
+
+Done naively this is N evaluations at the root, O(N x CS), which gives back the aggregation
+benefit. It works only if the deferred claims are **batched**: they are evaluations of the same
+multilinear at different points, so a multi-point evaluation argument — random linear combination
+of the claims, then one sumcheck — collapses N of them into one. The root then pays a single
+evaluation, O(CS), plus the batching.
+
+This is the same terminal-batching shape used elsewhere in this space; BaseFold already performs
+multi-point batching internally, so the primitive is not foreign to the codebase.
+
+### C. Spark, or another sparse-polynomial commitment
+
+Prove the sparse evaluation with a dedicated argument and verify it in circuit at every level.
+
+Fully succinct, composes to any depth, defers nothing. It is the right long-term answer and the
+one the existing comment gestures at.
+
+It does not exist here. A search across `crates/*/src` finds no sparse-polynomial commitment, no
+offline memory checking, and no Spark — the single textual match is the aspirational comment in
+`crates/recursion/src/channel.rs`. Building it is a substantial cryptographic addition, not an
+integration.
+
+## Recommendation
+
+**Option B**, with C as the eventual replacement.
+
+1. The new component it needs — a batched multi-point evaluation argument — is the smallest of
+   the three, and the codebase already contains the pattern.
+2. It keeps the measured 103x at every level of the tree, not just the last.
+3. Paying O(CS) once at the root is acceptable: validators already hold the constraint system, and
+   a single monster evaluation is comparable to work they do anyway.
+4. It can be swapped for C later without changing the tree's shape, since both discharge the same
+   claim.
+
+## Risks, and what must be argued before building
+
+- **Deferred soundness.** Accumulation means an intermediate proof can verify while its deferred
+  claim is false; soundness rests entirely on the root check catching it. This is standard for
+  accumulation schemes but is a real proof obligation, not a detail.
+- **Claim binding.** Each level's claim must be absorbed into that level's transcript. A claim
+  that rides alongside the proof without being bound to it can be swapped after the fact. Note
+  this is now straightforward — the wiring in `96be0d98` gives the circuit a working challenger to
+  absorb into.
+- **Batching soundness.** Combining evaluations at distinct points is not a single evaluation; the
+  multi-point argument has its own soundness error that must enter the budget.
+- **The estimate is not a measurement.** The 103x was measured for the *unbound* delegation, i.e.
+  with the claim as a free input and nothing checking it. The real design adds a batching argument
+  whose in-circuit verification cost nobody has counted. Expect less than 103x; how much less is
+  the first thing to measure.
+
+## Suggested first step
+
+Before building any of this, measure the batching argument's in-circuit verification cost against
+the 821,321 BMUL it would replace. If verifying the batched claim costs a significant fraction of
+evaluating the monster directly, the whole approach collapses and Option C becomes the only route.
+That measurement is cheap relative to the build and decides between B and C.
