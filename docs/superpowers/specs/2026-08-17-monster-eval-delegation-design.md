@@ -15,12 +15,36 @@ Measured at a 512-word inner circuit, `log_inv_rate = 1`:
 | Whole circuit, fixed part | 831,986 |
 | Monster eval alone | 821,321 (98.7%) |
 
-The number that matters is not the size but the slope: **the monster eval costs about 6.3 BMUL
-per inner constraint, and grows linearly with the inner circuit.** Everything else in the
-recursion circuit grows logarithmically or not at all. So the cost of verifying a proof in
-circuit scales with the size of the statement that proof was about, which is precisely the
-property succinctness is supposed to remove. Left alone it is what makes an aggregation tree
-expensive.
+The number that matters is not the size but the slope: **the monster eval costs 7.74 BMUL per
+inner constraint, and grows linearly with the inner circuit.** Everything else in the recursion
+circuit grows logarithmically or not at all. So the cost of verifying a proof in circuit scales
+with the size of the statement that proof was about, which is precisely the property succinctness
+is supposed to remove.
+
+## Measured: recursion does not nest
+
+This is the case for doing the work, and it is a measurement rather than a projection. Proving a
+level-1 recursion circuit and then recording a level-2 circuit over *that* proof, at the smallest
+inner circuit available (a 1,789-gate CRC-64, so the most favourable case there is):
+
+```text
+    LEVEL1: gates=1,803,522   BMUL=11,384      constraints=951,914
+    LEVEL2: gates=48,716,676  BMUL=7,368,615   constraints=15,476,615
+    ratio:  gates 27.01x      BMUL 647.28x
+```
+
+One level of composition costs 27x in gates and 647x in BMUL, and the mechanism is exact rather
+than approximate: `7.74 x 951,914 = 7,367,815` against a measured 7,368,615 BMUL, a 0.01% gap.
+**Level 2's BMUL is entirely this one function.** The circuit also inverts in a single step, from
+781k AND against 11k BMUL to 5.6M AND against 7.4M BMUL — that inversion *is* the linear term
+arriving.
+
+At transaction scale a level-1 circuit is roughly 11-15M gates and 5M constraints, which puts
+level 2's monster near 39M BMUL before anything else, and level 3 in the hundreds of millions.
+
+So this is not an optimisation worth a percentage. Without it there is exactly one level of
+aggregation, with arity bounded by memory; with it, a tree. Everything else in this document
+follows from that.
 
 Both the seam and the workaround are already flagged in the source.
 `crates/verifier/src/protocols/shift/verify.rs:327-331`:
