@@ -49,6 +49,8 @@ pub mod merkle;
 mod shared;
 pub mod symbolic;
 
-pub use channel::{Binius64BuilderChannel, Commitment, PublicValuePolicy, Recorded};
+pub use channel::{
+	AggregationRecorder, Binius64BuilderChannel, Commitment, PublicValuePolicy, Recorded,
+};
 pub use filler::WitnessFillerChannel;
 pub use symbolic::{SymbolicElem, SymbolicWord};

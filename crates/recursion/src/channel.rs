@@ -41,7 +41,29 @@ pub struct Recorded {
 	/// The compiled circuit.
 	pub circuit: Circuit,
 	/// The wires the witness must supply, in the order the verifier reached them.
+	///
+	/// Across several recordings this runs proof by proof, so a replay walks it with one cursor in
+	/// the same order the recordings were made.
 	pub inputs: Vec<crate::shared::Input>,
+}
+
+impl Recorded {
+	/// Compiles what a shared builder recorded.
+	///
+	/// # Panics
+	///
+	/// If anything still holds the builder — another channel, or a [`SymbolicElem`] or
+	/// [`SymbolicWord`] derived from one. They keep weak handles, so using one afterwards panics
+	/// anyway; this catches it at the boundary instead.
+	fn from_shared(shared: Rc<Shared>) -> Self {
+		let shared = Rc::try_unwrap(shared).unwrap_or_else(|_| {
+			panic!("a channel, SymbolicElem or SymbolicWord is still holding the builder")
+		});
+		Self {
+			inputs: shared.inputs(),
+			circuit: shared.builder().build(),
+		}
+	}
 }
 
 /// A channel that records a verifier run as a Binius64 circuit.
@@ -74,6 +96,71 @@ pub struct Binius64BuilderChannel {
 	///
 	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
 	public_values: PublicValuePolicy,
+}
+
+/// Records several verifier runs into one circuit.
+///
+/// A recursion circuit that verifies one proof is not an aggregation. This hands out a channel per
+/// proof — each with its own Fiat-Shamir state, all emitting into the same circuit — and builds the
+/// result once every channel has been dropped.
+///
+/// ```ignore
+/// let recorder = AggregationRecorder::with_delegated_public_values();
+/// for proved in &proofs {
+///     let channel = recorder.channel();
+///     // ... run the verifier over it, then drop it ...
+/// }
+/// let recorded = recorder.build();
+/// ```
+///
+/// Each run appends its own statement and, under
+/// [`Delegate`](PublicValuePolicy::Delegate), its own claim, so the circuit's public statement
+/// names every proof it aggregated.
+pub struct AggregationRecorder {
+	shared: Rc<Shared>,
+	public_values: PublicValuePolicy,
+}
+
+impl AggregationRecorder {
+	/// Records with computed public values constrained.
+	pub fn new() -> Self {
+		Self::with_public_value_policy(PublicValuePolicy::Constrain)
+	}
+
+	/// Records with computed public values left as claims.
+	///
+	/// See [`PublicValuePolicy::Delegate`]: the result is sound only once the claims are
+	/// discharged, one per proof aggregated.
+	pub fn with_delegated_public_values() -> Self {
+		Self::with_public_value_policy(PublicValuePolicy::Delegate)
+	}
+
+	fn with_public_value_policy(public_values: PublicValuePolicy) -> Self {
+		Self {
+			shared: Rc::new(Shared::new()),
+			public_values,
+		}
+	}
+
+	/// A channel for one more proof, recording into the same circuit.
+	pub fn channel(&self) -> Binius64BuilderChannel {
+		Binius64BuilderChannel::joining(Rc::clone(&self.shared), self.public_values)
+	}
+
+	/// Compiles everything recorded so far.
+	///
+	/// # Panics
+	///
+	/// If any channel this handed out, or any value derived from one, is still alive.
+	pub fn build(self) -> Recorded {
+		Recorded::from_shared(self.shared)
+	}
+}
+
+impl Default for AggregationRecorder {
+	fn default() -> Self {
+		Self::new()
+	}
 }
 
 /// What the channel does with a value the verifier computes from public data.
@@ -121,7 +208,16 @@ impl Binius64BuilderChannel {
 	}
 
 	fn with_public_value_policy(public_values: PublicValuePolicy) -> Self {
-		let shared = Rc::new(Shared::new());
+		Self::joining(Rc::new(Shared::new()), public_values)
+	}
+
+	/// A channel recording into a circuit that may already hold other recordings.
+	///
+	/// The Fiat-Shamir state is fresh, which is the whole point: each proof was produced against
+	/// its own transcript, so verifying several in one circuit means several challengers, not one
+	/// driven several times. Sharing a challenger across proofs would derive challenges no prover
+	/// ever used and leave the circuit unsatisfiable.
+	fn joining(shared: Rc<Shared>, public_values: PublicValuePolicy) -> Self {
 		let challenger = Sha256Challenger::new(shared.builder());
 		Self {
 			shared,
@@ -165,13 +261,7 @@ impl Binius64BuilderChannel {
 	/// Every [`SymbolicElem`] and [`SymbolicWord`] derived from this channel must be dropped first:
 	/// they hold weak handles to the builder, and using one afterwards panics.
 	pub fn build(self) -> Recorded {
-		let shared = Rc::try_unwrap(self.shared).unwrap_or_else(|_| {
-			panic!("SymbolicElem and SymbolicWord values hold only weak handles")
-		});
-		Recorded {
-			inputs: shared.inputs(),
-			circuit: shared.builder().build(),
-		}
+		Recorded::from_shared(self.shared)
 	}
 
 	/// Allocates the `(lo, hi)` pair one field element occupies, as circuit inputs.

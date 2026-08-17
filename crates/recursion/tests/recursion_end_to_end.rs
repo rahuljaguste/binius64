@@ -28,7 +28,9 @@ use binius_frontend::{
 use binius_hash::StdHashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::Prover;
-use binius_recursion::{Binius64BuilderChannel, Recorded, WitnessFillerChannel};
+use binius_recursion::{
+	AggregationRecorder, Binius64BuilderChannel, Recorded, WitnessFillerChannel,
+};
 use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	Verifier,
@@ -117,8 +119,12 @@ struct Proved {
 ///
 /// A proof that fails here would make every recursion failure below ambiguous.
 fn prove_crc64() -> Proved {
+	prove_crc64_message([0x0123456789abcdef, 0xfedcba9876543210, 1, u64::MAX])
+}
+
+/// Proves one CRC-64 statement over a chosen message, so several distinct proofs can be made.
+fn prove_crc64_message(message: [u64; N_INPUT_WORDS]) -> Proved {
 	let crc64 = crc64_circuit();
-	let message = [0x0123456789abcdef, 0xfedcba9876543210, 1, u64::MAX];
 	let witness = crc64_witness(&crc64, &message);
 
 	let verifier =
@@ -566,4 +572,117 @@ fn a_delegated_claim_discharges_and_a_wrong_one_does_not() {
 		Err(DischargeError::Mismatch),
 		"a value must be claimed at the point it was evaluated at"
 	);
+}
+
+/// Records several verifier runs into one circuit.
+fn record_aggregate(proofs: &[Proved], delegate: bool) -> Recorded {
+	let recorder = if delegate {
+		AggregationRecorder::with_delegated_public_values()
+	} else {
+		AggregationRecorder::new()
+	};
+	for proved in proofs {
+		let mut channel = proved
+			.verifier
+			.iop_compiler()
+			.create_channel(recorder.channel());
+		let inout = channel.observe_words(proved.witness.inout());
+		proved
+			.verifier
+			.iop_verifier()
+			.verify(&inout, &mut channel)
+			.expect("the symbolic run records rather than checks, so it cannot fail");
+		// Dropped here, so the builder is free by the time `build` reclaims it.
+		let _ = channel.finish().unwrap();
+	}
+	recorder.build()
+}
+
+/// Replays every proof in turn, each starting where the last stopped.
+fn replay_aggregate(
+	proofs: &[Proved],
+	recorded: &Recorded,
+	filler: &mut WitnessFiller,
+	delegate: bool,
+) {
+	let mut remaining = recorded.inputs.clone();
+	for proved in proofs {
+		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
+		let filler_channel = if delegate {
+			WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::with_delegated_public_values(
+				&mut transcript,
+				filler,
+				remaining,
+			)
+		} else {
+			WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::new(
+				&mut transcript,
+				filler,
+				remaining,
+			)
+		};
+		let mut channel = proved
+			.verifier
+			.iop_compiler()
+			.create_channel(filler_channel);
+		let inout = channel.observe_words(proved.witness.inout());
+		proved
+			.verifier
+			.iop_verifier()
+			.verify(&inout, &mut channel)
+			.unwrap();
+		remaining = channel.finish().unwrap().into_remaining();
+	}
+	assert!(remaining.is_empty(), "{} recorded wires went unfilled", remaining.len());
+}
+
+/// Several proofs verify in one circuit, and it names every statement and claim it aggregated.
+///
+/// A circuit that verifies one proof is recursion; this is the aggregation the tree is built from.
+/// Each proof brings its own transcript, so each run gets its own Fiat-Shamir state — sharing one
+/// would derive challenges no prover used and leave the circuit unsatisfiable.
+#[test]
+fn several_proofs_aggregate_into_one_circuit() {
+	let proofs: Vec<Proved> = (0..3u64)
+		.map(|i| {
+			prove_crc64_message([
+				0x0123456789abcdef ^ i,
+				0xfedcba9876543210,
+				i + 1,
+				u64::MAX - i,
+			])
+		})
+		.collect();
+	let n_statement: usize = proofs.iter().map(|p| p.witness.inout().len()).sum();
+
+	let one = CircuitStat::collect(&record_aggregate(&proofs[..1], true).circuit);
+	let recorded = record_aggregate(&proofs, true);
+	let all = CircuitStat::collect(&recorded.circuit);
+	println!(
+		"AGGREGATE 1 proof: gates={}   3 proofs: gates={}  ratio={:.2}x",
+		one.n_gates,
+		all.n_gates,
+		all.n_gates as f64 / one.n_gates as f64
+	);
+
+	// The public statement names every proof: each run appended its statement, and delegation its
+	// claim. One claim per proof is what the batching argument will collapse.
+	let claims = recorded
+		.inputs
+		.iter()
+		.filter(|i| i.kind == "public_value")
+		.count();
+	assert_eq!(claims / 2, proofs.len(), "one claim per proof aggregated");
+	assert!(
+		recorded.circuit.constraint_system().n_inout > n_statement,
+		"the aggregate must name every statement it verified, and the claims besides"
+	);
+
+	// And it is satisfied: three independent transcripts, three challengers, one circuit.
+	let mut filler = recorded.circuit.new_witness_filler();
+	replay_aggregate(&proofs, &recorded, &mut filler, true);
+	recorded
+		.circuit
+		.populate_wire_witness(&mut filler)
+		.expect("the aggregate is satisfied by replaying every proof");
 }

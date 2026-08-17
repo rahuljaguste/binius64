@@ -97,6 +97,15 @@ where
 		assert_eq!(remaining, 0, "the replay left {remaining} recorded wires unfilled");
 	}
 
+	/// Ends this replay and hands back the wires it did not reach.
+	///
+	/// Several recordings share one circuit and one recorded list, laid down proof by proof. So a
+	/// replay of the whole thing is a replay per proof, each starting where the last stopped, and
+	/// the caller checks the remainder is empty after the last one.
+	pub fn into_remaining(self) -> Vec<Input> {
+		self.wires.collect()
+	}
+
 	/// Writes one word, checking it belongs to the operation the build recorded here.
 	fn fill_word(&mut self, kind: &'static str, value: Word) {
 		let input = self
