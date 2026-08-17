@@ -45,6 +45,34 @@ pub enum Error {
 	/// The claim is not the value the function takes at the point it was claimed at.
 	#[error("the claimed value is not the evaluation at the published point")]
 	Mismatch,
+	/// The constraint system carries a term this evaluation cannot read.
+	#[error("the constraint system holds a doubly-shifted term, which discharging cannot evaluate")]
+	Unsupported,
+}
+
+/// Whether a constraint system can be discharged against at all.
+///
+/// The monster evaluation reads only a term's inner shift and asserts on a doubly-shifted one, so
+/// a system carrying a genuine shift pair would abort the process rather than return. That is
+/// tolerable inside a verifier already committed to a proof; it is not tolerable in a library
+/// entry point, where the constraint system is a deployment parameter and a wrong one should be an
+/// error.
+///
+/// The shift *prover* does handle pairs, so such a system is not malformed — just outside what
+/// discharging can read.
+///
+/// Checked once per level rather than per claim, so it costs one pass over the constraints against
+/// the many the evaluations make.
+fn is_dischargeable(cs: &ConstraintSystem) -> bool {
+	let no_pairs = |operands: &[Vec<binius_core::constraint_system::ShiftedValueIndex>]| {
+		operands
+			.iter()
+			.all(|operand| operand.iter().all(|svi| !svi.is_doubly_shifted()))
+	};
+	cs.zero_constraints.iter().all(|c| no_pairs(c.as_ref()))
+		&& cs.and_constraints.iter().all(|c| no_pairs(c.as_ref()))
+		&& cs.imul_constraints.iter().all(|c| no_pairs(c.as_ref()))
+		&& cs.bmul_constraints.iter().all(|c| no_pairs(c.as_ref()))
 }
 
 /// How many words a delegated claim occupies at the end of a public statement.
@@ -191,6 +219,10 @@ pub fn discharge_tree(
 			})
 		};
 	};
+
+	if !is_dischargeable(level.constraint_system) {
+		return Err(Error::Unsupported);
+	}
 
 	let claim = claim_words(level.constraint_system, inout);
 	if level.arity == 0 || public.len() < level.arity * claim {
