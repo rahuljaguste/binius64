@@ -265,6 +265,16 @@ impl<F: Field> ConstraintBuilder<F> {
 	pub fn build(self) -> ConstraintSystemIR<F> {
 		self.ir
 	}
+
+	/// The (mul, zero) constraint counts recorded so far.
+	///
+	/// This exists for cost probes, not for building: a channel that snapshots it at every
+	/// event attributes constraints to the verifier phase that emitted them (see binius-prover's
+	/// `zk_outer_phase_probe` test). Counts are of the raw IR, before finalization folds zero
+	/// constraints into mul constraints.
+	pub fn probe_counts(&self) -> (usize, usize) {
+		(self.ir.mul_constraints.len(), self.ir.zero_constraints.len())
+	}
 }
 
 impl<F: Field> CircuitBuilder for ConstraintBuilder<F> {
