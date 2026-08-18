@@ -20,15 +20,19 @@ use binius_iop::{
 	channel::{IOPVerifierChannel, OracleSpec, TransparentEvalFn},
 	merkle_channel::MerkleIPVerifierChannel,
 };
-use binius_ip::channel::{
-	IPVerifierChannel, WordIPVerifierChannel, pack_words_concrete, select_word, subset_sum_word,
-};
+use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, subset_sum_word};
 use binius_spartan_frontend::{
 	circuit_builder::{CircuitBuilder, InstanceGenerator, WireAllocator},
 	constraint_system::{WireKind, WitnessLayout},
 };
 
-use crate::{Error, IOPVerifier, wrapper::circuit_elem::CircuitElem};
+use crate::{
+	Error, IOPVerifier,
+	wrapper::{
+		circuit_elem::CircuitElem,
+		word::{WrapperWord, statement_word_value},
+	},
+};
 
 /// A verifier channel that wraps a [`BaseFoldVerifierChannel`] and an [`IOPVerifier`].
 ///
@@ -235,29 +239,54 @@ where
 	F: BinaryField,
 	Channel: MerkleIPVerifierChannel<F, Elem = F, Word = Word>,
 {
-	type Word = Word;
+	type Word = WrapperWord<F, InstanceGenerator<F>>;
 
-	fn observe_words(&mut self, words: &[Word]) -> Vec<Word> {
-		// The inner channel holds the Fiat-Shamir state the inner prover mirrors, so the words go
-		// there. The outer verifier recomputes what depends on them from the public segment.
-		self.inner_channel.observe_words(words)
+	/// Absorbs the statement, then places it in the outer public segment.
+	///
+	/// Two things happen because the statement plays two roles. The inner channel holds the
+	/// Fiat-Shamir state the inner prover mirrors, so the words go there concretely. And the outer
+	/// constraint system carries the statement on inout wires — it is per-instance data, so the
+	/// recorded circuit cannot embed it — which means the values must be written into the public
+	/// segment here, in the order
+	/// [`IronSpartanBuilderChannel`](super::builder_channel::IronSpartanBuilderChannel) allocated
+	/// them.
+	fn observe_words(&mut self, words: &[Word]) -> Vec<Self::Word> {
+		let absorbed = self.inner_channel.observe_words(words);
+		absorbed
+			.into_iter()
+			.map(|word| WrapperWord::Symbolic(self.alloc_inout_elem(statement_word_value(word))))
+			.collect()
 	}
 
-	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Word) -> Self::Elem {
-		subset_sum_word(elems, *word)
+	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
+		subset_sum_word(elems, concrete(word))
 	}
 
-	fn select(&mut self, elems: &[Self::Elem], word: &Word) -> Self::Elem {
-		select_word(elems, *word)
+	fn select(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
+		select_word(elems, concrete(word))
 	}
 
-	fn sample_bits(&mut self, bits: usize) -> Word {
-		self.inner_channel.sample_bits(bits)
+	fn sample_bits(&mut self, bits: usize) -> Self::Word {
+		WrapperWord::Concrete(self.inner_channel.sample_bits(bits))
 	}
 
-	fn pack_words(&mut self, words: &[Word]) -> Vec<Self::Elem> {
-		// The words are concrete, so the packed elements are constants of the wrapper circuit.
-		pack_words_concrete::<F, Self::Elem>(words)
+	fn pack_words(&mut self, words: &[Self::Word]) -> Vec<Self::Elem> {
+		super::word::pack_words(words)
+	}
+}
+
+/// The concrete value of a word the protocol fixes, for the operations that index by it.
+fn concrete<
+	F: binius_field::Field,
+	B: binius_spartan_frontend::circuit_builder::CircuitBuilder<Field = F>,
+>(
+	word: &WrapperWord<F, B>,
+) -> Word {
+	match word {
+		WrapperWord::Concrete(word) => *word,
+		WrapperWord::Symbolic(_) => {
+			panic!("indexing by a word requires one the protocol fixes, not the statement")
+		}
 	}
 }
 

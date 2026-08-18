@@ -74,14 +74,20 @@ where
 		let inner_iop_verifier = IOPVerifier::new(constraint_system, log_public_words);
 
 		// Symbolically execute the inner verifier to build the outer constraint system.
-		let dummy_inout_words =
-			vec![Word::from_u64(0); inner_iop_verifier.constraint_system().n_inout];
+		//
+		// Only the statement's LENGTH is used. The builder channel introduces the statement on
+		// inout wires in `observe_words`, so these values never reach the circuit — which is what
+		// makes the outer system a per-circuit parameter rather than one instance's. It used to be
+		// handed to `verify` directly, and the recorded circuit came out specific to the
+		// placeholder; see `binius-prover`'s `zk_statement_independence` test.
+		let statement_len = inner_iop_verifier.constraint_system().n_inout;
 
 		let outer_builder = {
 			let _guard = tracing::debug_span!("Build ZK wrapper circuit").entered();
 			let mut builder_channel = IronSpartanBuilderChannel::new();
+			let statement = builder_channel.observe_words(&vec![Word::ZERO; statement_len]);
 			inner_iop_verifier
-				.verify(&dummy_inout_words, &mut builder_channel)
+				.verify(&statement, &mut builder_channel)
 				.expect("symbolic verify should not fail");
 			builder_channel.finish()
 		};

@@ -9,14 +9,12 @@ use std::{
 };
 
 use binius_core::word::Word;
-use binius_field::{BinaryField, Field, util::FieldFn};
+use binius_field::{BinaryField, BinaryField1b, ExtensionField, Field, util::FieldFn};
 use binius_iop::channel::{IOPVerifierChannel, OracleSpec, TransparentEvalFn};
-use binius_ip::channel::{
-	IPVerifierChannel, WordIPVerifierChannel, pack_words_concrete, select_word, subset_sum_word,
-};
+use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, subset_sum_word};
 use binius_spartan_frontend::circuit_builder::{CircuitBuilder, ConstraintBuilder};
 
-use super::circuit_elem::CircuitElem;
+use super::{circuit_elem::CircuitElem, word::WrapperWord};
 
 /// A channel that symbolically executes a verifier, building up an IronSpartan constraint system.
 ///
@@ -127,30 +125,59 @@ impl<F: Field> IPVerifierChannel<F> for IronSpartanBuilderChannel<F> {
 	}
 }
 
-impl<F: BinaryField> WordIPVerifierChannel<F> for IronSpartanBuilderChannel<F> {
-	type Word = Word;
+impl<F: BinaryField + ExtensionField<BinaryField1b>> WordIPVerifierChannel<F>
+	for IronSpartanBuilderChannel<F>
+{
+	type Word = WrapperWord<F, ConstraintBuilder<F>>;
 
-	// The outer verifier rebinds the public inputs, so the wrapper records no Fiat-Shamir state.
-	fn observe_words(&mut self, words: &[Word]) -> Vec<Word> {
-		words.to_vec()
+	/// Introduces the statement on wires.
+	///
+	/// The values are ignored: this runs once per constraint system, before any instance exists, so
+	/// what it is handed is a placeholder. Allocating here is what keeps the recorded circuit
+	/// independent of the statement — the trait's own description of the method, and what the
+	/// wrapper previously failed to do by handing the placeholder straight back.
+	///
+	/// The outer verifier rebinds the public inputs, so the wrapper records no Fiat-Shamir state.
+	fn observe_words(&mut self, words: &[Word]) -> Vec<Self::Word> {
+		words
+			.iter()
+			.map(|_| WrapperWord::Symbolic(self.alloc_inout_elem()))
+			.collect()
 	}
 
-	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Word) -> Self::Elem {
-		// The word is concrete, so which elements the sum runs over is settled while building.
-		subset_sum_word(elems, *word)
+	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
+		// The index is sampled, so which elements the sum runs over is settled while building.
+		subset_sum_word(elems, concrete(word, "subset_sum"))
 	}
 
-	fn select(&mut self, elems: &[Self::Elem], word: &Word) -> Self::Elem {
-		select_word(elems, *word)
+	fn select(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
+		select_word(elems, concrete(word, "select"))
 	}
 
-	fn sample_bits(&mut self, _bits: usize) -> Word {
-		Word::ZERO
+	fn sample_bits(&mut self, _bits: usize) -> Self::Word {
+		WrapperWord::Concrete(Word::ZERO)
 	}
 
-	fn pack_words(&mut self, words: &[Word]) -> Vec<Self::Elem> {
-		// The words are concrete, so the packed elements are settled while building.
-		pack_words_concrete::<F, Self::Elem>(words)
+	fn pack_words(&mut self, words: &[Self::Word]) -> Vec<Self::Elem> {
+		super::word::pack_words(words)
+	}
+}
+
+/// The concrete value of a word the protocol fixes, for the operations that index by it.
+///
+/// Sampled indices are concrete on this channel, so this always succeeds. It is a named failure
+/// rather than a silent one because the alternative — reaching here with the statement — would
+/// otherwise index the circuit by per-instance data.
+fn concrete<F: Field, B: binius_spartan_frontend::circuit_builder::CircuitBuilder<Field = F>>(
+	word: &WrapperWord<F, B>,
+	method: &str,
+) -> Word {
+	match word {
+		WrapperWord::Concrete(word) => *word,
+		WrapperWord::Symbolic(_) => panic!(
+			"{method} indexes by a word, so the word must be one the protocol fixes; a statement \
+			 word here would make the recorded circuit depend on the instance"
+		),
 	}
 }
 
