@@ -698,6 +698,16 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> InstanceGenerator<F,
 		PublicWire(Some(value))
 	}
 
+	/// How many derived wires have been allocated so far.
+	///
+	/// Exposed so a builder outside this crate can be checked against this one operation by
+	/// operation. Slots are found by wire id, so the two must allocate in the same order and on the
+	/// same condition; comparing only the totals cannot see a reordering, and comparing only the
+	/// resulting values cannot see a shift into a slot that happens to hold the same thing.
+	pub const fn n_derived(&self) -> u32 {
+		self.derived_alloc.n_wires()
+	}
+
 	/// The reconstructed public vector `[constants | inout | derived]` so far, of length
 	/// `1 << layout.log_public()`. Once every inout and alive-derived wire has been written, this
 	/// is the final public vector; reading it by reference (rather than consuming via

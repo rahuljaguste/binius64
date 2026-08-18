@@ -54,6 +54,15 @@ pub struct ConstraintWire {
 }
 
 impl ConstraintWire {
+	/// Which segment this wire belongs to.
+	///
+	/// Exposed because a builder outside this crate cannot otherwise keep the allocation
+	/// discipline the layout depends on — it has to be able to check that an inout write really is
+	/// going to an inout wire.
+	pub const fn kind(&self) -> WireKind {
+		self.kind
+	}
+
 	/// Creates a constraint wire referencing an inout wire by ID.
 	///
 	/// TODO: This is not ideal, and instead we should use some sort of allocator.
@@ -507,6 +516,14 @@ impl<F: Field> WitnessLayout<F> {
 
 	pub const fn private_size(&self) -> usize {
 		1 << self.log_private as usize
+	}
+
+	/// The constant values that open the public segment.
+	///
+	/// Exposed for the same reason as [`ConstraintWire::kind`]: a builder outside this crate has to
+	/// prefill the public vector's constant prefix, and counting them is not enough.
+	pub fn constants(&self) -> &[F] {
+		&self.constants
 	}
 
 	pub const fn n_constants(&self) -> usize {

@@ -50,6 +50,7 @@ pub mod merkle;
 mod shared;
 pub mod spartan_recorder;
 pub mod symbolic;
+pub mod symbolic_instance;
 
 pub use channel::{
 	AggregationRecorder, Binius64BuilderChannel, Commitment, DelegatedClaimWires,

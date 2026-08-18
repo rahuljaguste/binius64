@@ -76,6 +76,14 @@ impl SpartanRecorder {
 		&self.elems[wire.0 as usize]
 	}
 
+	/// Takes an element the caller already built and gives it a handle.
+	///
+	/// For values that arrive from outside the recorder — a word read off the proof, a challenge —
+	/// which the Spartan verifier then computes with like any other.
+	pub fn adopt(&mut self, elem: SymbolicElem) -> RecordedWire {
+		self.push(elem)
+	}
+
 	/// Records an element and returns its handle.
 	fn push(&mut self, elem: SymbolicElem) -> RecordedWire {
 		let index = u32::try_from(self.elems.len()).expect("a circuit under 4 billion elements");
