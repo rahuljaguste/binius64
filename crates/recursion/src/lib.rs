@@ -48,6 +48,7 @@ mod filler;
 mod hints;
 pub mod merkle;
 mod shared;
+pub mod spartan_recorder;
 pub mod symbolic;
 
 pub use channel::{

@@ -17,6 +17,7 @@ binius-iop = { path = "../iop" }
 binius-ip = { path = "../ip" }
 binius-transcript = { path = "../transcript" }
 binius-utils = { path = "../utils" }
+binius-spartan-frontend = { path = "../spartan-frontend" }
 binius-verifier = { path = "../verifier" }
 digest.workspace = true
 
