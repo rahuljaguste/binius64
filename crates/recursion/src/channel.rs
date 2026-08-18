@@ -102,8 +102,19 @@ pub struct Binius64BuilderChannel {
 	/// It reaches what the channel emits, which is the Merkle checks and the assertions. It does
 	/// not reach gates emitted by [`SymbolicElem`] and [`SymbolicWord`]: those find the builder
 	/// through their owning `Shared`, which is the root, so the verifier's field arithmetic stays
-	/// unnamespaced. Those gates carry no per-run counter, so they collide with nothing; the
-	/// diagnostics that matter — a failed assertion, a failed Merkle check — are the ones covered.
+	/// unnamespaced.
+	///
+	/// Most of that arithmetic is unnamed and so collides with nothing, but not all of it: the
+	/// symbolic layer emits named assertions of its own on the root builder — `x_times_p` and
+	/// `inv_times_p` for the inverse pins, and a `square_transpose` subcircuit that fires two or
+	/// three times per recorded run. Those DO collide across runs, so a failure inside one cannot
+	/// say which proof it came from. An earlier version of this comment claimed the diagnostics
+	/// that matter were all covered; they are not, and the gap is exactly the shape this
+	/// namespacing was added to close, one layer down.
+	///
+	/// Diagnostics only, not soundness: every `assert_*` emits its own gate with the name in a
+	/// per-gate side table, and `PathSpecTree::extend` always pushes a fresh node, so duplicate
+	/// names can never merge or drop constraints.
 	builder: CircuitBuilder,
 	/// Whether [`compute_public_value`] hands back a claim instead of a computation.
 	///

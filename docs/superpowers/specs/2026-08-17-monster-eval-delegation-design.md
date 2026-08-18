@@ -8,15 +8,27 @@ Status: design. No implementation yet.
 cost is one function: the monster multilinear evaluation, reached through
 `IPVerifierChannel::compute_public_value`.
 
-Measured at a 512-word inner circuit, `log_inv_rate = 1`:
+**Corrected 2026-08-18 — the fixture label below is wrong and the share is not universal.** These
+figures are not from a 512-word inner circuit: the in-tree 512-word CRC-64 fixture records 1,803,522
+gates and **11,384 BMUL in total**, so 821,321 cannot come from it. They are from an untracked
+fixture of roughly 60-100k constraints. The 98.7% share is fixture-dependent, not a property of the
+design: measured, the monster is **53%** of BMUL at the CRC-64 fixture (6,080 of 11,384) and 97.6%
+at SHA-256 x64. Read the table as "at large inner circuits", which is where the argument applies.
+
+At that untracked fixture, `log_inv_rate = 1`:
 
 | | BMUL |
 |---|---|
 | Whole circuit, fixed part | 831,986 |
-| Monster eval alone | 821,321 (98.7%) |
+| Monster eval alone | 821,321 (98.7% *at this fixture*) |
 
-The number that matters is not the size but the slope: **the monster eval costs 7.74 BMUL per
-inner constraint, and grows linearly with the inner circuit.** Everything else in the recursion
+The number that matters is not the size but the slope: **the monster eval grows linearly with the
+inner circuit.** (The "7.74 BMUL per inner constraint" this used to assert is not a constant and was
+not independently measured — it is 7,368,615/951,914 rounded, so multiplying it back recovers the
+datapoint it came from and demonstrates nothing. Independently measured, the slope is
+fixture-dependent by about ±25%: 5.96 per constraint at CRC-64, 9.80-9.89 across the SHA-256 family.
+Linear-in-size holds; a universal constant does not, so projections built on 7.74 inherit the
+fixture.) Everything else in the recursion
 circuit grows logarithmically or not at all. So the cost of verifying a proof in circuit scales
 with the size of the statement that proof was about, which is precisely the property succinctness
 is supposed to remove.
@@ -58,8 +70,14 @@ Both the seam and the workaround are already flagged in the source.
 and `crates/ip/src/channel.rs:114-116` calls `compute_public_value` itself
 "a temporary hack to fix a performance regression… should be killed and handled more elegantly".
 
-Replacing the symbolic evaluation with an input wire has been measured: BMUL falls to 17,039
-total, 103x below baseline, and gates fall from 10.82M to 8.62M.
+Replacing the symbolic evaluation with an input wire has been measured: BMUL falls to 17,039 total
+and gates fall from 10.82M to 8.62M.
+
+**Corrected 2026-08-18: that is not a 103x for delegation.** The 103x figure this used to quote is
+1,748,499/17,039, and 1,748,499 is the *pre-select-lowering* baseline — 978,112 of it was `select`
+traffic removed separately by the AND-lowering change, not by delegating anything. Delegation alone
+is about **45x** (42.4x reproduced at SHA-256 x64: 580,573 to 13,704). The two levers compose to
+103x; neither reaches it alone.
 
 ## Why this is only now a well-posed question
 
@@ -125,7 +143,7 @@ integration.
 
 1. The new component it needs — a batched multi-point evaluation argument — is the smallest of
    the three, and the codebase already contains the pattern.
-2. It keeps the measured 103x at every level of the tree, not just the last.
+2. It keeps delegation's measured ~45x at every level of the tree, not just the last.
 3. Paying O(CS) once at the root is acceptable: validators already hold the constraint system, and
    a single monster evaluation is comparable to work they do anyway.
 4. It can be swapped for C later without changing the tree's shape, since both discharge the same
@@ -142,10 +160,11 @@ integration.
   absorb into.
 - **Batching soundness.** Combining evaluations at distinct points is not a single evaluation; the
   multi-point argument has its own soundness error that must enter the budget.
-- **The estimate is not a measurement.** The 103x was measured for the *unbound* delegation, i.e.
+- **The estimate is not a measurement.** The ~45x was measured for the *unbound* delegation, i.e.
   with the claim as a free input and nothing checking it. The real design adds a batching argument
-  whose in-circuit verification cost nobody has counted. Expect less than 103x; how much less is
-  the first thing to measure.
+  whose in-circuit verification cost nobody has counted. Expect less than ~45x; how much less is
+  the first thing to measure. (Since answered by the section below: the batching argument costs
+  about 1% of what it replaces.)
 
 ## Measured: the batching argument costs ~1% of what it replaces
 

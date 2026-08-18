@@ -591,8 +591,14 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	discharge_collapsed(&[(&inner_cs, InoutSegment::Public)], &collapsed_elems)
 		.expect("an honest collapsed claim must discharge");
 
-	// A corrupted collapsed value: the circuit stays satisfied — the value is delegated, that is
-	// the point — and the level above is what rejects it.
+	// A corrupted collapsed value, as the level above receives it. This tampers the published
+	// elements, not the wire they came from, so it exercises the native discharge and nothing else.
+	//
+	// It does NOT show that the circuit would accept the corruption. An earlier version of this
+	// comment claimed the circuit stays satisfied because the value is delegated; that is false.
+	// The in-circuit terminal assert binds the collapsed value to the batch fold, so flipping the
+	// wire leaves the circuit unsatisfiable — `two_level_chain.rs` records that. A lying prover's
+	// remaining freedom is in the transcript streams, not this value.
 	let mut tampered = collapsed_elems.clone();
 	let last = tampered.len() - 1;
 	tampered[last] += B128::ONE;
