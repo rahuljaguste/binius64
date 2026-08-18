@@ -714,4 +714,58 @@ mod tests {
 			);
 		}
 	}
+
+	/// The wire branch of `extract_bits` really reads the bits off the wires.
+	///
+	/// The differential test above compares values by running the override over *constants*, which
+	/// exercises only `extract_bits`'s folding branch — measured: reversing the bit order in the
+	/// wire branch left it green. This pins the wire branch at the gate level: each extracted bit
+	/// is asserted against an inout claim and the circuit populated with real values, so a wrong
+	/// bit read fails population.
+	#[test]
+	fn extract_bits_reads_the_bits_off_the_wires() {
+		use binius_field::BinaryField1b as B1;
+
+		use crate::merkle::element_words;
+
+		let mut rng = StdRng::seed_from_u64(0xb17);
+		let value = B128::random(&mut rng);
+
+		let shared = Rc::new(Shared::new());
+		let builder = shared.builder();
+		let in_wires = [builder.add_inout(), builder.add_inout()];
+		let elem = SymbolicElem::wires(&shared, in_wires[0], in_wires[1]);
+		let bits = extract_bits::<B1>(&elem, 128);
+
+		let mut fill = vec![(in_wires, value)];
+		for (j, bit) in bits.iter().enumerate() {
+			let (lo, hi) = bit.to_wires(builder);
+			let claim = [builder.add_inout(), builder.add_inout()];
+			builder.assert_eq_v(format!("bit[{j}]"), [lo, hi], claim);
+			fill.push((claim, B128::from(<B128 as ExtensionField<B1>>::get_base(&value, j))));
+		}
+		let circuit = builder.build();
+
+		let populate = |fill: &[([binius_frontend::Wire; 2], B128)]| {
+			let mut w = circuit.new_witness_filler();
+			for (wires, value) in fill {
+				for (wire, word) in wires.iter().zip(element_words(u128::from(*value))) {
+					w[*wire] = binius_core::word::Word(word);
+				}
+			}
+			circuit.populate_wire_witness(&mut w)
+		};
+
+		populate(&fill).expect("every extracted bit must equal the element's subfield coefficient");
+
+		// Vacuity guard on the fixture: the value must have both zero and one bits, or half the
+		// claims check nothing.
+		let ones = (0..128).filter(|&j| u128::from(value) >> j & 1 == 1).count();
+		assert!(ones > 0 && ones < 128, "a degenerate value would leave bit claims untested");
+
+		// Negative control: one flipped claim must fail.
+		let mut bad = fill.clone();
+		bad[1 + 7].1 += B128::ONE;
+		populate(&bad).expect_err("a wrong claimed bit must fail population");
+	}
 }
