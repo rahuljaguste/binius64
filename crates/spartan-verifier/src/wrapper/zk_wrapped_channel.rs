@@ -151,7 +151,13 @@ where
 	///
 	/// Reads the outer public-input vector `[constants | inout | derived]` from the
 	/// [`InstanceGenerator`] and runs [`IOPVerifier::verify`] against the inner channel.
-	pub fn finish(self) -> Result<(), Error> {
+	///
+	/// Returns the Merkle channel, so a caller can still reach what it accumulated — the same
+	/// courtesy [`BaseFoldVerifierChannel::finish`] extends, and load-bearing for one caller:
+	/// the recursion replay drives this channel over a witness-filling Merkle channel, and that
+	/// channel's own `finish()` is the check that the replay consumed every recorded wire.
+	/// Dropping it here would silence exactly the misalignment that check exists to catch.
+	pub fn finish(self) -> Result<Channel, Error> {
 		// The instance generator produced every public value (inout + alive-derived) as the inner
 		// verifier ran, so the public segment is already final here — read it by borrow. We must
 		// NOT consume the generator: the oracle relations queued onto `inner_channel` carry
@@ -167,8 +173,8 @@ where
 		// Both the inner and outer proofs queued their oracle relations onto `inner_channel`; run
 		// the single combined opening over all committed oracles now. `instance_gen` stays alive in
 		// `self` for the duration, so the transparent closures' `Weak` upgrades succeed.
-		inner_channel.finish()?;
-		Ok(())
+		let channel = inner_channel.finish()?;
+		Ok(channel)
 	}
 }
 

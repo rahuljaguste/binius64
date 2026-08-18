@@ -88,6 +88,16 @@ where
 		}
 	}
 
+	/// The Merkle channel underneath, borrowed.
+	///
+	/// A wrapper that drives this channel sometimes needs the context the Merkle channel
+	/// carries — a recording channel, for example, reaches the circuit it is recording into
+	/// through here. Read-only: mutating interaction stays on this channel's own methods, so
+	/// the oracle-spec cursor cannot be bypassed.
+	pub const fn channel(&self) -> &Channel {
+		&self.channel
+	}
+
 	/// Consumes the channel and verifies the single combined opening over **all** committed
 	/// oracles.
 	///
