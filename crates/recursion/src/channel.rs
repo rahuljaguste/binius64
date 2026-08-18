@@ -407,7 +407,13 @@ impl Binius64BuilderChannel {
 	/// Every [`SymbolicElem`] and [`SymbolicWord`] derived from this channel must be dropped first:
 	/// they hold weak handles to the builder, and using one afterwards panics.
 	pub fn build(self) -> Recorded {
-		Recorded::from_shared(self.shared)
+		// Hold the builder over this channel's own drop so the undischarged-claims guard runs
+		// first: building a `Collect` circuit whose claims nobody took is exactly the mistake it
+		// exists to catch. The clone leaves the count at one once `self` is gone, which is what
+		// `from_shared` needs.
+		let shared = Rc::clone(&self.shared);
+		drop(self);
+		Recorded::from_shared(shared)
 	}
 
 	/// Hands over the claims a delegating [`compute_public_value`] left behind, in the order the
@@ -420,6 +426,26 @@ impl Binius64BuilderChannel {
 	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
 	pub fn take_delegated_claims(&mut self) -> Vec<DelegatedClaimWires> {
 		std::mem::take(&mut self.delegated_claims)
+	}
+
+	/// Drops the collected claims on purpose, for a circuit that will never be proved with.
+	///
+	/// A harness that records a run only to measure it — counting gates, pricing a phase — leaves
+	/// claims behind like any other `Collect` run, but nothing is left unproven because nothing is
+	/// being proved. [`Drop`] cannot tell that apart from forgetting, so this says which it is.
+	///
+	/// Named rather than served by calling [`take_delegated_claims`](Self::take_delegated_claims)
+	/// and ignoring the result, so the exception is greppable and a reviewer can see at the call
+	/// site that dropping them was a decision.
+	pub fn discard_delegated_claims(&mut self) {
+		self.delegated_claims.clear();
+	}
+
+	/// The claims this channel is still holding.
+	///
+	/// Exists so [`Drop`] can complain about the ones nobody took; see there for why that matters.
+	fn undischarged_claims(&self) -> usize {
+		self.delegated_claims.len()
 	}
 
 	/// Absorbs existing elements into this channel's Fiat-Shamir state, allocating nothing.
@@ -486,8 +512,30 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 		self.elem([lo, hi])
 	}
 
+	/// Refuses to observe a concrete value, deliberately.
+	///
+	/// The native channel absorbs `val` itself. This recorded the value as a fresh *witness* wire
+	/// and absorbed that instead, discarding `val` — which is the one divergence class that is not
+	/// fail-closed. Every structural divergence strands the honest replay and shows up as an
+	/// unsatisfiable circuit; this one leaves the circuit satisfiable with a prover-chosen wire in
+	/// place of a value the protocol fixed, and no test would flip.
+	///
+	/// The two ways to make it sound pull in opposite directions, and which is right depends on
+	/// where `val` comes from. A value the protocol fixes should be absorbed as a circuit constant.
+	/// A per-instance value must go on an inout wire the verifier fills, or the recorded circuit is
+	/// a circuit for one instance — the defect that made the ZK wrapper's outer constraint system
+	/// statement-specific.
+	///
+	/// Nothing calls this, so rather than guess, it stops. A caller that appears has to decide, and
+	/// the panic says what the decision is.
 	fn observe_one(&mut self, _val: B128) -> SymbolicElem {
-		self.observe_elem("observe_one")
+		panic!(
+			"observe_one has no caller on the recorded path, so which of the two sound readings \
+			 applies has never been settled: absorb `val` as a circuit constant if the protocol \
+			 fixes it, or introduce it on an inout wire the verifier fills if it is per-instance. \
+			 Recording it as a free witness wire — what this used to do — is neither, and is not \
+			 fail-closed."
+		)
 	}
 
 	/// Observes a batch, turning the channel once for the whole slice.
@@ -503,19 +551,15 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 	/// `observe_words`, which both sides turn on. It is overridden so that changing that stays a
 	/// choice rather than a silent break.
 	///
+	/// The empty slice is the reachable case and the reason for the override, so it is served: the
+	/// channel turns and nothing is absorbed. A non-empty slice defers to [`Self::observe_one`],
+	/// which refuses for the reason given there — it used to discard the values it was handed.
+	///
 	/// [`VerifierTranscript`]: binius_transcript::VerifierTranscript
 	fn observe_many(&mut self, vals: &[B128]) -> Vec<SymbolicElem> {
-		let elements = vals
-			.iter()
-			.map(|_| self.input_element("observe_many"))
-			.collect::<Vec<_>>();
 		// One call, so the channel turns exactly once — including when there is nothing to absorb.
-		let words = elements.iter().flatten().copied().collect::<Vec<_>>();
-		self.challenger.observe_words(&words);
-		elements
-			.into_iter()
-			.map(|element| self.elem(element))
-			.collect()
+		self.challenger.observe_words(&[]);
+		vals.iter().map(|&val| self.observe_one(val)).collect()
 	}
 
 	fn assert_zero(&mut self, val: SymbolicElem) -> Result<(), binius_ip::channel::Error> {
@@ -594,6 +638,33 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 				value
 			}
 		}
+	}
+}
+
+/// Complains when a `Collect` run's claims are dropped instead of discharged.
+///
+/// Under [`Collect`](PublicValuePolicy::Collect) a claim's value sits on a free witness wire and is
+/// published nowhere. If nobody takes it, nothing in the circuit ties that wire to anything and
+/// that child's verification is vacuous — and, unlike [`Delegate`](PublicValuePolicy::Delegate),
+/// there is no published claim for a downstream discharger to notice is missing. The artifact looks
+/// identical either way, since a collapsed claim's size does not depend on how many claims went
+/// into it.
+///
+/// The policy's own documentation calls taking them the caller's job, which is true and was the
+/// only thing enforcing it. This makes forgetting loud in debug builds rather than silent.
+///
+/// Deliberately not a hard error: a caller unwinding from an earlier failure has every right to
+/// drop a half-built channel, so the check stands down while panicking.
+impl Drop for Binius64BuilderChannel {
+	fn drop(&mut self) {
+		debug_assert!(
+			!(self.public_values == PublicValuePolicy::Collect
+				&& self.undischarged_claims() > 0
+				&& !std::thread::panicking()),
+			"a Collect run left {} claim(s) undischarged: their value wires are constrained by \
+			 nothing, so what they claim about is unproven, and nothing downstream can tell",
+			self.undischarged_claims()
+		);
 	}
 }
 

@@ -14,10 +14,10 @@
 //! The monster is not linear in its lambdas — operand slot `k` of an operation carries
 //! `lambda^(k+1)` — but it is linear in a claim-weight tensor that factors per axis. Writing
 //! `basis_op` for the operation's 0/1 term indicator over the axes
-//! `(operand slot | constraint | shift amount | shift variant | word+segment)`:
+//! `(operand slot | constraint | word+segment | shift amount | shift variant)`:
 //!
 //! ```text
-//!   M(p) = sum_op <basis_op, pow(lambda_op) (x) eq(r_x'_op) (x) eq(r_s) (x) eq(r_v) (x) eq(r_w)>
+//!   M(p) = sum_op <basis_op, pow(lambda_op) (x) eq(r_x'_op) (x) eq(r_w) (x) eq(r_s) (x) eq(r_v)>
 //! ```
 //!
 //! where `pow(lambda)` is `(lambda, lambda^2, ..)` on the operand axis and `r_w` is the claim's
@@ -60,7 +60,10 @@
 //! bottom out: a collapsed claim is again a [`BasisClaim`] over the same bases, so each level
 //! re-batches everything below it and the root discharges one claim per chain.
 
-use binius_core::constraint_system::{ConstraintSystem, InoutSegment};
+use binius_core::{
+	constraint_system::{ConstraintSystem, InoutSegment},
+	word::Word,
+};
 use binius_field::{
 	BinaryField, BinaryField128bGhash as B128,
 	field::FieldOps,
@@ -111,6 +114,12 @@ pub enum Error {
 	/// A collapsed claim's value is not the evaluation its published inputs fix.
 	#[error("the collapsed claim's value is not the batched basis evaluation at its inputs")]
 	CollapsedMismatch,
+	/// The statement is too short to hold a run of statement-plus-collapsed-claim.
+	#[error("public statement holds {got} words, too few for a run needing {needed}")]
+	CollapsedTooShort { got: usize, needed: usize },
+	/// The statement does not divide into whole runs.
+	#[error("public statement holds {got} words, not a multiple of the {stride}-word run")]
+	CollapsedRagged { got: usize, stride: usize },
 }
 
 /// One delegated monster claim, parsed into the sections its published point concatenates.
@@ -688,8 +697,12 @@ pub fn collapsed_claim_words(groups: &[(&ConstraintSystem, InoutSegment)]) -> us
 /// Checks a collapsed claim: that its value is the batched basis evaluation at its published
 /// inputs, over the chain of groups the publishing level batched.
 ///
-/// This is to a batching level what [`crate::delegated_claim::discharge_all`] is to a delegating
-/// one. A circuit that verifies a batched discharge in-circuit under the delegating policy leaves
+/// This checks ONE claim, already sliced out of the statement. For a circuit that aggregates
+/// several proofs, use [`discharge_collapsed_all`], which owns the stride arithmetic — reading one
+/// claim off the end of a multi-proof statement checks the last and silently passes over the rest,
+/// which is a bug this codebase has shipped twice.
+///
+/// [`crate::delegated_claim::discharge_all`] is the same thing for a delegating level. A circuit that verifies a batched discharge in-circuit under the delegating policy leaves
 /// exactly one value unconstrained — the combined basis evaluation — and publishes it with its
 /// inputs as its own claim. Everything else in that claim (the combining challenge, the weight
 /// evaluations, the terminal points) is constrained by the circuit to be derived from its
@@ -714,6 +727,65 @@ pub fn discharge_collapsed(
 		return Err(Error::CollapsedMismatch);
 	}
 	Ok(())
+}
+
+/// Checks every collapsed claim in an aggregating circuit's public statement.
+///
+/// [`discharge_collapsed`] takes one claim, already sliced out. That is the shape that produced a
+/// bug twice on the monster-claim side: a caller re-derived the stride by hand, read one claim off
+/// the end, and returned success over the rest. [`crate::delegated_claim::discharge_all`] exists so
+/// the arithmetic lives in one place, and its docstring says as much — but the collapsed path had
+/// no equivalent, so the analogy it drew was false in precisely the respect that mattered.
+///
+/// A circuit aggregating several proofs lays its public segment down per proof, so the claims are
+/// interleaved rather than gathered at the end:
+///
+/// ```text
+///   [ statement | collapsed claim ][ statement | collapsed claim ] ...
+/// ```
+///
+/// Returns how many claims were checked. Like [`crate::delegated_claim::discharge_all`], that is a
+/// **shape** quantity — `public.len()` divided by the stride — so comparing it against the number
+/// of proofs expected catches a deployment mismatch. It does not certify that many *distinct*
+/// proofs: the slots are independent sub-statements by construction, so a prover may put one valid
+/// proof in every slot. Distinctness is the application's business.
+pub fn discharge_collapsed_all(
+	groups: &[(&ConstraintSystem, InoutSegment)],
+	public: &[Word],
+	statement_words: usize,
+) -> Result<usize, Error> {
+	let claim = collapsed_claim_words(groups);
+	let stride = statement_words + claim;
+	if stride == 0 || public.len() < stride {
+		return Err(Error::CollapsedTooShort {
+			got: public.len(),
+			needed: stride,
+		});
+	}
+	if !public.len().is_multiple_of(stride) {
+		return Err(Error::CollapsedRagged {
+			got: public.len(),
+			stride,
+		});
+	}
+
+	let mut checked = 0;
+	for run in public.chunks_exact(stride) {
+		discharge_collapsed(groups, &words_to_elems(&run[stride - claim..]))?;
+		checked += 1;
+	}
+	Ok(checked)
+}
+
+/// Reassembles field elements from the word pairs a witness filler writes, low half first.
+///
+/// The same convention [`crate::delegated_claim`] reads monster claims with; the two must agree
+/// because a statement can carry both kinds.
+fn words_to_elems(words: &[Word]) -> Vec<B128> {
+	words
+		.chunks_exact(2)
+		.map(|pair| B128::from(u128::from(pair[0].0) | (u128::from(pair[1].0) << 64)))
+		.collect()
 }
 
 /// The batched terminal's basis side, as a [`FieldFn`] over public-channel-derived inputs.
@@ -751,7 +823,7 @@ impl<'a> BatchedBasisEvalFn<'a> {
 			&ConstraintSystem,
 			InoutSegment,
 			&OperationSlot,
-			&[E], /* flat point */
+			&[E],   /* flat point */
 			Vec<E>, /* eq_kk */
 		) -> E,
 	) -> E {
@@ -801,8 +873,8 @@ impl<'a> BatchedBasisEvalFn<'a> {
 				flat[off_w..off_w + layout.r_y_len + 1].clone_from_slice(w_star);
 				let eq_kk = eq_ind_partial_eval_scalars(kk_star);
 
-				acc += basis(constraint_system, inout, &slot, &flat, eq_kk)
-					* weight_eval * rho_power;
+				acc +=
+					basis(constraint_system, inout, &slot, &flat, eq_kk) * weight_eval * rho_power;
 			}
 		}
 		debug_assert_eq!(off, vals.len());

@@ -252,7 +252,9 @@ fn trace_zk(zk: &ZKVerifier<StdHashSuite>) -> Counts {
 	zk.inner_iop_verifier().verify(&inout, &mut ch).unwrap();
 
 	let outer_public = vec![B128::ZERO; 1 << outer.constraint_system().log_public()];
-	outer.verify(precommit_oracle, &outer_public, &mut ch).unwrap();
+	outer
+		.verify(precommit_oracle, &outer_public, &mut ch)
+		.unwrap();
 
 	ch.finish().unwrap().c
 }
@@ -319,8 +321,9 @@ fn challenger_model(c: &Counts) -> String {
 		16 * (c.recv_elems + c.observe_elems) + 8 * c.observe_words + 32 * c.commitments.len();
 	let sampled_bytes = 16 * c.samples + 4 * c.sample_bits_calls;
 	let observe_and = 400.0 * (observed_bytes as f64 / 64.0) + 5.0 * (observed_bytes as f64 / 8.0);
-	let sample_and =
-		700.0 * (sampled_bytes as f64 / 32.0) + 12.0 * c.samples as f64 + 4.0 * c.sample_bits_calls as f64;
+	let sample_and = 700.0 * (sampled_bytes as f64 / 32.0)
+		+ 12.0 * c.samples as f64
+		+ 4.0 * c.sample_bits_calls as f64;
 	format!(
 		"observed_bytes={observed_bytes} sampled_bytes={sampled_bytes} observe_and={observe_and:.0} sample_and={sample_and:.0}"
 	)
@@ -454,7 +457,10 @@ fn zk_leaf_cost_rate_sensitivity() {
 /// constants are cost-exact for it.
 #[test]
 fn zk_leaf_cost_zk_recorded() {
-	for (name, cs) in [("sha256", sha256_chain_cs(1)), ("sha256x64", sha256_chain_cs(64))] {
+	for (name, cs) in [
+		("sha256", sha256_chain_cs(1)),
+		("sha256x64", sha256_chain_cs(64)),
+	] {
 		let zk = ZKVerifier::<StdHashSuite>::setup(cs.clone(), LOG_INV_RATE).unwrap();
 		let builder_channel = Binius64BuilderChannel::with_collected_public_values();
 		let mut ch = zk.basefold_compiler().create_channel(builder_channel);
@@ -477,9 +483,15 @@ fn zk_leaf_cost_zk_recorded() {
 			binius_recursion::SymbolicElem::from(B128::ZERO);
 			1 << outer.constraint_system().log_public()
 		];
-		outer.verify(precommit_oracle, &outer_public, &mut ch).unwrap();
+		outer
+			.verify(precommit_oracle, &outer_public, &mut ch)
+			.unwrap();
 
-		let recorded = ch.finish().unwrap().build();
+		// This records to measure, not to prove: the claims go nowhere on purpose, and nothing is
+		// left unproven because nothing is being proved.
+		let mut builder_channel = ch.finish().unwrap();
+		builder_channel.discard_delegated_claims();
+		let recorded = builder_channel.build();
 		let stat = CircuitStat::collect(&recorded.circuit);
 		println!(
 			"RECORDED {name} ZK: gates={} AND={} BMUL={} ZERO={} inputs={}",

@@ -435,6 +435,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	};
 	use binius_verifier::delegated_batch::{
 		Error as CollapsedError, collapsed_claim_words, discharge_collapsed,
+		discharge_collapsed_all,
 	};
 	use binius_verifier::delegated_claim::claim_words;
 
@@ -614,6 +615,44 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 		"a moved collapsed point must be rejected"
 	);
 
+	// --- and every claim of an aggregate, not just the last ---
+	//
+	// A level that aggregates several proofs lays its segment down per proof, so the claims are
+	// interleaved. Slicing the tail by hand checks the last one and passes silently over the rest;
+	// that exact reading-off-the-end has shipped twice here, which is why the stride arithmetic
+	// belongs to the library. The forgery below is in the FIRST slot, where a tail slice cannot see
+	// it.
+	let groups = [(&inner_cs, InoutSegment::Public)];
+	let claim_words = collapsed_claim_words(&groups);
+	let stride = n_statements + claim_words;
+	assert_eq!(public.len(), stride, "one run, as this circuit aggregates one proof");
+
+	let two_runs = [public, public].concat();
+	assert_eq!(
+		discharge_collapsed_all(&groups, &two_runs, n_statements)
+			.expect("two honest runs must both discharge"),
+		2
+	);
+
+	let mut forged_first = two_runs.clone();
+	let value_lo = stride - 2;
+	forged_first[value_lo] = Word(forged_first[value_lo].0 ^ 1);
+	assert!(
+		discharge_collapsed_all(&groups, &forged_first, n_statements).is_err(),
+		"a forged claim in the first slot must be caught"
+	);
+	// The point of the helper: the hand-slice a caller would otherwise write sees nothing wrong,
+	// because it only ever looks at the last run.
+	let tail = to_elems(&forged_first[forged_first.len() - claim_words..]);
+	assert!(
+		discharge_collapsed(&groups, &tail).is_ok(),
+		"the tail slice is honest, which is exactly why reading only it is not a check"
+	);
+
+	// Shape errors rather than a silent wrong answer.
+	assert!(discharge_collapsed_all(&groups, &two_runs[..stride - 1], n_statements).is_err());
+	assert!(discharge_collapsed_all(&groups, &[], n_statements).is_err());
+
 	// --- corrupting any one CHILD's claim leaves the circuit unsatisfiable ---
 	// The children's claim values are the first `public_value` wires (two per claim, low half
 	// first); the batch section's collapsed value comes after them.
@@ -679,7 +718,12 @@ fn a_collect_build_rejects_a_delegate_replay() {
 		.iop_verifier()
 		.verify(&inout, &mut channel)
 		.unwrap();
-	let recorded = channel.finish().unwrap().build();
+	// Take the claims even though this test does not discharge them: a `Collect` channel that
+	// drops its claims is its own mistake, and the guard for it would fire here and mask the
+	// divergence this test is actually about.
+	let mut builder_channel = channel.finish().unwrap();
+	let _claims = builder_channel.take_delegated_claims();
+	let recorded = builder_channel.build();
 
 	let mut filler = recorded.circuit.new_witness_filler();
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
