@@ -39,11 +39,12 @@
 
 use std::{rc::Rc, sync::Arc};
 
-use binius_field::{BinaryField128bGhash as B128, Field};
+use binius_field::{BinaryField128bGhash as B128, ExtensionField, Field, FieldOps};
 use binius_spartan_frontend::{
 	circuit_builder::{CircuitBuilder, WireAllocator},
 	constraint_system::{ConstraintWire, WireKind, WitnessLayout, WitnessSegment},
 };
+use binius_spartan_verifier::wrapper::circuit_elem::SquareTranspose;
 
 use crate::{
 	shared::Shared,
@@ -239,6 +240,175 @@ where
 	|_| [B128::ZERO; OUT]
 }
 
+
+/// The square transpose, recorded as word operations instead of the field-generic gadget.
+///
+/// The gadget hints a `d x d` coefficient matrix and constrains it. Symbolically each of those
+/// hints would become a wire the witness supplies — 32,768 of them per transpose that the native
+/// replay fills nowhere — and the Frobenius and reconstruction arithmetic records 48,769
+/// multiplications. This walks the gadget's *allocation* exactly while producing every slot's
+/// value with word operations: 768 AND constraints for the transpose itself plus one AND per
+/// extracted bit, and no free wires at all.
+///
+/// ## The walk it must reproduce
+///
+/// The outer layout was compiled from [`gadgets::square_transpose`] running on the constraint
+/// builder, and the concrete generators run the same gadget, so this must allocate derived slots
+/// in its exact order: the `d x d` coefficient hints row-major, then one Frobenius squaring per
+/// coefficient, then one reconstruction combination per row, then one output combination per
+/// column. The *values* those slots must hold are all cheap in word form:
+///
+/// - a coefficient is one extracted bit of its input element (a shift and a mask);
+/// - its Frobenius square is itself, because a bit squared is the bit — honest by construction,
+///   which is all the public vector's values ever are;
+/// - a row's reconstruction is the input element it decomposed;
+/// - the outputs are [`SymbolicElem::square_transpose`]'s word-level transpose.
+///
+/// Transposes over private (received) elements never reach any of this: every gadget step is a
+/// no-op over value-less wires on every backend, so nothing is allocated and nothing recorded.
+/// A mixed public/private transpose has no caller on the wrapped path and panics rather than
+/// silently walking a different allocation than the gadget would.
+///
+/// [`gadgets::square_transpose`]: binius_spartan_verifier::wrapper::gadgets::square_transpose
+impl SquareTranspose for SymbolicInstanceGenerator {
+	fn square_transpose<FSub: Field>(&mut self, wires: &[Self::Wire]) -> Vec<Self::Wire>
+	where
+		B128: ExtensionField<FSub>,
+	{
+		let degree = <B128 as ExtensionField<FSub>>::DEGREE;
+		assert_eq!(wires.len(), degree);
+		// The gadget returns the inputs untouched at degree one; so must this.
+		if degree == 1 {
+			return wires.to_vec();
+		}
+		// Private inputs: every hint, multiplication and combination in the gadget is a no-op
+		// over value-less wires, on this backend and the concrete ones alike.
+		if wires.iter().all(Option::is_none) {
+			return vec![None; degree];
+		}
+		let handles: Vec<RecordedWire> = wires
+			.iter()
+			.copied()
+			.collect::<Option<Vec<_>>>()
+			.unwrap_or_else(|| {
+				panic!(
+					"a mixed public/private square transpose has no caller on the wrapped path; \
+					 reproduce the gadget's mixed allocation walk before wiring one through"
+				)
+			});
+
+		// The bit reading below and the value shortcuts (a bit squares to itself) hold for the
+		// bit subfield under the monomial basis only — the same limitation SymbolicElem's own
+		// transpose states, checked rather than assumed.
+		assert_eq!(
+			degree,
+			B128::ORDER_EXPONENT,
+			"the recorded square transpose is implemented for the trivial and the bit subfield \
+			 only"
+		);
+		assert!(
+			(0..degree).all(|i| {
+				<B128 as ExtensionField<FSub>>::basis(i) == <B128 as From<u128>>::from(1u128 << i)
+			}),
+			"the bit reading assumes basis(i) = X^i"
+		);
+		assert_eq!(
+			B128::ORDER_EXPONENT / degree,
+			1,
+			"one Frobenius squaring per coefficient, so each squaring slot's value is the \
+			 coefficient itself"
+		);
+
+		let inputs: Vec<SymbolicElem> = handles
+			.iter()
+			.map(|&handle| self.recorder.elem(handle).clone())
+			.collect();
+
+		// The outputs, by the word-level transpose. Computed up front — gate order carries no
+		// contract, only slot order does.
+		let mut transposed = inputs.clone();
+		<SymbolicElem as FieldOps>::square_transpose::<FSub>(&mut transposed);
+
+		// 1. The coefficient matrix, row-major: one derived slot per (i, j), holding bit j of
+		//    input i.
+		let mut coeff_elems = Vec::with_capacity(degree * degree);
+		for input in &inputs {
+			let bits = extract_bits::<FSub>(input, degree);
+			for bit in bits {
+				let handle = self.recorder.adopt(bit.clone());
+				self.derive(handle);
+				coeff_elems.push(bit);
+			}
+		}
+
+		// 2. One Frobenius squaring per coefficient, in the same order: the slot holds c^2 = c.
+		for coeff in &coeff_elems {
+			let handle = self.recorder.adopt(coeff.clone());
+			self.derive(handle);
+		}
+
+		// 3. One reconstruction combination per row: the slot holds the input element back.
+		for input in &inputs {
+			let handle = self.recorder.adopt(input.clone());
+			self.derive(handle);
+		}
+
+		// 4. One output combination per column: the slot holds the transposed element.
+		transposed
+			.into_iter()
+			.map(|elem| {
+				let handle = self.recorder.adopt(elem);
+				self.derive(handle)
+			})
+			.collect()
+	}
+}
+
+/// The `degree` subfield coefficients of one element, as elements: bit `j` of the wire pair,
+/// moved to position zero.
+///
+/// A constant folds to the same values [`gadgets::square_transpose`]'s hint closures compute, so
+/// a constant row costs no gates at all.
+///
+/// [`gadgets::square_transpose`]: binius_spartan_verifier::wrapper::gadgets::square_transpose
+fn extract_bits<FSub: Field>(elem: &SymbolicElem, degree: usize) -> Vec<SymbolicElem>
+where
+	B128: ExtensionField<FSub>,
+{
+	match elem {
+		SymbolicElem::Constant(value) => (0..degree)
+			.map(|j| {
+				SymbolicElem::Constant(B128::from(<B128 as ExtensionField<FSub>>::get_base(
+					value, j,
+				)))
+			})
+			.collect(),
+		SymbolicElem::Wires { .. } => {
+			let shared = elem
+				.shared()
+				.expect("a wire-backed element always names its builder");
+			let builder = shared.builder();
+			let (lo, hi) = elem.to_wires(builder);
+			let one = builder.add_constant_64(1);
+			let zero = builder.add_constant_64(0);
+			(0..degree)
+				.map(|j| {
+					let word_bits = binius_core::word::Word::BITS;
+					let word = if j < word_bits { lo } else { hi };
+					let shift = (j % word_bits) as u32;
+					let shifted = if shift == 0 {
+						word
+					} else {
+						builder.shr(word, shift)
+					};
+					let bit = builder.band(shifted, one);
+					SymbolicElem::wires(&shared, bit, zero)
+				})
+				.collect()
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use binius_field::Random;
@@ -382,5 +552,141 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	/// `derive_computed` must take exactly the slot a one-output `hint_varsize` takes.
+	///
+	/// The wrapped channel's `compute_public_value` calls it where the sibling builders run
+	/// `hint_varsize(inputs, 1, f)`, so its allocation — one derived slot, at that point in the
+	/// walk — is what keeps every later wire id aligned. Checked by running the same operation
+	/// sequence through the concrete generator (with the hint) and the symbolic one (with
+	/// `derive_computed`), over constant inputs so the symbolic public vector folds to values and
+	/// the two vectors can be compared slot for slot. An operation *after* the hint is part of the
+	/// sequence on purpose: a `derive_computed` that allocated zero or two slots would shift that
+	/// operation's slot and the vectors would disagree.
+	#[test]
+	fn derive_computed_takes_the_slot_a_one_output_hint_varsize_takes() {
+		let mut rng = StdRng::seed_from_u64(0xdc01);
+		let k = B128::random(&mut rng);
+		let x = B128::random(&mut rng);
+		let f = |v: B128| v * v + k;
+
+		// The layout, with the hint at a known point and an operation after it.
+		let mut cb = ConstraintBuilder::<B128>::new();
+		let cb_in = cb.alloc_inout();
+		let cb_konst = <ConstraintBuilder<B128> as CircuitBuilder>::constant(&mut cb, k);
+		let cb_before = cb.mul(cb_in, cb_konst);
+		let cb_value = cb.hint_varsize(&[cb_before], 1, |vals| vec![f(vals[0])])[0];
+		let cb_after = cb.add(cb_value, cb_before);
+		cb.assert_zero(cb_after);
+		let (_cs, layout) = compile(cb);
+		let layout = Arc::new(layout);
+
+		// Concrete: the generator runs the hint's closure.
+		let mut ig = InstanceGenerator::new(Arc::clone(&layout));
+		let ig_in = ig.write_inout(ConstraintWire::inout(0), x);
+		let ig_konst = ig.constant(k);
+		let ig_before = ig.mul(ig_in, ig_konst);
+		let ig_value = ig.hint_varsize(&[ig_before], 1, |vals| vec![f(vals[0])])[0];
+		let _ig_after = ig.add(ig_value, ig_before);
+
+		// Symbolic: the channel computed the value itself; `derive_computed` only slots it. The
+		// input is a constant, so the computed element folds and the vectors compare by value.
+		let shared = Rc::new(Shared::new());
+		let mut sg = SymbolicInstanceGenerator::new(Rc::clone(&shared), Arc::clone(&layout));
+		let sg_in = sg.write_inout(ConstraintWire::inout(0), SymbolicElem::Constant(x));
+		let sg_konst = sg.constant(k);
+		let sg_before = sg.mul(sg_in, sg_konst);
+		assert_eq!(sg.n_derived(), ig.n_derived() - 2, "traces already diverged before the hint");
+		let sg_value = sg.derive_computed(SymbolicElem::Constant(f(x * k)));
+		let _sg_after = sg.add(sg_value, sg_before);
+
+		assert_eq!(
+			sg.n_derived(),
+			ig.n_derived(),
+			"derive_computed must allocate exactly the one slot the hint_varsize allocates"
+		);
+		for (i, (c, s)) in ig.public().iter().zip(sg.public()).enumerate() {
+			let SymbolicElem::Constant(s) = s else {
+				panic!("slot {i}: constant inputs must fold to a constant public vector");
+			};
+			assert_eq!(c, s, "slot {i} disagrees, so an id shifted between the hint and its reader");
+		}
+	}
+
+	/// The transpose override must take the gadget's slots and fill them with the gadget's values.
+	///
+	/// The outer layout is compiled from the field-generic gadget, and the concrete generator runs
+	/// that gadget; the symbolic override walks its own cheaper lowering. So the property is
+	/// differential: same 128 public inputs, gadget on the concrete side, override on the symbolic
+	/// side (over constants, so its values fold and compare), and the public vectors must agree
+	/// slot for slot. An operation *after* the transpose is part of the walk so that an override
+	/// allocating too few or too many slots lands that operation's value in the wrong place.
+	#[test]
+	fn recorded_transpose_takes_the_gadget_slots_with_the_gadget_values() {
+		use binius_field::BinaryField1b as B1;
+		use binius_spartan_verifier::wrapper::circuit_elem::SquareTranspose as _;
+
+		const DEGREE: usize = 128;
+		let mut rng = StdRng::seed_from_u64(0x7a05);
+		let values: Vec<B128> = (0..DEGREE).map(|_| B128::random(&mut rng)).collect();
+
+		// The layout: the real gadget over 128 inout wires, then a reader of its first output.
+		let mut cb = ConstraintBuilder::<B128>::new();
+		let cb_in: Vec<_> = (0..DEGREE).map(|_| cb.alloc_inout()).collect();
+		let cb_out = cb.square_transpose::<B1>(&cb_in);
+		let cb_after = cb.mul(cb_out[0], cb_in[0]);
+		cb.assert_zero(cb_after);
+		let (_cs, layout) = compile(cb);
+		let layout = Arc::new(layout);
+
+		// Concrete: the gadget computes coefficient hints, Frobenius squares, reconstructions and
+		// outputs natively. This side is ground truth.
+		let mut ig = InstanceGenerator::new(Arc::clone(&layout));
+		let ig_in: Vec<_> = values
+			.iter()
+			.enumerate()
+			.map(|(i, &value)| ig.write_inout(ConstraintWire::inout(i as u32), value))
+			.collect();
+		let ig_out = ig.square_transpose::<B1>(&ig_in);
+		let _ig_after = ig.mul(ig_out[0], ig_in[0]);
+
+		// Symbolic: the override, over constants so every slot folds to a comparable value.
+		let shared = Rc::new(Shared::new());
+		let mut sg = SymbolicInstanceGenerator::new(Rc::clone(&shared), Arc::clone(&layout));
+		let sg_in: Vec<_> = values
+			.iter()
+			.enumerate()
+			.map(|(i, &value)| {
+				sg.write_inout(ConstraintWire::inout(i as u32), SymbolicElem::Constant(value))
+			})
+			.collect();
+		let sg_out = sg.square_transpose::<B1>(&sg_in);
+		let _sg_after = sg.mul(sg_out[0], sg_in[0]);
+
+		assert_eq!(
+			sg.n_derived(),
+			ig.n_derived(),
+			"the override allocated a different number of derived slots than the gadget"
+		);
+		// Vacuity guard: the transpose really allocated its matrix (2 * d^2 + 2 * d), plus one
+		// for the reader.
+		assert_eq!(ig.n_derived() as usize, 2 * DEGREE * DEGREE + 2 * DEGREE + 1);
+
+		let mut mismatches = 0;
+		for (i, (c, s)) in ig.public().iter().zip(sg.public()).enumerate() {
+			let SymbolicElem::Constant(s) = s else {
+				panic!("slot {i}: constant inputs must fold to a constant public vector");
+			};
+			if c != s {
+				mismatches += 1;
+				assert!(
+					mismatches <= 3,
+					"slot {i} disagrees (and more follow): the override's walk is not the \
+					 gadget's walk"
+				);
+			}
+		}
+		assert_eq!(mismatches, 0, "{mismatches} slots disagree with the gadget's values");
 	}
 }

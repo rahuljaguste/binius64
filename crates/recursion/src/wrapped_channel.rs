@@ -50,17 +50,27 @@
 //! [`SymbolicInstanceGenerator::derive_computed`], which allocates the one derived slot the
 //! siblings allocate and takes the caller's computed element rather than a free wire.
 //!
-//! ## What stays off this path, and the tripwires if that changes
+//! ## The transpose, and what stays off this path
+//!
+//! The inner verifier *does* transpose public elements: `eval_rs_eq` scales a tensor-algebra
+//! element per coordinate, each scaling is transpose-scale-transpose, and it runs both during the
+//! constraint reduction (where slot allocation is load-bearing) and in the trace oracle's
+//! transparent closure. Under the field-generic gadget each of those transposes would hint a
+//! 128 x 128 coefficient matrix — measured: 32,768 free `spartan_hint` wires and 48,769
+//! multiplications per transpose, and the native replay fills none of those wires. They lower
+//! instead through [`SquareTranspose`](binius_spartan_verifier::wrapper::circuit_elem), which
+//! [`SymbolicInstanceGenerator`] overrides with the gadget's exact allocation walk around the
+//! word-level bit transpose. The ring-switch transpose of *received* elements stays free: every
+//! gadget step is a no-op over value-less wires.
 //!
 //! `sample_bits`, `subset_sum` and `select` have no caller above the oracle layer (the FRI query
 //! phase samples and selects on the Merkle channel below, where [`Binius64BuilderChannel`]
 //! records real multiplexers). `sample_bits` here panics rather than guessing at a
 //! representation for a sampled wire-word. Elem-level inversions on this path invert protocol
-//! constants only, and the ring-switch `square_transpose` runs over received — private — elements,
-//! where every builder backend short-circuits to nothing. If any of that changes and a *public*
-//! hint becomes reachable, [`SymbolicInstanceGenerator`]'s hint allocates a `spartan_hint` input
-//! wire the native replay will not fill, and the replay's very next fill fails its kind assertion:
-//! loud, not silent. The recording census test pins the absence of those wires today.
+//! constants only, so no public hint remains reachable; if that changes,
+//! [`SymbolicInstanceGenerator`]'s hint allocates a `spartan_hint` input wire the native replay
+//! will not fill, and the replay's very next fill fails its kind assertion: loud, not silent.
+//! The recording census test pins the absence of those wires today.
 //!
 //! [`ZKWrappedVerifierChannel`]: binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel
 //! [`IronSpartanBuilderChannel`]: binius_spartan_verifier::wrapper::IronSpartanBuilderChannel
