@@ -24,11 +24,9 @@ use std::{
 	cell::RefCell,
 	fmt,
 	iter::{Product, Sum},
-	ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign},
+	ops::{Add, AddAssign, Deref, Mul, MulAssign, Neg, Sub, SubAssign},
 	rc::{Rc, Weak},
 };
-
-use std::ops::Deref;
 
 use binius_field::{
 	ExtensionField, Field,

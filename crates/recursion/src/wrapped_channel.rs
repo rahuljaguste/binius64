@@ -26,14 +26,14 @@
 //! under every sibling, or `layout.get` resolves to neighbouring slots and the public vector is
 //! quietly wrong:
 //!
-//! - **inout** — one slot per channel event, allocated *here*: per statement word, per
-//!   `recv_one`, per `sample`, per oracle relation's decrypted claim. Kept in step by this file
-//!   being a line-by-line sibling of `zk_wrapped_channel.rs`; a diff between the two files is the
-//!   review artifact.
+//! - **inout** — one slot per channel event, allocated *here*: per statement word, per `recv_one`,
+//!   per `sample`, per oracle relation's decrypted claim. Kept in step by this file being a
+//!   line-by-line sibling of `zk_wrapped_channel.rs`; a diff between the two files is the review
+//!   artifact.
 //! - **precommit** — one per `recv_one` (the one-time-pad key), likewise allocated here.
-//! - **derived** — allocated inside the builder backend by `CircuitElem` arithmetic, on the
-//!   "every input public" condition. That dimension is [`SymbolicInstanceGenerator`]'s contract
-//!   with `InstanceGenerator`, tested operation-by-operation in its module.
+//! - **derived** — allocated inside the builder backend by `CircuitElem` arithmetic, on the "every
+//!   input public" condition. That dimension is [`SymbolicInstanceGenerator`]'s contract with
+//!   `InstanceGenerator`, tested operation-by-operation in its module.
 //!
 //! The oracle layer below — masking, the batched sumcheck, the combined FRI opening, the Merkle
 //! climbs — is [`BaseFoldVerifierChannel`], the *same generic code* on the native, recording and
@@ -451,10 +451,7 @@ impl IOPVerifierChannel<B128> for ZKWrappedBuilderChannel<'_> {
 			let wrapped = vals
 				.iter()
 				.map(|val| {
-					let handle = instance_gen
-						.borrow_mut()
-						.recorder_mut()
-						.adopt(val.clone());
+					let handle = instance_gen.borrow_mut().recorder_mut().adopt(val.clone());
 					CircuitElem::wire(&instance_gen, Some(handle))
 				})
 				.collect::<Vec<_>>();

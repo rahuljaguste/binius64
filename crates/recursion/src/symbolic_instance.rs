@@ -240,7 +240,6 @@ where
 	|_| [B128::ZERO; OUT]
 }
 
-
 /// The square transpose, recorded as word operations instead of the field-generic gadget.
 ///
 /// The gadget hints a `d x d` coefficient matrix and constrains it. Symbolically each of those
@@ -329,8 +328,8 @@ impl SquareTranspose for SymbolicInstanceGenerator {
 		let mut transposed = inputs.clone();
 		<SymbolicElem as FieldOps>::square_transpose::<FSub>(&mut transposed);
 
-		// 1. The coefficient matrix, row-major: one derived slot per (i, j), holding bit j of
-		//    input i.
+		// 1. The coefficient matrix, row-major: one derived slot per (i, j), holding bit j of input
+		//    i.
 		let mut coeff_elems = Vec::with_capacity(degree * degree);
 		for input in &inputs {
 			let bits = extract_bits::<FSub>(input, degree);
@@ -422,9 +421,9 @@ mod tests {
 
 	/// One operation sequence, run against whichever builder is handed in.
 	///
-	/// Mixes the cases the allocation discipline turns on: values reached from public inputs, values
-	/// reached from a private one, constants, an assertion, and a hint over each. Returns the public
-	/// segment's shape as this builder saw it.
+	/// Mixes the cases the allocation discipline turns on: values reached from public inputs,
+	/// values reached from a private one, constants, an assertion, and a hint over each. Returns
+	/// the public segment's shape as this builder saw it.
 	fn scenario<B: CircuitBuilder<Field = B128>>(
 		b: &mut B,
 		public_in: B::Wire,
@@ -610,7 +609,10 @@ mod tests {
 			let SymbolicElem::Constant(s) = s else {
 				panic!("slot {i}: constant inputs must fold to a constant public vector");
 			};
-			assert_eq!(c, s, "slot {i} disagrees, so an id shifted between the hint and its reader");
+			assert_eq!(
+				c, s,
+				"slot {i} disagrees, so an id shifted between the hint and its reader"
+			);
 		}
 	}
 
@@ -760,7 +762,9 @@ mod tests {
 
 		// Vacuity guard on the fixture: the value must have both zero and one bits, or half the
 		// claims check nothing.
-		let ones = (0..128).filter(|&j| u128::from(value) >> j & 1 == 1).count();
+		let ones = (0..128)
+			.filter(|&j| u128::from(value) >> j & 1 == 1)
+			.count();
 		assert!(ones > 0 && ones < 128, "a degenerate value would leave bit claims untested");
 
 		// Negative control: one flipped claim must fail.
