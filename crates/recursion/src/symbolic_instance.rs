@@ -112,6 +112,23 @@ impl SymbolicInstanceGenerator {
 		self.write_public(wire, handle)
 	}
 
+	/// One derived slot for a value the caller computed in gates: the channel's
+	/// `compute_public_value`.
+	///
+	/// Allocation-wise this is a one-output `hint_varsize` over public inputs — exactly one
+	/// derived slot, so the wire ids stay aligned with the sibling builders. Value-wise it is the
+	/// opposite of a hint: the slot holds an element the caller derived from public inputs with
+	/// recorded gates, never a free wire the witness supplies. A delegated public value is
+	/// constrained by nothing else — it *is* the claim — so a free wire here would let the prover
+	/// choose it; see the module docs.
+	///
+	/// The private branch (`hint_varsize` over a private input) is the caller's to mirror: pass
+	/// nothing and allocate nothing, as [`CircuitBuilder::hint_varsize`] does.
+	pub fn derive_computed(&mut self, value: SymbolicElem) -> PublicElem {
+		let handle = self.recorder.adopt(value);
+		self.derive(handle)
+	}
+
 	/// The element a public wire names, for a caller that needs the value rather than the slot.
 	pub fn elem(&self, wire: RecordedWire) -> &SymbolicElem {
 		self.recorder.elem(wire)
