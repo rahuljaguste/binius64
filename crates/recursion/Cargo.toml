@@ -22,6 +22,7 @@ binius-verifier = { path = "../verifier" }
 digest.workspace = true
 
 [dev-dependencies]
+binius-spartan-verifier = { path = "../spartan-verifier" }
 binius-iop-prover = { path = "../iop-prover" }
 binius-prover = { path = "../prover" }
 proptest.workspace = true
