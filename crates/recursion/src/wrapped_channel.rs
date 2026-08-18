@@ -344,18 +344,17 @@ impl WordIPVerifierChannel<B128> for ZKWrappedBuilderChannel<'_> {
 	/// symbolic builder allocated.
 	fn observe_words(&mut self, words: &[Word]) -> Vec<Self::Word> {
 		let absorbed = self.inner_channel.observe_words(words);
-		let elems = absorbed
+		// A local handle, so the closure can hold the builder and `self` at once.
+		let shared = Rc::clone(&self.shared);
+		absorbed
 			.into_iter()
 			.map(|word| {
-				let builder = self.shared.builder();
+				let builder = shared.builder();
 				let lo = word.to_wire(builder);
 				let hi = builder.add_constant_64(0);
-				SymbolicElem::wires(&self.shared, lo, hi)
+				let elem = SymbolicElem::wires(&shared, lo, hi);
+				WrapperWord::Symbolic(self.alloc_inout_elem(elem))
 			})
-			.collect::<Vec<_>>();
-		elems
-			.into_iter()
-			.map(|elem| WrapperWord::Symbolic(self.alloc_inout_elem(elem)))
 			.collect()
 	}
 
