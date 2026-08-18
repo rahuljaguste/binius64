@@ -73,10 +73,7 @@ fn the_transpose_multiplies_only_for_its_membership_check() {
 		"a basis combination is linear: scaling by a constant belongs in the operand, not in a \
 		 multiplication constraint"
 	);
-	assert_eq!(
-		combination_zeros, 1,
-		"and it is one constraint, not one per basis element"
-	);
+	assert_eq!(combination_zeros, 1, "and it is one constraint, not one per basis element");
 	assert_eq!(
 		whole, membership,
 		"with the combinations linear, every multiplication left must be a membership squaring"
@@ -118,10 +115,7 @@ fn the_compiled_transpose_costs_this_much() {
 	);
 
 	assert_eq!(muls_before_compile, 16_384);
-	assert_eq!(
-		muls, 16_512,
-		"membership, plus one constraint per basis combination"
-	);
+	assert_eq!(muls, 16_512, "membership, plus one constraint per basis combination");
 	assert_eq!(terms, 65_792);
 	// The point of measuring both: a fix that merely moved multiplications into wider operands
 	// would leave the second figure worse, and this gadget is walked in circuit one level up.

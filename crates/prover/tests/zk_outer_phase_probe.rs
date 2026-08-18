@@ -44,6 +44,7 @@ use binius_core::{
 };
 use binius_field::BinaryField128bGhash as B128;
 use binius_frontend::{CircuitBuilder, Wire};
+use binius_ip::channel::WordIPVerifierChannel;
 use binius_math::BinarySubspace;
 use binius_spartan_frontend::compiler::compile;
 use binius_spartan_verifier::wrapper::IronSpartanBuilderChannel;
@@ -121,9 +122,15 @@ mod timeline {
 
 	pub struct TimelineChannel {
 		builder: Rc<RefCell<ConstraintBuilder<B128>>>,
-		/// (event kind, mul count, zero count), one entry per channel event, taken on entry — so
-		/// each entry's deltas against the previous one belong to the arithmetic between them.
-		pub log: Vec<(&'static str, usize, usize)>,
+		/// (event kind, mul count, zero count, derived-wire count), one entry per channel event,
+		/// taken on entry — so each entry's deltas against the previous one belong to the arithmetic
+		/// between them. Derived wires are tracked alongside constraints because they are what the
+		/// public segment is made of, and the public segment is the outer CS's dominant term.
+		pub log: Vec<(&'static str, usize, usize, usize)>,
+		/// Derived wires allocated inside (subset_sum, select, pack_words). These are compute
+		/// helpers rather than transcript events, so they fall between two snapshots and would
+		/// otherwise be invisible in the timeline.
+		pub derived_by_helper: (usize, usize, usize),
 	}
 
 	impl TimelineChannel {
@@ -131,12 +138,16 @@ mod timeline {
 			Self {
 				builder: Rc::new(RefCell::new(ConstraintBuilder::new())),
 				log: Vec::new(),
+				derived_by_helper: (0, 0, 0),
 			}
 		}
 
 		fn snap(&mut self, kind: &'static str) {
-			let (m, z) = self.builder.borrow().probe_counts();
-			self.log.push((kind, m, z));
+			let builder = self.builder.borrow();
+			let (m, z) = builder.probe_counts();
+			let (derived, ..) = builder.probe_wire_counts();
+			drop(builder);
+			self.log.push((kind, m, z, derived));
 		}
 
 		fn alloc_inout_elem(&self) -> Elem {
@@ -152,6 +163,11 @@ mod timeline {
 		/// The raw counts after the run, including arithmetic after the last channel event.
 		pub fn final_counts(&self) -> (usize, usize) {
 			self.builder.borrow().probe_counts()
+		}
+
+		/// Derived wires allocated over the whole run.
+		pub fn final_derived(&self) -> usize {
+			self.builder.borrow().probe_wire_counts().0
 		}
 	}
 
@@ -216,11 +232,17 @@ mod timeline {
 		}
 
 		fn subset_sum(&mut self, elems: &[Elem], word: &Word) -> Elem {
-			subset_sum_word(elems, *word)
+			let before = self.builder.borrow().probe_wire_counts().0;
+			let out = subset_sum_word(elems, *word);
+			self.derived_by_helper.0 += self.builder.borrow().probe_wire_counts().0 - before;
+			out
 		}
 
 		fn select(&mut self, elems: &[Elem], word: &Word) -> Elem {
-			select_word(elems, *word)
+			let before = self.builder.borrow().probe_wire_counts().0;
+			let out = select_word(elems, *word);
+			self.derived_by_helper.1 += self.builder.borrow().probe_wire_counts().0 - before;
+			out
 		}
 
 		fn sample_bits(&mut self, _bits: usize) -> Word {
@@ -229,7 +251,10 @@ mod timeline {
 		}
 
 		fn pack_words(&mut self, words: &[Word]) -> Vec<Elem> {
-			pack_words_concrete::<B128, Elem>(words)
+			let before = self.builder.borrow().probe_wire_counts().0;
+			let out = pack_words_concrete::<B128, Elem>(words);
+			self.derived_by_helper.2 += self.builder.borrow().probe_wire_counts().0 - before;
+			out
 		}
 	}
 
@@ -282,6 +307,21 @@ fn phase_timeline() {
 	let cs = crc64_cs();
 	let n_inout = cs.n_inout;
 	let log_public_words = cs.log_public_words(InoutSegment::Public);
+	println!(
+		"INNER crc64: n_const={} n_inout={} n_public_words={} log_public_words={log_public_words}",
+		cs.n_const(),
+		cs.n_inout,
+		cs.n_public_values(),
+	);
+	println!(
+		"INNER crc64 shape: n_and={} n_zero={} n_imul={} n_bmul={} n_private={} log_witness_words={}",
+		cs.and_constraints.len(),
+		cs.zero_constraints.len(),
+		cs.imul_constraints.len(),
+		cs.bmul_constraints.len(),
+		cs.n_private,
+		cs.log_witness_words(InoutSegment::Public),
+	);
 	let verifier = IOPVerifier::new(cs, log_public_words);
 
 	let mut ch = timeline::TimelineChannel::new();
@@ -289,20 +329,62 @@ fn phase_timeline() {
 	verifier.verify(&inout, &mut ch).unwrap();
 
 	let (final_mul, final_zero) = ch.final_counts();
+	let final_derived = ch.final_derived();
+	let (d_subset, d_select, d_pack) = ch.derived_by_helper;
+	println!(
+		"TIMELINE derived by helper: subset_sum={d_subset} select={d_select} pack_words={d_pack} \
+		 (of {final_derived} total)"
+	);
 	let log = std::mem::take(&mut ch.log);
-	println!("TIMELINE: {} events, final raw mul={final_mul} zero={final_zero}", log.len());
+	println!(
+		"TIMELINE: {} events, final raw mul={final_mul} zero={final_zero} derived={final_derived}",
+		log.len()
+	);
 
 	// Collect every inter-event gap that emitted more than 10k mul constraints.
 	let mut blocks = Vec::new();
-	let mut prev = (0usize, 0usize);
-	for (i, &(kind, m, z)) in log.iter().enumerate() {
-		let (dm, dz) = (m - prev.0, z - prev.1);
+	let mut prev = (0usize, 0usize, 0usize);
+	// And, separately, where the derived wires come from: they are the public segment, whose size
+	// is what the outer constraint system tracks, so the phase that allocates them is the phase to
+	// attack. A gap can be large in one and small in the other.
+	let mut derived_blocks: Vec<(usize, &'static str, usize)> = Vec::new();
+	for (i, &(kind, m, z, d)) in log.iter().enumerate() {
+		let (dm, dz, dd) = (m - prev.0, z - prev.1, d - prev.2);
 		if dm > 10_000 {
-			println!("TIMELINE block before event {i} [{kind}]: +{dm} mul +{dz} zero");
+			println!(
+				"TIMELINE block before event {i} [{kind}]: +{dm} mul +{dz} zero +{dd} derived"
+			);
 			blocks.push((dm, dz));
 		}
-		prev = (m, z);
+		if dd > 10_000 {
+			derived_blocks.push((dd, kind, i));
+		}
+		prev = (m, z, d);
 	}
+	derived_blocks.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+	println!("TIMELINE derived-wire blocks over 10k, largest first:");
+	for (dd, kind, i) in derived_blocks.iter().take(12) {
+		println!(
+			"  +{dd} derived before event {i} [{kind}]  ({:.1}% of all derived)",
+			100.0 * *dd as f64 / final_derived as f64
+		);
+		// The surrounding events say which part of the verifier the gap sits in; a bare index does
+		// not.
+		let lo = i.saturating_sub(6);
+		let context = log[lo..(*i + 3).min(log.len())]
+			.iter()
+			.enumerate()
+			.map(|(off, &(k, m, _, d))| format!("{}:{k}(m={m},d={d})", lo + off))
+			.collect::<Vec<_>>()
+			.join(" ");
+		println!("      context: {context}");
+	}
+	let accounted = derived_blocks.iter().map(|&(dd, ..)| dd).sum::<usize>();
+	println!(
+		"  {accounted} of {final_derived} derived wires ({:.1}%) sit in blocks over 10k; the rest \
+		 is spread thin",
+		100.0 * accounted as f64 / final_derived as f64
+	);
 
 	// The finding: exactly two blocks, identical, each one ring-switch transpose — the witness
 	// claim's (`IOPVerifier::verify`) and the public-segment claim's
@@ -367,15 +449,19 @@ fn phase_probe() {
 	}
 
 	for (name, cs) in [("crc64", crc64_cs()), ("sha256", sha256_cs())] {
-		let public: Vec<Word> = cs
-			.constants
-			.iter()
-			.copied()
-			.chain(std::iter::repeat_n(Word::ZERO, cs.n_inout))
-			.collect();
+		let constants = cs.constants.clone();
+		let n_inout = cs.n_inout;
 		let (reduce_mul, _) = {
 			let cs = cs.clone();
 			record(&format!("{name} reduce_constraints"), move |ch| {
+				// The public segment as the verifier assembles it: constants lift into the
+				// channel's word type, the statement is introduced through `observe_words`.
+				let statement = ch.observe_words(&vec![Word::ZERO; n_inout]);
+				let public = constants
+					.iter()
+					.map(|&word| <_ as From<Word>>::from(word))
+					.chain(statement)
+					.collect::<Vec<_>>();
 				let _ =
 					reduce_constraints(&cs, Instances::Single, InoutSegment::Public, &public, ch)
 						.unwrap();
@@ -386,7 +472,7 @@ fn phase_probe() {
 			let log_public_words = cs.log_public_words(InoutSegment::Public);
 			let verifier = IOPVerifier::new(cs, log_public_words);
 			record(&format!("{name} full inner verify"), move |ch| {
-				let inout = vec![Word::ZERO; n_inout];
+				let inout = ch.observe_words(&vec![Word::ZERO; n_inout]);
 				verifier.verify(&inout, ch).unwrap();
 			})
 		};

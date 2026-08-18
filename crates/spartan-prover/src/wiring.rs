@@ -221,9 +221,18 @@ pub fn build_mulcheck_witness<A: Allocator, F: Field, P: PackedField<Scalar = F>
 		.into_par_iter()
 		.for_each(|(constraints_chunk, a_i, b_i, c_i)| {
 			for (dst, get_operand) in [
-				(a_i, get_a::<F> as fn(&MulConstraint<F, WitnessIndex>) -> &Operand<F, WitnessIndex>),
-				(b_i, get_b::<F> as fn(&MulConstraint<F, WitnessIndex>) -> &Operand<F, WitnessIndex>),
-				(c_i, get_c::<F> as fn(&MulConstraint<F, WitnessIndex>) -> &Operand<F, WitnessIndex>),
+				(
+					a_i,
+					get_a::<F> as fn(&MulConstraint<F, WitnessIndex>) -> &Operand<F, WitnessIndex>,
+				),
+				(
+					b_i,
+					get_b::<F> as fn(&MulConstraint<F, WitnessIndex>) -> &Operand<F, WitnessIndex>,
+				),
+				(
+					c_i,
+					get_c::<F> as fn(&MulConstraint<F, WitnessIndex>) -> &Operand<F, WitnessIndex>,
+				),
 			] {
 				let val = P::from_iter(constraints_chunk.iter().map(|constraint| {
 					eval_operand(
