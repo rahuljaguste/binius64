@@ -20,7 +20,7 @@ use binius_core::{
 	constraint_system::{InoutSegment, ValueVec},
 	word::Word,
 };
-use binius_field::arch::OptimalPackedB128;
+use binius_field::{BinaryField128bGhash as B128, arch::OptimalPackedB128};
 use binius_frontend::{
 	Circuit, CircuitBuilder, CircuitStat, MAX_ASSERTION_FAILURES, PopulateError, Wire,
 	WitnessFiller,
@@ -36,6 +36,7 @@ use binius_verifier::{
 	Verifier,
 	config::StdChallenger,
 	delegated_claim::{Error as DischargeError, Level, claim_words, discharge_all, discharge_tree, runs},
+	protocols::shift::evaluate_monster,
 };
 
 const LOG_INV_RATE: usize = 1;
@@ -575,6 +576,86 @@ fn a_delegated_claim_discharges_and_a_wrong_one_does_not() {
 		discharge_all(inner_cs, InoutSegment::Public, &moved, n_statement),
 		Err(DischargeError::Mismatch),
 		"a value must be claimed at the point it was evaluated at"
+	);
+}
+
+/// The published claim point is pinned to the challenge the circuit derived.
+///
+/// Delegation takes the monster evaluation out of the circuit, so the circuit deliberately says
+/// nothing about the claim's *value*. It must still say where that value was claimed. Discharging
+/// checks `value == monster(point)` at whatever point the statement carries, and the monster is
+/// multilinear — linear in each coordinate — so a prover free to choose the point solves
+/// `a + b*t = v` for one that hits whatever value its proof needs. Both checks would pass and
+/// delegation would prove nothing.
+///
+/// `assert_eq_v("public_value_input[i]")` in the recording channel is what stands between those
+/// two facts, and it is the *only* in-circuit reader of those wires: without it they are free.
+/// Nothing tested it. The sibling above tampers the native word vector, which never reaches a
+/// circuit; the other delegated tests only count these wires. Measured: deleting the pin left this
+/// entire suite green.
+///
+/// So the control has to corrupt past the native gate. The forgery below moves a coordinate of the
+/// point and then claims the value the monster genuinely takes there — precisely the claim
+/// `discharge_all` is built to accept. The first half asserts that it does accept it, which is
+/// what makes the second half mean something: only the circuit can refuse this witness.
+#[test]
+fn a_delegated_claim_is_pinned_to_the_point_the_circuit_derived() {
+	let proved = prove_crc64();
+	let recorded = record_delegated(&proved);
+
+	let mut filler = recorded.circuit.new_witness_filler();
+	replay_delegated(&proved, &recorded, &mut filler);
+	recorded.circuit.populate_wire_witness(&mut filler).unwrap();
+	let witness = filler.into_value_vec();
+
+	let inner_cs = proved.verifier.constraint_system();
+	let n_statement = proved.witness.inout().len();
+
+	// Move one coordinate, then re-evaluate the monster there and claim that. The claim is honest
+	// about everything except which point the verifier actually reached.
+	let mut forged = witness.inout().to_vec();
+	let point_start = forged.len() - claim_words(inner_cs, InoutSegment::Public);
+	let value_lo = forged.len() - 2;
+	forged[point_start] = Word(forged[point_start].0 ^ 1);
+
+	let moved_point = forged[point_start..value_lo]
+		.chunks_exact(2)
+		.map(|pair| B128::from(u128::from(pair[0].0) | (u128::from(pair[1].0) << 64)))
+		.collect::<Vec<_>>();
+	let moved_value = u128::from(
+		evaluate_monster::<B128>(inner_cs, InoutSegment::Public, &moved_point)
+			.expect("moving a coordinate keeps the point the length the layout calls for"),
+	);
+	forged[value_lo] = Word::from_u64(moved_value as u64);
+	forged[value_lo + 1] = Word::from_u64((moved_value >> 64) as u64);
+
+	assert_eq!(
+		discharge_all(inner_cs, InoutSegment::Public, &forged, n_statement),
+		Ok(1),
+		"the forgery must satisfy native discharging, or it is not the attack this pins"
+	);
+
+	// The circuit refuses it. Writing the moved coordinate into its wire leaves the pin comparing
+	// it against the challenge the circuit derived, which the tamper did not touch.
+	let mut tampered = recorded.circuit.new_witness_filler();
+	replay_delegated(&proved, &recorded, &mut tampered);
+	let point_wire = recorded
+		.inputs
+		.iter()
+		.find(|input| input.kind == "public_value_input")
+		.expect("a delegated recording must publish the point it evaluated at");
+	tampered[point_wire.wire] = Word(tampered[point_wire.wire].0 ^ 1);
+
+	let PopulateError { failures, .. } = recorded
+		.circuit
+		.populate_wire_witness(&mut tampered)
+		.expect_err("a claim moved to another point must leave the circuit unsatisfied");
+	assert!(
+		failures
+			.iter()
+			.any(|failure| failure.path.contains("public_value_input")),
+		"the point pin must be what rejects it, not something downstream: {:?}",
+		failures.iter().map(|f| &f.path).collect::<Vec<_>>()
 	);
 }
 
