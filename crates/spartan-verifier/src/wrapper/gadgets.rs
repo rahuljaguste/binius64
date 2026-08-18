@@ -107,12 +107,13 @@ where
 {
 	assert_eq!(scalars.len(), <B::Field as ExtensionField<FSub>>::DEGREE);
 
-	// basis(0) is always ONE, so the first term is just scalars[0].
-	let mut scalars = scalars.enumerate();
-	let (_, first) = scalars.next().expect("degree must be at least 1");
-	scalars.fold(first, |sum, (j, scalar)| {
-		let basis = builder.constant(<B::Field as ExtensionField<FSub>>::basis(j));
-		let term = builder.mul(scalar, basis);
-		builder.add(sum, term)
-	})
+	// One linear constraint carrying the basis elements as coefficients. Scaling by a compile-time
+	// constant is linear, but `mul` charges a multiplication constraint for it whenever the scalar
+	// is private -- which is every hinted coefficient here. At degree 128 that was 127
+	// multiplications per combination, run twice per element, and two thirds of the whole gadget.
+	let terms = scalars
+		.enumerate()
+		.map(|(j, scalar)| (<B::Field as ExtensionField<FSub>>::basis(j), scalar))
+		.collect::<Vec<_>>();
+	builder.linear_combination(&terms)
 }

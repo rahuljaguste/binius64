@@ -263,11 +263,17 @@ mod timeline {
 	}
 }
 
-/// Raw mul constraints one ring-switch basis transpose records: the `square_transpose` gadget's
-/// 128x128 coefficient hints with per-coefficient Frobenius squarings and reconstruction sums.
-const TRANSPOSE_BLOCK_MUL: usize = 48_896;
-/// The zero constraints the same block records (the per-coefficient membership asserts).
-const TRANSPOSE_BLOCK_ZERO: usize = 49_025;
+/// Raw mul constraints one ring-switch basis transpose records: one Frobenius squaring per
+/// coefficient of the `square_transpose` gadget's 128x128 hint matrix, and nothing else.
+///
+/// Was 48,896 while the gadget's basis combinations were built out of multiplications. Operands
+/// carry coefficients now, so the reconstruction and transposed-output sums are linear constraints
+/// and only the membership check still multiplies — see
+/// `spartan-verifier/tests/transpose_cost_probe.rs`.
+const TRANSPOSE_BLOCK_MUL: usize = 16_384;
+/// The zero constraints the same block records: the per-coefficient membership asserts, plus the
+/// `2 * degree` basis combinations that used to be multiplications.
+const TRANSPOSE_BLOCK_ZERO: usize = 16_769;
 
 /// The two ring-switch transposes are, to within 735 constraints, the entire private machinery
 /// the wrapper records for the inner verifier.
@@ -389,13 +395,15 @@ fn phase_probe() {
 		// `reduce_constraints`, and its finalized size is circuit-independent.
 		assert_eq!(
 			full_mul - reduce_mul,
-			49_150,
+			16_894,
 			"{name}: verify beyond reduce_constraints must be exactly one ring-switch transpose"
 		);
-		// The private segment is protocol-constant: two transposes' hints plus bookkeeping.
+		// The private segment is protocol-constant: two transposes' hints plus bookkeeping. Was
+		// ~98k when each basis combination allocated a wire per multiplication; a combination is
+		// one linear constraint now, so what remains is essentially the 2 * 128 * 128 hint wires.
 		assert!(
-			(98_000..99_000).contains(&full_private),
-			"{name}: the private segment must stay the two transposes' ~98k hint wires, got {full_private}"
+			(33_500..34_500).contains(&full_private),
+			"{name}: the private segment must stay the two transposes' ~33.7k hint wires, got {full_private}"
 		);
 	}
 }

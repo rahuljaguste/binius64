@@ -1,12 +1,15 @@
 // Copyright 2026 The Binius Developers
 
-//! Where the ring-switch basis transpose actually spends its constraints.
+//! Where the ring-switch basis transpose spends its constraints.
 //!
 //! Two calls to this gadget are most of the ZK wrapper's outer constraint system, so what it is
-//! made of decides what can be done about that. The answer is that only a third of it is
-//! multiplication: the rest is scaling by compile-time constants, which is a linear operation
-//! paying a multiplication's price because the frontend's linear constraints are unscaled sums of
-//! wires (`Operand<W>(SmallVec<[W; 4]>)`) with nowhere to put a coefficient.
+//! made of decides what can be done about that. Measured, it was 48,896 multiplications of which
+//! only 16,384 were genuinely non-linear: the other 32,512 were scalings by compile-time constants,
+//! a linear operation paying a multiplication's price because the frontend's linear constraints
+//! were unscaled sums of wires with nowhere to put a coefficient.
+//!
+//! Operands carry coefficients now, so those scalings are linear constraints and the gadget is its
+//! membership check plus `2 * degree` of them. The figures below are what that is worth.
 
 use binius_field::{BinaryField1b as B1, BinaryField128bGhash as B128, ExtensionField, Field};
 use binius_spartan_frontend::{
@@ -18,63 +21,67 @@ use binius_spartan_verifier::wrapper::gadgets::square_transpose;
 
 type FSub = B1;
 
-/// The gadget is membership plus twice a basis combination per element, and nothing else.
-///
-/// Stated as an equation rather than three separate figures, so that the split is what is pinned:
-/// a future change that moves cost between the phases fails here even if the total holds.
-#[test]
-fn the_transpose_spends_most_of_itself_scaling_by_constants() {
-	let degree = <B128 as ExtensionField<FSub>>::DEGREE;
+/// What the gadget cost before operands carried coefficients, as raw multiplications.
+const BEFORE: usize = 48_896;
+/// And once compiled: multiplication constraints, then total operand size.
+const BEFORE_COMPILED: (usize, usize) = (48_896, 179_072);
 
+fn transpose_builder() -> ConstraintBuilder<B128> {
+	let degree = <B128 as ExtensionField<FSub>>::DEGREE;
 	let mut builder = ConstraintBuilder::<B128>::new();
 	let inputs = (0..degree)
 		.map(|_| builder.alloc_precommit())
 		.collect::<Vec<_>>();
 	let _transposed = square_transpose::<_, FSub>(&mut builder, &inputs);
-	let (whole, _zero) = builder.probe_counts();
+	builder
+}
 
-	// One basis linear combination, as the gadget's own helper builds it. It runs this twice per
-	// element: once to check the hinted coefficients reconstruct the input, once to emit the
-	// transposed output.
+/// Every multiplication the gadget makes is a membership check; the basis combinations make none.
+///
+/// Stated as an equation rather than as bare figures, so the split is what is pinned: a change that
+/// moved cost back into the combinations fails here even if it left the total alone.
+#[test]
+fn the_transpose_multiplies_only_for_its_membership_check() {
+	let degree = <B128 as ExtensionField<FSub>>::DEGREE;
+	let (whole, _zero) = transpose_builder().probe_counts();
+
+	// One basis linear combination, as the gadget's helper builds it. It runs this twice per
+	// element: once to check the hinted coefficients reconstruct the input, once per output column.
 	let mut builder = ConstraintBuilder::<B128>::new();
 	let scalars = (0..degree)
 		.map(|_| builder.alloc_precommit())
 		.collect::<Vec<_>>();
-	let mut sum = scalars[0];
-	for (j, &scalar) in scalars.iter().enumerate().skip(1) {
-		let basis = builder.constant(<B128 as ExtensionField<FSub>>::basis(j));
-		let term = builder.mul(scalar, basis);
-		sum = builder.add(sum, term);
-	}
-	let (combination, _zero) = builder.probe_counts();
+	let terms = scalars
+		.iter()
+		.enumerate()
+		.map(|(j, &scalar)| (<B128 as ExtensionField<FSub>>::basis(j), scalar))
+		.collect::<Vec<_>>();
+	let _combined = builder.linear_combination(&terms);
+	let (combination_muls, combination_zeros) = builder.probe_counts();
 
-	// Membership is `c^(2^k) == c`, so one squaring per hinted coefficient per required squaring.
+	// Membership is `c^(2^k) == c`: one squaring per hinted coefficient per required squaring.
 	let squarings = B128::ORDER_EXPONENT / degree;
 	let membership = degree * degree * squarings;
-	let scaling = 2 * degree * combination;
 
 	println!("degree {degree}, frobenius squarings {squarings}");
-	println!("  whole gadget          {whole}");
-	println!("  membership            {membership}");
-	println!("  scaling by constants  {scaling}");
-	println!("  scaling is {:.1}% of the gadget", 100.0 * scaling as f64 / whole as f64);
+	println!("  whole gadget    {whole} multiplications, against {BEFORE} before");
+	println!("  membership      {membership}");
+	println!("  one combination {combination_muls} multiplications, {combination_zeros} linear");
 
 	assert_eq!(
-		combination,
-		degree - 1,
-		"a basis combination is one multiplication per basis element past the unit one"
+		combination_muls, 0,
+		"a basis combination is linear: scaling by a constant belongs in the operand, not in a \
+		 multiplication constraint"
 	);
 	assert_eq!(
-		membership + scaling,
-		whole,
-		"the gadget must be exactly its membership check plus the scaling it does twice per element"
+		combination_zeros, 1,
+		"and it is one constraint, not one per basis element"
 	);
-	assert_eq!(whole, 48_896, "the figure zk_outer_phase_probe pins, paid twice per wrapped proof");
-	assert!(
-		scaling > membership,
-		"the scaling must be the larger half, or the lever is somewhere else: \
-		 scaling {scaling} vs membership {membership}"
+	assert_eq!(
+		whole, membership,
+		"with the combinations linear, every multiplication left must be a membership squaring"
 	);
+	assert_eq!(whole, 16_384);
 }
 
 /// What the gadget costs once compiled, which is the number that reaches a proof.
@@ -84,19 +91,13 @@ fn the_transpose_spends_most_of_itself_scaling_by_constants() {
 ///
 ///   * multiplication constraints, which is what the outer constraint system is counted in;
 ///   * wiring terms, the total size of the operands, which is what a verifier recording this
-///     circuit walks — so it is the cost one level up.
+///     circuit walks -- so it is the cost one level up.
 ///
-/// A fix that only moved cost from the first to the second would look like a win here and be
-/// none. Recorded together so that it cannot.
+/// A fix that only moved cost from the first to the second would look like a win here and be none.
+/// Recorded together so that it cannot.
 #[test]
 fn the_compiled_transpose_costs_this_much() {
-	let degree = <B128 as ExtensionField<FSub>>::DEGREE;
-
-	let mut builder = ConstraintBuilder::<B128>::new();
-	let inputs = (0..degree)
-		.map(|_| builder.alloc_precommit())
-		.collect::<Vec<_>>();
-	let _transposed = square_transpose::<_, FSub>(&mut builder, &inputs);
+	let builder = transpose_builder();
 	let (muls_before_compile, zeros_before_compile) = builder.probe_counts();
 
 	let (cs, _layout) = compile(builder);
@@ -107,13 +108,25 @@ fn the_compiled_transpose_costs_this_much() {
 		.map(|MulConstraint { a, b, c }| a.len() + b.len() + c.len())
 		.sum::<usize>();
 
+	let (was_muls, was_terms) = BEFORE_COMPILED;
 	println!("before compile: {muls_before_compile} mul, {zeros_before_compile} zero");
 	println!("after compile:  {muls} mul constraints, {terms} wiring terms");
-	println!("  wiring terms per mul constraint: {:.2}", terms as f64 / muls as f64);
+	println!(
+		"  against {was_muls} / {was_terms}: {:.2}x fewer constraints, {:.2}x fewer terms",
+		was_muls as f64 / muls as f64,
+		was_terms as f64 / terms as f64
+	);
 
-	assert_eq!(muls_before_compile, 48_896);
-	// Pinned so that a change claiming to cut multiplications has to show what it did to the
-	// operands as well.
-	println!("PINNED BASELINE: mul={muls} terms={terms}");
-	assert!(muls > 0 && terms > 0);
+	assert_eq!(muls_before_compile, 16_384);
+	assert_eq!(
+		muls, 16_512,
+		"membership, plus one constraint per basis combination"
+	);
+	assert_eq!(terms, 65_792);
+	// The point of measuring both: a fix that merely moved multiplications into wider operands
+	// would leave the second figure worse, and this gadget is walked in circuit one level up.
+	assert!(
+		muls < was_muls && terms < was_terms,
+		"the change must reduce both, not trade one for the other"
+	);
 }
