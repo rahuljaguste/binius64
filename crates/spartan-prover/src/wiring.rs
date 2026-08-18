@@ -14,33 +14,37 @@ use binius_utils::{checked_arithmetics::checked_log_2, rayon::prelude::*};
 /// Indexes witness wires of a given segment. The segment's padded size determines
 /// the buffer dimensions.
 #[derive(Debug)]
-pub struct WiringTranspose {
-	flat_keys: Vec<Key>,
+pub struct WiringTranspose<F> {
+	flat_keys: Vec<Key<F>>,
 	keys_start: Vec<u32>,
 	log_size: usize,
 }
 
 #[derive(Debug, Clone)]
-pub struct Key {
+pub struct Key<F> {
+	/// The weight this entry gives the wire. One for a plain sum of wires, which is nearly all of
+	/// them, and the basis element for a term the frontend scaled by a compile-time constant.
+	pub coefficient: F,
 	pub operand_idx: u8,
 	pub constraint_idx: u32,
 }
 
-impl WiringTranspose {
+impl<F: Field> WiringTranspose<F> {
 	/// Build a transposed wiring matrix for a specific witness segment.
 	pub fn transpose(
 		segment: WitnessSegment,
 		segment_size: usize,
-		mul_constraints: &[MulConstraint<WitnessIndex>],
+		mul_constraints: &[MulConstraint<F, WitnessIndex>],
 	) -> Self {
 		let mut keys_by_idx = vec![Vec::new(); segment_size];
 
 		let mut n_total_keys = 0;
 		for (i, MulConstraint { a, b, c }) in mul_constraints.iter().enumerate() {
 			for (operand_idx, operand) in [a, b, c].into_iter().enumerate() {
-				for &witness_idx in operand.wires() {
+				for &(coefficient, witness_idx) in operand.terms() {
 					if witness_idx.segment == segment {
 						keys_by_idx[witness_idx.index as usize].push(Key {
+							coefficient,
 							operand_idx: operand_idx as u8,
 							constraint_idx: i as u32,
 						});
@@ -77,7 +81,7 @@ impl WiringTranspose {
 	}
 
 	/// Returns the keys for a specific witness index within the segment.
-	pub fn keys_for(&self, idx: usize) -> &[Key] {
+	pub fn keys_for(&self, idx: usize) -> &[Key<F>] {
 		let start = self.keys_start[idx] as usize;
 		let end = self
 			.keys_start
@@ -101,7 +105,7 @@ impl WiringTranspose {
 /// relation, which the channel owns until the opening runs.
 pub fn fold_constraints<A: Allocator, F: Field, P: PackedField<Scalar = F>>(
 	alloc: &A,
-	transposed: &WiringTranspose,
+	transposed: &WiringTranspose<F>,
 	lambda: F,
 	r_x_tensor: &[F],
 ) -> FieldVec<P, A> {
@@ -131,7 +135,7 @@ pub fn fold_constraints<A: Allocator, F: Field, P: PackedField<Scalar = F>>(
 				for key in transposed.keys_for(idx) {
 					let r_x_weight = r_x_tensor[key.constraint_idx as usize];
 					let lambda_weight = lambda_powers[key.operand_idx as usize];
-					acc += r_x_weight * lambda_weight;
+					acc += key.coefficient * r_x_weight * lambda_weight;
 				}
 				acc
 			}));
@@ -157,15 +161,18 @@ fn eval_operand<F: Field, P: PackedField<Scalar = F>>(
 	public: &[F],
 	precommit_packed: &FieldSlice<P>,
 	private_packed: &FieldSlice<P>,
-	operand: &Operand<WitnessIndex>,
+	operand: &Operand<F, WitnessIndex>,
 ) -> F {
 	operand
-		.wires()
+		.terms()
 		.iter()
-		.map(|idx| match idx.segment {
-			WitnessSegment::Public => public[idx.index as usize],
-			WitnessSegment::Precommit => precommit_packed.get(idx.index as usize),
-			WitnessSegment::Private => private_packed.get(idx.index as usize),
+		.map(|&(coefficient, idx)| {
+			let value = match idx.segment {
+				WitnessSegment::Public => public[idx.index as usize],
+				WitnessSegment::Precommit => precommit_packed.get(idx.index as usize),
+				WitnessSegment::Private => private_packed.get(idx.index as usize),
+			};
+			coefficient * value
 		})
 		.sum()
 }
@@ -178,18 +185,18 @@ fn eval_operand<F: Field, P: PackedField<Scalar = F>>(
 #[tracing::instrument(skip_all, level = "debug")]
 pub fn build_mulcheck_witness<A: Allocator, F: Field, P: PackedField<Scalar = F>>(
 	alloc: &A,
-	mul_constraints: &[MulConstraint<WitnessIndex>],
+	mul_constraints: &[MulConstraint<F, WitnessIndex>],
 	public: &[F],
 	precommit_packed: FieldSlice<P>,
 	private_packed: FieldSlice<P>,
 ) -> MulCheckWitness<A, P> {
-	const fn get_a(c: &MulConstraint<WitnessIndex>) -> &Operand<WitnessIndex> {
+	const fn get_a<F: Field>(c: &MulConstraint<F, WitnessIndex>) -> &Operand<F, WitnessIndex> {
 		&c.a
 	}
-	const fn get_b(c: &MulConstraint<WitnessIndex>) -> &Operand<WitnessIndex> {
+	const fn get_b<F: Field>(c: &MulConstraint<F, WitnessIndex>) -> &Operand<F, WitnessIndex> {
 		&c.b
 	}
-	const fn get_c(c: &MulConstraint<WitnessIndex>) -> &Operand<WitnessIndex> {
+	const fn get_c<F: Field>(c: &MulConstraint<F, WitnessIndex>) -> &Operand<F, WitnessIndex> {
 		&c.c
 	}
 
@@ -214,9 +221,9 @@ pub fn build_mulcheck_witness<A: Allocator, F: Field, P: PackedField<Scalar = F>
 		.into_par_iter()
 		.for_each(|(constraints_chunk, a_i, b_i, c_i)| {
 			for (dst, get_operand) in [
-				(a_i, get_a as fn(&MulConstraint<WitnessIndex>) -> &Operand<WitnessIndex>),
-				(b_i, get_b as fn(&MulConstraint<WitnessIndex>) -> &Operand<WitnessIndex>),
-				(c_i, get_c as fn(&MulConstraint<WitnessIndex>) -> &Operand<WitnessIndex>),
+				(a_i, get_a::<F> as fn(&MulConstraint<F, WitnessIndex>) -> &Operand<F, WitnessIndex>),
+				(b_i, get_b::<F> as fn(&MulConstraint<F, WitnessIndex>) -> &Operand<F, WitnessIndex>),
+				(c_i, get_c::<F> as fn(&MulConstraint<F, WitnessIndex>) -> &Operand<F, WitnessIndex>),
 			] {
 				let val = P::from_iter(constraints_chunk.iter().map(|constraint| {
 					eval_operand(
@@ -258,18 +265,17 @@ mod tests {
 	};
 	use binius_spartan_verifier::wiring::evaluate_segment_wiring_mle;
 	use rand::prelude::*;
-	use smallvec::SmallVec;
 
 	use super::*;
 
 	/// Generate random MulConstraints for testing.
 	/// Each operand has 0-4 random wires.
-	fn generate_random_constraints(
+	fn generate_random_constraints<F: Field>(
 		rng: &mut StdRng,
 		n_constraints: usize,
 		public_size: usize,
 		private_size: usize,
-	) -> Vec<MulConstraint<WitnessIndex>> {
+	) -> Vec<MulConstraint<F, WitnessIndex>> {
 		(0..n_constraints)
 			.map(|_| {
 				let a = generate_random_operand(rng, public_size, private_size);
@@ -280,29 +286,39 @@ mod tests {
 			.collect()
 	}
 
-	fn generate_random_operand(
+	/// A random operand, with random coefficients rather than all-ones.
+	///
+	/// The equivalence tests below are what hold the prover's transposed wiring matrix and the
+	/// verifier's direct evaluation to the same answer. Built from `Operand::new` they would give
+	/// every wire coefficient one, and would agree no matter what either side did with a
+	/// coefficient — so the one invariant that scaled operands actually introduce would go
+	/// unchecked. `ONE` is drawn often enough that the unscaled case stays covered too.
+	fn generate_random_operand<F: Field + Random>(
 		rng: &mut StdRng,
 		public_size: usize,
 		private_size: usize,
-	) -> Operand<WitnessIndex> {
+	) -> Operand<F, WitnessIndex> {
 		let total = public_size + private_size;
 		let n_wires = rng.random_range(0..=4);
-		let wires: SmallVec<[WitnessIndex; 4]> = (0..n_wires)
-			.map(|_| {
-				let flat = rng.random_range(0..total);
-				if flat < public_size {
-					WitnessIndex::public(flat as u32)
-				} else {
-					WitnessIndex::private((flat - public_size) as u32)
-				}
-			})
-			.collect();
-		Operand::new(wires)
+		Operand::from_terms((0..n_wires).map(|_| {
+			let flat = rng.random_range(0..total);
+			let wire = if flat < public_size {
+				WitnessIndex::public(flat as u32)
+			} else {
+				WitnessIndex::private((flat - public_size) as u32)
+			};
+			let coefficient = if rng.random_bool(0.25) {
+				F::ONE
+			} else {
+				F::random(&mut *rng)
+			};
+			(coefficient, wire)
+		}))
 	}
 
 	/// Evaluate the wiring MLE using the transposed representation.
 	fn evaluate_wiring_mle_transposed<F: Field>(
-		transposed: &WiringTranspose,
+		transposed: &WiringTranspose<F>,
 		lambda: F,
 		r_x_tensor: &[F],
 		r_y_tensor: &[F],
@@ -313,7 +329,7 @@ mod tests {
 			let r_y_weight = r_y_tensor[idx];
 			for key in transposed.keys_for(idx) {
 				let r_x_weight = r_x_tensor[key.constraint_idx as usize];
-				acc[key.operand_idx as usize] += r_x_weight * r_y_weight;
+				acc[key.operand_idx as usize] += key.coefficient * r_x_weight * r_y_weight;
 			}
 		}
 

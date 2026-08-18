@@ -42,10 +42,9 @@ fn census(name: &str, cs: ConstraintSystem) {
 	let (mut touch_public, mut touch_precommit, mut touch_private) = (0usize, 0usize, 0usize);
 	for mc in outer.mul_constraints() {
 		let ops = [&mc.a, &mc.b, &mc.c];
-		let is_pad = ops.iter().all(|o| {
-			let w = o.wires();
-			w.len() == 1 && w[0] == one
-		});
+		let is_pad = ops
+			.iter()
+			.all(|o| o.len() == 1 && o.wires().next() == Some(one));
 		if is_pad {
 			n_pad += 1;
 			continue;

@@ -6,6 +6,21 @@ use binius_field::{Field, field::FieldOps, util::FieldFn};
 use binius_math::{multilinear::eq::eq_ind_partial_eval_scalars, univariate::evaluate_univariate};
 use binius_spartan_frontend::constraint_system::{MulConstraint, WitnessIndex, WitnessSegment};
 
+/// Applies a wiring coefficient, skipping the multiplication when it is one.
+///
+/// Almost every entry is one — an operand that is a plain sum of wires — and coefficients are fixed
+/// when the constraint system is built, so this branch is resolved at circuit-build time. That
+/// matters because a verifier recording this proof walks this function in circuit, where a
+/// multiplication is a constraint: without the fast path, giving operands coefficients would tax
+/// every circuit, including the ones that have no scaled term at all.
+fn weigh<F: FieldOps + From<F::Scalar>>(coefficient: F::Scalar, value: F) -> F {
+	if coefficient == <F::Scalar as Field>::ONE {
+		value
+	} else {
+		F::from(coefficient) * value
+	}
+}
+
 /// Returns a closure that evaluates the wiring transparent polynomial for a specific segment.
 ///
 /// The closure evaluates the wiring MLE at a challenge point drawn during the BaseFold opening.
@@ -13,8 +28,8 @@ use binius_spartan_frontend::constraint_system::{MulConstraint, WitnessIndex, Wi
 /// The multiplication constraints and the eq-indicator evaluation at `r_x` are shared via `Rc`.
 /// Sharing lets the closure own them and be `'static`.
 /// The opening is deferred, so the closure must outlive this call.
-pub fn eval_transparent<F: FieldOps + 'static>(
-	mul_constraints: Rc<[MulConstraint<WitnessIndex>]>,
+pub fn eval_transparent<F: FieldOps + From<F::Scalar> + 'static>(
+	mul_constraints: Rc<[MulConstraint<F::Scalar, WitnessIndex>]>,
 	segment: WitnessSegment,
 	r_x_tensor: Rc<[F]>,
 	lambda: F,
@@ -29,8 +44,8 @@ pub fn eval_transparent<F: FieldOps + 'static>(
 /// `r_x_tensor` is the eq-indicator partial evaluation at r_x, i.e.
 /// `eq_ind_partial_eval_scalars(r_x)`. Accepting it as a parameter avoids redundant
 /// computation when evaluating multiple segments with the same r_x.
-pub fn evaluate_segment_wiring_mle<F: FieldOps>(
-	mul_constraints: &[MulConstraint<WitnessIndex>],
+pub fn evaluate_segment_wiring_mle<F: FieldOps + From<F::Scalar>>(
+	mul_constraints: &[MulConstraint<F::Scalar, WitnessIndex>],
 	segment: WitnessSegment,
 	lambda: &F,
 	r_x_tensor: &[F],
@@ -42,14 +57,11 @@ pub fn evaluate_segment_wiring_mle<F: FieldOps>(
 	for (r_x_tensor_i, MulConstraint { a, b, c }) in iter::zip(r_x_tensor, mul_constraints) {
 		for (dst, operand) in iter::zip(&mut acc, [a, b, c]) {
 			let r_y_tensor_sum = operand
-				.wires()
+				.terms()
 				.iter()
-				.flat_map(|index| {
-					if index.segment == segment {
-						Some(r_y_tensor[index.index as usize].clone())
-					} else {
-						None
-					}
+				.filter(|(_, index)| index.segment == segment)
+				.map(|&(coefficient, index)| {
+					weigh(coefficient, r_y_tensor[index.index as usize].clone())
 				})
 				.sum::<F>();
 			*dst += r_x_tensor_i.clone() * r_y_tensor_sum;
@@ -62,8 +74,8 @@ pub fn evaluate_segment_wiring_mle<F: FieldOps>(
 /// Evaluates the public segment's contribution to the wiring MLE.
 ///
 /// `r_x_tensor` is the eq-indicator partial evaluation at r_x.
-pub fn evaluate_wiring_mle_public<F: FieldOps>(
-	mul_constraints: &[MulConstraint<WitnessIndex>],
+pub fn evaluate_wiring_mle_public<F: FieldOps + From<F::Scalar>>(
+	mul_constraints: &[MulConstraint<F::Scalar, WitnessIndex>],
 	public: &[F],
 	lambda: &F,
 	r_x_tensor: &[F],
@@ -72,14 +84,11 @@ pub fn evaluate_wiring_mle_public<F: FieldOps>(
 	for (r_x_tensor_i, MulConstraint { a, b, c }) in iter::zip(r_x_tensor, mul_constraints) {
 		for (dst, operand) in iter::zip(&mut acc, [a, b, c]) {
 			let public_sum = operand
-				.wires()
+				.terms()
 				.iter()
-				.flat_map(|index| {
-					if let WitnessSegment::Public = index.segment {
-						Some(public[index.index as usize].clone())
-					} else {
-						None
-					}
+				.filter(|(_, index)| matches!(index.segment, WitnessSegment::Public))
+				.map(|&(coefficient, index)| {
+					weigh(coefficient, public[index.index as usize].clone())
 				})
 				.sum::<F>();
 			*dst += r_x_tensor_i.clone() * public_sum;
@@ -95,17 +104,17 @@ pub fn evaluate_wiring_mle_public<F: FieldOps>(
 /// - a block of public scalars;
 /// - then the batching challenge `lambda`;
 /// - then the eq-indicator partial evaluation at `r_x`.
-pub struct PublicWiringEvalFn<'a> {
+pub struct PublicWiringEvalFn<'a, F> {
 	/// The multiplication constraints whose operands the evaluation sums over.
-	mul_constraints: &'a [MulConstraint<WitnessIndex>],
+	mul_constraints: &'a [MulConstraint<F, WitnessIndex>],
 	/// The length of the leading block of public scalars.
 	public_len: usize,
 }
 
-impl<'a> PublicWiringEvalFn<'a> {
+impl<'a, F> PublicWiringEvalFn<'a, F> {
 	/// Builds the function from the constraints and the count of leading public inputs.
 	pub const fn new(
-		mul_constraints: &'a [MulConstraint<WitnessIndex>],
+		mul_constraints: &'a [MulConstraint<F, WitnessIndex>],
 		public_len: usize,
 	) -> Self {
 		Self {
@@ -115,7 +124,7 @@ impl<'a> PublicWiringEvalFn<'a> {
 	}
 }
 
-impl<F: Field> FieldFn<F> for PublicWiringEvalFn<'_> {
+impl<F: Field> FieldFn<F> for PublicWiringEvalFn<'_, F> {
 	fn call<E: FieldOps<Scalar = F> + From<F>>(&self, inputs: &[E]) -> E {
 		// Split the flat input back into its three parts.
 		let public = &inputs[..self.public_len];

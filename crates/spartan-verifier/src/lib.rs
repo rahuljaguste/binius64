@@ -165,6 +165,10 @@ impl<F: Field> IOPVerifier<F> {
 	where
 		F: BinaryField,
 		Channel: IOPVerifierChannel<F>,
+		// Operand coefficients are plain field elements that the wiring evaluation lifts into the
+		// channel's element type. Every element type already carries this conversion; it becomes a
+		// stated bound only now that an operand can weight a wire by something other than one.
+		Channel::Elem: From<F>,
 	{
 		let cs = &self.constraint_system;
 

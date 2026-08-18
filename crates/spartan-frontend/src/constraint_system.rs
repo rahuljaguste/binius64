@@ -73,34 +73,37 @@ impl ConstraintWire {
 	}
 }
 
+/// A linear combination of wires: `sum_i coefficient_i * wire_i`.
+///
+/// Terms are kept sorted by wire, with repeated wires summed and zero coefficients dropped. That
+/// rule generalises the one this held before coefficients existed rather than replacing it: when
+/// every coefficient is `ONE` an operand is the sum of a set of distinct wires, and because
+/// `ONE + ONE == ZERO` in characteristic 2, a wire appearing twice still cancels exactly as it did.
+///
+/// Coefficients are what let a scaling by a compile-time constant be a linear constraint. Without
+/// them `k * w` has nowhere to live and has to become a multiplication constraint, which is most of
+/// what the ring-switch basis transpose used to spend (see
+/// `spartan-verifier/tests/transpose_cost_probe.rs`).
 #[derive(Debug, Clone)]
-pub struct Operand<W>(SmallVec<[W; 4]>);
+pub struct Operand<F, W>(SmallVec<[(F, W); 4]>);
 
-impl<W> Default for Operand<W> {
+impl<F, W> Default for Operand<F, W> {
 	fn default() -> Self {
 		Operand(SmallVec::new())
 	}
 }
 
-impl<W: Copy + Ord> Operand<W> {
-	pub fn new(mut term: SmallVec<[W; 4]>) -> Self {
-		term.sort_unstable();
+impl<F: Field, W: Copy + Ord> Operand<F, W> {
+	/// Every wire with coefficient one, which is what a plain sum of wires compiles to.
+	pub fn new(term: SmallVec<[W; 4]>) -> Self {
+		Self::from_terms(term.into_iter().map(|wire| (F::ONE, wire)))
+	}
 
-		let has_duplicate_wire = term.windows(2).any(|w| w[0] == w[1]);
-		let term = if has_duplicate_wire {
-			term.chunk_by(|a, b| a == b)
-				.flat_map(|group| {
-					// Group is a slice of wires that are all equal. We want to return an empty
-					// iterator if the group is even length and a singleton iterator otherwise.
-					let last_even_idx = group.len() / 2 * 2;
-					group[last_even_idx..].iter().copied()
-				})
-				.collect()
-		} else {
-			term
-		};
-
-		Self(term)
+	/// An arbitrary linear combination, normalised.
+	pub fn from_terms(terms: impl IntoIterator<Item = (F, W)>) -> Self {
+		let mut terms = terms.into_iter().collect::<SmallVec<[(F, W); 4]>>();
+		terms.sort_unstable_by_key(|&(_, wire)| wire);
+		Self(coalesce(terms))
 	}
 
 	pub fn len(&self) -> usize {
@@ -111,65 +114,112 @@ impl<W: Copy + Ord> Operand<W> {
 		self.0.is_empty()
 	}
 
-	pub fn wires(&self) -> &[W] {
+	/// The terms, sorted by wire, each with a non-zero coefficient.
+	pub fn terms(&self) -> &[(F, W)] {
 		&self.0
 	}
 
-	pub fn merge(&mut self, rhs: &Self) -> (Operand<W>, Operand<W>) {
-		// Classic merge algorithm for sorted vectors, but where duplicate items cancel out.
+	/// The wires this operand reads, sorted and without repeats.
+	pub fn wires(&self) -> impl ExactSizeIterator<Item = W> + '_ {
+		self.0.iter().map(|&(_, wire)| wire)
+	}
+
+	/// The coefficient this combination gives `wire`, if it reads it at all.
+	pub fn coefficient_of(&self, wire: W) -> Option<F> {
+		self.0
+			.binary_search_by_key(&wire, |&(_, w)| w)
+			.ok()
+			.map(|at| self.0[at].0)
+	}
+
+	/// This combination with every coefficient multiplied by `factor`.
+	///
+	/// Scaling by zero is the empty operand, which is why the normalisation drops zero terms rather
+	/// than keeping them: substituting a wire whose coefficient cancels must leave no trace of it,
+	/// or the use-site bookkeeping in the elimination pass goes stale.
+	pub fn scale(&self, factor: F) -> Self {
+		if factor == F::ZERO {
+			return Self::default();
+		}
+		Self(self.0.iter().map(|&(c, w)| (c * factor, w)).collect())
+	}
+
+	/// Adds `rhs` into this operand, reporting which wires it gained and which cancelled away.
+	///
+	/// The two returned operands carry wire identity only — the elimination pass uses them to keep
+	/// its per-wire use index in step — so their coefficients are not meaningful.
+	pub fn merge(&mut self, rhs: &Self) -> (Operand<F, W>, Operand<F, W>) {
+		// Both sides are already sorted by wire, so this is one linear walk rather than a
+		// concatenate-and-sort. The pass calls it once per use site of every eliminated wire, so the
+		// difference is not academic.
 		let lhs = mem::take(&mut self.0);
-		let dst = &mut self.0;
-
-		let mut lhs_iter = lhs.into_iter().peekable();
-		let mut rhs_iter = rhs.0.iter().copied().peekable();
-
+		let mut merged = SmallVec::<[(F, W); 4]>::with_capacity(lhs.len() + rhs.0.len());
 		let mut additions = Operand::default();
 		let mut removals = Operand::default();
 
+		let mut lhs = lhs.into_iter().peekable();
+		let mut rhs = rhs.0.iter().copied().peekable();
 		loop {
-			match (lhs_iter.peek(), rhs_iter.peek()) {
-				(Some(next_lhs), Some(next_rhs)) => {
-					match next_lhs.cmp(next_rhs) {
-						Ordering::Equal => {
-							// Advance both iterators, but don't push the wires because they cancel.
-							let wire = lhs_iter.next().expect("peek returned Some");
-							let _ = rhs_iter.next().expect("peek returned Some");
-
-							removals.0.push(wire);
-						}
-						Ordering::Less => dst.push(lhs_iter.next().expect("peek returned Some")),
-						Ordering::Greater => {
-							let wire = rhs_iter.next().expect("peek returned Some");
-							additions.0.push(wire);
-							dst.push(wire);
-						}
+			// Which side the next wire comes from, or both when they name the same one.
+			let take = match (lhs.peek(), rhs.peek()) {
+				(Some((_, l)), Some((_, r))) => l.cmp(r),
+				(Some(_), None) => Ordering::Less,
+				(None, Some(_)) => Ordering::Greater,
+				(None, None) => break,
+			};
+			match take {
+				Ordering::Less => merged.push(lhs.next().expect("peek returned Some")),
+				Ordering::Greater => {
+					let term = rhs.next().expect("peek returned Some");
+					additions.0.push(term);
+					merged.push(term);
+				}
+				Ordering::Equal => {
+					let (left, wire) = lhs.next().expect("peek returned Some");
+					let (right, _) = rhs.next().expect("peek returned Some");
+					let sum = left + right;
+					// A wire whose coefficients cancel leaves the operand entirely, which is the
+					// case the caller must hear about: its use of this site is gone.
+					if sum == F::ZERO {
+						removals.0.push((F::ONE, wire));
+					} else {
+						merged.push((sum, wire));
 					}
 				}
-				(Some(_), None) => dst.push(lhs_iter.next().expect("peek returned Some")),
-				(None, Some(_)) => {
-					let wire = rhs_iter.next().expect("peek returned Some");
-					additions.0.push(wire);
-					dst.push(wire);
-				}
-				(None, None) => break,
 			}
 		}
 
+		self.0 = merged;
 		(additions, removals)
 	}
 }
 
-impl<W> From<W> for Operand<W> {
+/// Sums repeated wires in a wire-sorted term list and drops the ones that cancel.
+fn coalesce<F: Field, W: Copy + Ord>(terms: SmallVec<[(F, W); 4]>) -> SmallVec<[(F, W); 4]> {
+	let mut out = SmallVec::<[(F, W); 4]>::new();
+	for (coefficient, wire) in terms {
+		match out.last_mut() {
+			Some((accumulated, seen)) if *seen == wire => *accumulated += coefficient,
+			_ => out.push((coefficient, wire)),
+		}
+		if out.last().is_some_and(|&(c, _)| c == F::ZERO) {
+			out.pop();
+		}
+	}
+	out
+}
+
+impl<F: Field, W> From<W> for Operand<F, W> {
 	fn from(value: W) -> Self {
-		Operand(smallvec![value])
+		Operand(smallvec![(F::ONE, value)])
 	}
 }
 
 #[derive(Debug, Clone)]
-pub struct MulConstraint<W> {
-	pub a: Operand<W>,
-	pub b: Operand<W>,
-	pub c: Operand<W>,
+pub struct MulConstraint<F, W> {
+	pub a: Operand<F, W>,
+	pub b: Operand<F, W>,
+	pub c: Operand<F, W>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -277,7 +327,7 @@ pub struct ConstraintSystem<F: Field> {
 	n_precommit: u32,
 	n_private: u32,
 	log_public: u32,
-	mul_constraints: Vec<MulConstraint<WitnessIndex>>,
+	mul_constraints: Vec<MulConstraint<F, WitnessIndex>>,
 	one_wire_index: u32,
 }
 
@@ -289,7 +339,7 @@ impl<F: Field> ConstraintSystem<F> {
 		n_precommit: u32,
 		n_private: u32,
 		log_public: u32,
-		mul_constraints: Vec<MulConstraint<WitnessIndex>>,
+		mul_constraints: Vec<MulConstraint<F, WitnessIndex>>,
 		one_wire_index: u32,
 	) -> Self {
 		Self {
@@ -327,7 +377,7 @@ impl<F: Field> ConstraintSystem<F> {
 		1 << self.log_public
 	}
 
-	pub fn mul_constraints(&self) -> &[MulConstraint<WitnessIndex>] {
+	pub fn mul_constraints(&self) -> &[MulConstraint<F, WitnessIndex>] {
 		&self.mul_constraints
 	}
 
@@ -340,8 +390,12 @@ impl<F: Field> ConstraintSystem<F> {
 
 	/// Validate that a witness satisfies all multiplication constraints.
 	pub fn validate(&self, witness: &Witness<F>) {
-		let operand_val = |operand: &Operand<WitnessIndex>| {
-			operand.wires().iter().map(|&idx| witness[idx]).sum::<F>()
+		let operand_val = |operand: &Operand<F, WitnessIndex>| {
+			operand
+				.terms()
+				.iter()
+				.map(|&(coefficient, idx)| coefficient * witness[idx])
+				.sum::<F>()
 		};
 
 		for MulConstraint { a, b, c } in &self.mul_constraints {
@@ -519,6 +573,7 @@ impl<F: Field> WitnessLayout<F> {
 
 #[cfg(test)]
 mod tests {
+	use binius_field::BinaryField128bGhash as F;
 	use smallvec::smallvec;
 
 	use super::*;
@@ -549,10 +604,10 @@ mod tests {
 		// Counts: w[0]=1, w[1]=2, w[2]=3, w[3]=4
 		// After mod 2: w[0]=1, w[1]=0, w[2]=1, w[3]=0
 		let input = smallvec![w[0], w[2], w[2], w[3], w[3], w[1], w[2], w[1], w[3], w[3]];
-		let operand = Operand::new(input);
+		let operand = Operand::<F, _>::new(input);
 
 		// Expected result: w[0], w[2] (sorted)
-		assert_eq!(operand.wires(), &[w[0], w[2]]);
+		assert_eq!(operand.wires().collect::<Vec<_>>(), [w[0], w[2]]);
 	}
 
 	#[test]
@@ -579,10 +634,10 @@ mod tests {
 
 		// Input sequence: w[2], w[3], w[0], w[1]
 		let input = smallvec![w[2], w[3], w[0], w[1]];
-		let operand = Operand::new(input);
+		let operand = Operand::<F, _>::new(input);
 
 		// Expected result: w[0], w[1], w[2], w[3] (sorted by WireKind then ID)
-		assert_eq!(operand.wires(), &[w[0], w[1], w[2], w[3]]);
+		assert_eq!(operand.wires().collect::<Vec<_>>(), [w[0], w[1], w[2], w[3]]);
 	}
 
 	#[test]
@@ -608,59 +663,59 @@ mod tests {
 		];
 
 		// Test case 1: merge([w[0]], [])
-		let mut lhs = Operand(smallvec![w[0]]);
-		let rhs = Operand(smallvec![]);
+		let mut lhs = Operand::<F, _>::new(smallvec![w[0]]);
+		let rhs = Operand::<F, _>::new(smallvec![]);
 		let (additions, removals) = lhs.merge(&rhs);
-		assert_eq!(lhs.wires(), &[w[0]]);
-		assert_eq!(additions.wires(), &[]);
-		assert_eq!(removals.wires(), &[]);
+		assert_eq!(lhs.wires().collect::<Vec<_>>(), [w[0]]);
+		assert_eq!(additions.wires().collect::<Vec<_>>(), [] as [ConstraintWire; 0]);
+		assert_eq!(removals.wires().collect::<Vec<_>>(), [] as [ConstraintWire; 0]);
 
 		// Test case 2: merge([], [w[0]])
-		let mut lhs = Operand(smallvec![]);
-		let rhs = Operand(smallvec![w[0]]);
+		let mut lhs = Operand::<F, _>::new(smallvec![]);
+		let rhs = Operand::<F, _>::new(smallvec![w[0]]);
 		let (additions, removals) = lhs.merge(&rhs);
-		assert_eq!(lhs.wires(), &[w[0]]);
-		assert_eq!(additions.wires(), &[w[0]]);
-		assert_eq!(removals.wires(), &[]);
+		assert_eq!(lhs.wires().collect::<Vec<_>>(), [w[0]]);
+		assert_eq!(additions.wires().collect::<Vec<_>>(), [w[0]]);
+		assert_eq!(removals.wires().collect::<Vec<_>>(), [] as [ConstraintWire; 0]);
 
 		// Test case 3: merge([w[0]], [w[0]])
-		let mut lhs = Operand(smallvec![w[0]]);
-		let rhs = Operand(smallvec![w[0]]);
+		let mut lhs = Operand::<F, _>::new(smallvec![w[0]]);
+		let rhs = Operand::<F, _>::new(smallvec![w[0]]);
 		let (additions, removals) = lhs.merge(&rhs);
-		assert_eq!(lhs.wires(), &[]);
-		assert_eq!(additions.wires(), &[]);
-		assert_eq!(removals.wires(), &[w[0]]);
+		assert_eq!(lhs.wires().collect::<Vec<_>>(), [] as [ConstraintWire; 0]);
+		assert_eq!(additions.wires().collect::<Vec<_>>(), [] as [ConstraintWire; 0]);
+		assert_eq!(removals.wires().collect::<Vec<_>>(), [w[0]]);
 
 		// Test case 4: merge([w[0]], [w[1]])
-		let mut lhs = Operand(smallvec![w[0]]);
-		let rhs = Operand(smallvec![w[1]]);
+		let mut lhs = Operand::<F, _>::new(smallvec![w[0]]);
+		let rhs = Operand::<F, _>::new(smallvec![w[1]]);
 		let (additions, removals) = lhs.merge(&rhs);
-		assert_eq!(lhs.wires(), &[w[0], w[1]]);
-		assert_eq!(additions.wires(), &[w[1]]);
-		assert_eq!(removals.wires(), &[]);
+		assert_eq!(lhs.wires().collect::<Vec<_>>(), [w[0], w[1]]);
+		assert_eq!(additions.wires().collect::<Vec<_>>(), [w[1]]);
+		assert_eq!(removals.wires().collect::<Vec<_>>(), [] as [ConstraintWire; 0]);
 
 		// Test case 5: merge([w[0]], [w[0], w[1]])
-		let mut lhs = Operand(smallvec![w[0]]);
-		let rhs = Operand(smallvec![w[0], w[1]]);
+		let mut lhs = Operand::<F, _>::new(smallvec![w[0]]);
+		let rhs = Operand::<F, _>::new(smallvec![w[0], w[1]]);
 		let (additions, removals) = lhs.merge(&rhs);
-		assert_eq!(lhs.wires(), &[w[1]]);
-		assert_eq!(additions.wires(), &[w[1]]);
-		assert_eq!(removals.wires(), &[w[0]]);
+		assert_eq!(lhs.wires().collect::<Vec<_>>(), [w[1]]);
+		assert_eq!(additions.wires().collect::<Vec<_>>(), [w[1]]);
+		assert_eq!(removals.wires().collect::<Vec<_>>(), [w[0]]);
 
 		// Test case 6: merge([w[0], w[2]], [w[1], w[3]])
-		let mut lhs = Operand(smallvec![w[0], w[2]]);
-		let rhs = Operand(smallvec![w[1], w[3]]);
+		let mut lhs = Operand::<F, _>::new(smallvec![w[0], w[2]]);
+		let rhs = Operand::<F, _>::new(smallvec![w[1], w[3]]);
 		let (additions, removals) = lhs.merge(&rhs);
-		assert_eq!(lhs.wires(), &[w[0], w[1], w[2], w[3]]);
-		assert_eq!(additions.wires(), &[w[1], w[3]]);
-		assert_eq!(removals.wires(), &[]);
+		assert_eq!(lhs.wires().collect::<Vec<_>>(), [w[0], w[1], w[2], w[3]]);
+		assert_eq!(additions.wires().collect::<Vec<_>>(), [w[1], w[3]]);
+		assert_eq!(removals.wires().collect::<Vec<_>>(), [] as [ConstraintWire; 0]);
 
 		// Test case 7: merge([w[0], w[2]], [w[0], w[1], w[2], w[3]])
-		let mut lhs = Operand(smallvec![w[0], w[2]]);
-		let rhs = Operand(smallvec![w[0], w[1], w[2], w[3]]);
+		let mut lhs = Operand::<F, _>::new(smallvec![w[0], w[2]]);
+		let rhs = Operand::<F, _>::new(smallvec![w[0], w[1], w[2], w[3]]);
 		let (additions, removals) = lhs.merge(&rhs);
-		assert_eq!(lhs.wires(), &[w[1], w[3]]);
-		assert_eq!(additions.wires(), &[w[1], w[3]]);
-		assert_eq!(removals.wires(), &[w[0], w[2]]);
+		assert_eq!(lhs.wires().collect::<Vec<_>>(), [w[1], w[3]]);
+		assert_eq!(additions.wires().collect::<Vec<_>>(), [w[1], w[3]]);
+		assert_eq!(removals.wires().collect::<Vec<_>>(), [w[0], w[2]]);
 	}
 }

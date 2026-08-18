@@ -78,8 +78,8 @@ type ProverNTT<F> = NeighborsLastMultiThread<GaoMateerPreExpanded<F>>;
 #[derive(Debug)]
 pub struct IOPProver<F: Field> {
 	constraint_system: ConstraintSystemPadded<F>,
-	precommit_wiring_transpose: WiringTranspose,
-	private_wiring_transpose: WiringTranspose,
+	precommit_wiring_transpose: WiringTranspose<F>,
+	private_wiring_transpose: WiringTranspose<F>,
 }
 
 /// Struct for proving instances of a particular constraint system.
@@ -426,7 +426,7 @@ where
 }
 
 fn prove_mulcheck<F, P, Channel, A>(
-	mul_constraints: &[MulConstraint<WitnessIndex>],
+	mul_constraints: &[MulConstraint<F, WitnessIndex>],
 	public: &[F],
 	precommit_packed: FieldSlice<P>,
 	private_packed: FieldSlice<P>,

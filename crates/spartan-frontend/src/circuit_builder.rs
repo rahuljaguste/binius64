@@ -5,7 +5,7 @@ use std::{array, backtrace::Backtrace, collections::HashMap, mem, ops::Deref, sy
 
 use binius_field::Field;
 use bytemuck::zeroed_vec;
-use smallvec::{SmallVec, smallvec};
+use smallvec::smallvec;
 
 use crate::constraint_system::{
 	ConstraintSystem, ConstraintWire, MulConstraint, Operand, WireKind, Witness, WitnessIndex,
@@ -38,6 +38,21 @@ pub trait CircuitBuilder {
 	}
 
 	fn mul(&mut self, lhs: Self::Wire, rhs: Self::Wire) -> Self::Wire;
+
+	/// `sum_i coefficient_i * wire_i`, as one linear constraint rather than a chain of
+	/// multiplications.
+	///
+	/// Scaling a wire by a compile-time constant is linear, but `mul` cannot see that: it folds to a
+	/// free derived wire only when *both* sides are public, and a constant times a private wire is
+	/// not. Every such product therefore became a multiplication constraint. Expressing the whole
+	/// combination at once lets the coefficients ride in the operand, where they cost nothing.
+	///
+	/// Every implementation must allocate exactly one wire, and make it derived on exactly the same
+	/// condition as [`add`](Self::add) and [`mul`](Self::mul) do — all inputs public. The witness
+	/// builders walk the same call sequence as the constraint builder and match wires up by
+	/// allocation order, so an implementation that allocated a different number would silently
+	/// misalign the layout rather than fail.
+	fn linear_combination(&mut self, terms: &[(Self::Field, Self::Wire)]) -> Self::Wire;
 
 	fn hint<H: Fn([Self::Field; IN]) -> [Self::Field; OUT], const IN: usize, const OUT: usize>(
 		&mut self,
@@ -108,8 +123,8 @@ pub struct ConstraintSystemIR<F: Field> {
 	pub(crate) precommit_alloc: WireAllocator,
 	pub(crate) private_alloc: WireAllocator,
 	pub(crate) constants: HashMap<F, u32>,
-	pub(crate) zero_constraints: Vec<Operand<ConstraintWire>>,
-	pub(crate) mul_constraints: Vec<MulConstraint<ConstraintWire>>,
+	pub(crate) zero_constraints: Vec<Operand<F, ConstraintWire>>,
+	pub(crate) mul_constraints: Vec<MulConstraint<F, ConstraintWire>>,
 	/// Tracks the status of private wires (Unknown, Pinned, or Pruned).
 	/// Index corresponds to private wire ID. Initially all wires are Unknown.
 	pub(crate) private_wires_status: Vec<WireStatus>,
@@ -187,14 +202,18 @@ impl<F: Field> ConstraintSystemIR<F> {
 		);
 
 		// Map all ConstraintWire to WitnessIndex, filtering out zero constant wires.
-		let map_operand = |operand: &Operand<ConstraintWire>| -> Operand<WitnessIndex> {
-			let indices: SmallVec<[WitnessIndex; 4]> = operand
-				.wires()
-				.iter()
-				.filter(|wire| !(wire.kind == WireKind::Constant && zero_const_id == Some(wire.id)))
-				.filter_map(|wire| layout.get(wire))
-				.collect();
-			Operand::new(indices)
+		let map_operand = |operand: &Operand<F, ConstraintWire>| -> Operand<F, WitnessIndex> {
+			Operand::from_terms(
+				operand
+					.terms()
+					.iter()
+					.filter(|(_, wire)| {
+						!(wire.kind == WireKind::Constant && zero_const_id == Some(wire.id))
+					})
+					.filter_map(|&(coefficient, wire)| {
+						layout.get(&wire).map(|index| (coefficient, index))
+					}),
+			)
 		};
 
 		let mul_constraints = self
@@ -330,6 +349,21 @@ impl<F: Field> CircuitBuilder for ConstraintBuilder<F> {
 			b: rhs.into(),
 			c: out.into(),
 		});
+		out
+	}
+
+	fn linear_combination(&mut self, terms: &[(F, Self::Wire)]) -> Self::Wire {
+		// Same rule as `add` and `mul`: a combination of public-derivable wires is itself
+		// public-derivable, so the verifier recomputes it and no constraint is emitted.
+		if terms.iter().all(|(_, wire)| wire.kind.is_public()) {
+			return self.ir.derived_alloc.alloc();
+		}
+		let out = self.ir.private_alloc.alloc();
+		self.ir.private_wires_status.push(WireStatus::Unknown);
+		// `out` closes the combination: in characteristic 2, `sum + out == 0` is `out == sum`.
+		self.ir
+			.zero_constraints
+			.push(Operand::from_terms(terms.iter().copied().chain([(F::ONE, out)])));
 		out
 	}
 
@@ -531,6 +565,15 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 		self.alloc_op_value(all_derivable, lhs.val() * rhs.val())
 	}
 
+	fn linear_combination(&mut self, terms: &[(F, Self::Wire)]) -> Self::Wire {
+		let all_derivable = terms.iter().all(|(_, wire)| wire.is_public());
+		let value = terms
+			.iter()
+			.map(|&(coefficient, wire)| coefficient * wire.val())
+			.sum();
+		self.alloc_op_value(all_derivable, value)
+	}
+
 	fn hint<H: Fn([F; IN]) -> [F; OUT], const IN: usize, const OUT: usize>(
 		&mut self,
 		inputs: [Self::Wire; IN],
@@ -684,6 +727,21 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 			}
 			_ => PublicWire(None),
 		}
+	}
+
+	fn linear_combination(&mut self, terms: &[(F, Self::Wire)]) -> Self::Wire {
+		let mut value = F::ZERO;
+		for &(coefficient, wire) in terms {
+			// One unknown wire makes the whole combination private, which is the case where the
+			// constraint builder allocated a private wire and emitted a constraint rather than a
+			// derived one -- so nothing is allocated here either.
+			let Some(known) = wire.0 else {
+				return PublicWire(None);
+			};
+			value += coefficient * known;
+		}
+		let wire = self.derived_alloc.alloc();
+		self.write_public(wire, value)
 	}
 
 	fn hint<H: Fn([F; IN]) -> [F; OUT], const IN: usize, const OUT: usize>(
@@ -997,7 +1055,7 @@ mod tests {
 		let references_e = cs.mul_constraints().iter().any(|c| {
 			[&c.a, &c.b, &c.c]
 				.iter()
-				.any(|operand| operand.wires().contains(&e_index))
+				.any(|operand| operand.wires().any(|wire| wire == e_index))
 		});
 		assert!(references_e, "derived wire's public index should appear in a mul constraint");
 

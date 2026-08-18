@@ -20,7 +20,7 @@ pub struct ConstraintSystemPadded<F: Field> {
 	log_precommit: u32,
 	log_private: u32,
 	blinding_info: BlindingInfo,
-	mul_constraints: Vec<MulConstraint<WitnessIndex>>,
+	mul_constraints: Vec<MulConstraint<F, WitnessIndex>>,
 	/// Mask buffer dimensions (m_n, m_d) for the ZK mulcheck mask polynomial.
 	mask_dims: (usize, usize),
 }
@@ -37,8 +37,8 @@ impl<F: Field> ConstraintSystemPadded<F> {
 		let mut mul_constraints = cs.mul_constraints().to_vec();
 
 		/// Adds dummy blinding constraints for a segment and returns its padded log-size.
-		fn add_blinding_constraints(
-			mul_constraints: &mut Vec<MulConstraint<WitnessIndex>>,
+		fn add_blinding_constraints<F: Field>(
+			mul_constraints: &mut Vec<MulConstraint<F, WitnessIndex>>,
 			make_index: fn(u32) -> WitnessIndex,
 			n_circuit_wires: usize,
 			n_dummy_wires: usize,
@@ -152,7 +152,7 @@ impl<F: Field> ConstraintSystemPadded<F> {
 		&self.blinding_info
 	}
 
-	pub fn mul_constraints(&self) -> &[MulConstraint<WitnessIndex>] {
+	pub fn mul_constraints(&self) -> &[MulConstraint<F, WitnessIndex>] {
 		&self.mul_constraints
 	}
 
@@ -165,8 +165,12 @@ impl<F: Field> ConstraintSystemPadded<F> {
 		assert_eq!(witness.public().len(), 1 << self.log_public() as usize);
 		assert_eq!(witness.private().len(), self.private_size());
 
-		let operand_val = |operand: &Operand<WitnessIndex>| {
-			operand.wires().iter().map(|&idx| witness[idx]).sum::<F>()
+		let operand_val = |operand: &Operand<F, WitnessIndex>| {
+			operand
+				.terms()
+				.iter()
+				.map(|&(coefficient, idx)| coefficient * witness[idx])
+				.sum::<F>()
 		};
 
 		for MulConstraint { a, b, c } in &self.mul_constraints {

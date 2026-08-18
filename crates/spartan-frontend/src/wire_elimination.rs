@@ -127,7 +127,7 @@ impl<F: Field> WireEliminationPass<F> {
 
 		let (idx, n_uses) = (0..operand.len())
 			.filter_map(|idx| {
-				let wire = operand.wires()[idx];
+				let wire = operand.terms()[idx].1;
 				if matches!(wire.kind, WireKind::Private)
 					&& matches!(self.ir.private_wires_status[wire.id as usize], WireStatus::Unknown)
 				{
@@ -171,7 +171,8 @@ impl<F: Field> WireEliminationPass<F> {
 		}
 
 		// Prune the wire and get its remaining uses.
-		let wire_idx = operand.wires()[idx].id as usize;
+		let (pivot_coefficient, pivot_wire) = operand.terms()[idx];
+		let wire_idx = pivot_wire.id as usize;
 		assert!(
 			matches!(self.ir.private_wires_status[wire_idx], WireStatus::Unknown),
 			"precondition: the referenced wire in the constraint must be prunable"
@@ -193,7 +194,22 @@ impl<F: Field> WireEliminationPass<F> {
 				}
 			};
 
-			let (additions, removals) = dst_operand.merge(&operand);
+			// The zero constraint says `operand == 0`, so adding any multiple of it to a use site
+			// leaves that site's meaning alone. Choosing the multiple that cancels the pivot is what
+			// makes it a substitution: with the pivot at `d` here and `c` in the constraint, adding
+			// `(d / c) * operand` sends its coefficient to `d + d == 0` in characteristic 2.
+			//
+			// When every coefficient is one this is `d / c == 1` and the merge is the unscaled one
+			// this pass did before coefficients existed. It is only for scaled terms that the factor
+			// is doing anything -- but without it the pivot survives the merge with coefficient
+			// `d + c` while being marked pruned, which silently drops it from the system.
+			let substitution = match dst_operand.coefficient_of(pivot_wire) {
+				Some(d) => operand.scale(d * pivot_coefficient.invert_or_zero()),
+				// The pivot is not read here. The use index is rebuilt as operands change, so a
+				// stale entry is possible; adding a multiple of zero is the correct no-op.
+				None => continue,
+			};
+			let (additions, removals) = dst_operand.merge(&substitution);
 			for wire in additions.wires() {
 				if matches!(wire.kind, WireKind::Private)
 					&& matches!(self.ir.private_wires_status[wire.id as usize], WireStatus::Unknown)
