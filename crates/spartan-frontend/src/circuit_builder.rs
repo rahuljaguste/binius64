@@ -84,6 +84,11 @@ impl WireAllocator {
 		WireAllocator { n_wires: 0, kind }
 	}
 
+	/// How many wires this allocator has handed out.
+	pub const fn n_wires(&self) -> u32 {
+		self.n_wires
+	}
+
 	pub const fn alloc(&mut self) -> ConstraintWire {
 		let wire = ConstraintWire {
 			kind: self.kind,
@@ -293,6 +298,21 @@ impl<F: Field> ConstraintBuilder<F> {
 	/// constraints into mul constraints.
 	pub fn probe_counts(&self) -> (usize, usize) {
 		(self.ir.mul_constraints.len(), self.ir.zero_constraints.len())
+	}
+
+	/// The wires allocated so far, by segment: (derived, private, precommit, inout).
+	///
+	/// Companion to [`Self::probe_counts`], for the same reason. Derived wires are what the public
+	/// segment is mostly made of, and the public segment is what the outer constraint system's size
+	/// tracks, so attributing them to the verifier phase that allocated them is the only way to know
+	/// which phase to attack.
+	pub const fn probe_wire_counts(&self) -> (usize, usize, usize, usize) {
+		(
+			self.ir.derived_alloc.n_wires as usize,
+			self.ir.private_alloc.n_wires as usize,
+			self.ir.precommit_alloc.n_wires as usize,
+			self.ir.public_alloc.n_wires as usize,
+		)
 	}
 }
 
