@@ -654,6 +654,19 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	assert!(discharge_collapsed_all(&groups, &[], n_statements).is_err());
 
 	// --- corrupting any one CHILD's claim leaves the circuit unsatisfiable ---
+	//
+	// What this establishes, and what it does not. It flips a claim wire while reusing the honest
+	// batch proof, and that wire is also absorbed before the batching challenge — so the in-circuit
+	// challenger diverges from the proof's and the circuit fails. Measured: deleting the claim-sum
+	// gate entirely (`delegated_batch.rs`'s `assert_zero(batched_value - sums)`) leaves this test
+	// GREEN. So it pins that a corrupted child claim is rejected, which is worth pinning, but it
+	// does not pin WHY, and in particular it does not defend the gate.
+	//
+	// Two tests do defend it, both by corrupting past the Fiat-Shamir divergence:
+	// `a_batched_discharge_accepts_honest_claims_and_rejects_any_corrupt_one` regenerates a
+	// dishonest proof for the corrupted set, and `two_level_chain.rs` fails under the same
+	// gate-deletion. Both flip when the gate goes, so the coverage exists — it is just not here.
+	//
 	// The children's claim values are the first `public_value` wires (two per claim, low half
 	// first); the batch section's collapsed value comes after them.
 	let claim_value_wires: Vec<_> = recorded
