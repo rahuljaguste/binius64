@@ -203,12 +203,23 @@ impl<F: Field> WireEliminationPass<F> {
 			// this pass did before coefficients existed. It is only for scaled terms that the factor
 			// is doing anything -- but without it the pivot survives the merge with coefficient
 			// `d + c` while being marked pruned, which silently drops it from the system.
-			let substitution = match dst_operand.coefficient_of(pivot_wire) {
-				Some(d) => operand.scale(d * pivot_coefficient.invert_or_zero()),
-				// The pivot is not read here. The use index is rebuilt as operands change, so a
-				// stale entry is possible; adding a multiple of zero is the correct no-op.
-				None => continue,
-			};
+			// The pivot's coefficient cannot be zero: every operand constructor normalises and
+			// zero terms are dropped, so a term that is present has a non-zero coefficient. Stated
+			// here because the inverse below is `invert_or_zero`, which would turn a broken
+			// invariant into a silent no-op substitution -- the pivot would then be marked pruned
+			// while still referenced, and `finalize`'s index mapping would quietly drop it.
+			debug_assert!(
+				pivot_coefficient != F::ZERO,
+				"a term with a zero coefficient should have been normalised away"
+			);
+			let d = dst_operand.coefficient_of(pivot_wire).unwrap_or_else(|| {
+				// Not "possible but harmless": the use index is exact. It is seeded from operand
+				// membership, and `merge` reports precisely the wires each site gained and lost, so
+				// a site listed as using the pivot reads it. An earlier version treated this as a
+				// tolerable no-op, which would have masked a broken index rather than surfacing it.
+				unreachable!("the use index says this site reads the pivot, so it must be present")
+			});
+			let substitution = operand.scale(d * pivot_coefficient.invert_or_zero());
 			let (additions, removals) = dst_operand.merge(&substitution);
 			for wire in additions.wires() {
 				if matches!(wire.kind, WireKind::Private)

@@ -8,11 +8,18 @@ use binius_spartan_frontend::constraint_system::{MulConstraint, WitnessIndex, Wi
 
 /// Applies a wiring coefficient, skipping the multiplication when it is one.
 ///
-/// Almost every entry is one — an operand that is a plain sum of wires — and coefficients are fixed
-/// when the constraint system is built, so this branch is resolved at circuit-build time. That
-/// matters because a verifier recording this proof walks this function in circuit, where a
-/// multiplication is a constraint: without the fast path, giving operands coefficients would tax
-/// every circuit, including the ones that have no scaled term at all.
+/// Value-neutral today: multiplying by one is the identity, and removing the branch changes no
+/// result and flips no test. It is here for the case where a verifier is recorded in a circuit and
+/// walks this function symbolically, since `CircuitElem`'s multiplication shortcuts a constant zero
+/// but not a constant one, so an unconditional multiply would emit a constraint per wiring term —
+/// taxing every circuit, including those with no scaled term at all. The branch is on a coefficient
+/// the constraint system fixes, so it resolves at build time and cannot make a recording and its
+/// replay diverge.
+///
+/// That recorded walk does not exist yet: the ZK wrapper attests transparent evaluations out of
+/// circuit rather than walking them. So this is a guard for a path still to come, not a measured
+/// saving — and if that path lands it should arrive with a test that pins the branch, which nothing
+/// does now.
 fn weigh<F: FieldOps + From<F::Scalar>>(coefficient: F::Scalar, value: F) -> F {
 	if coefficient == <F::Scalar as Field>::ONE {
 		value
