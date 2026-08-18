@@ -63,6 +63,12 @@ pub struct SymbolicInstanceGenerator {
 	derived_alloc: WireAllocator,
 	/// The public vector under construction. Slots nobody writes stay zero, as they do natively.
 	public: Vec<SymbolicElem>,
+	/// Which slots have been written, so a drift is caught here rather than as an unsatisfiable
+	/// circuit. A slot left unwritten means this allocated fewer wires of some kind than the
+	/// constraint builder did, and every wire past that point landed in its neighbour's slot.
+	/// Tracked rather than inferred from the value: a legitimately-written zero is
+	/// indistinguishable from an untouched slot.
+	written: Vec<bool>,
 	layout: Arc<WitnessLayout<B128>>,
 }
 
@@ -70,13 +76,20 @@ impl SymbolicInstanceGenerator {
 	/// Starts a public vector for `layout`, recording into the circuit `shared` builds.
 	pub fn new(shared: Rc<Shared>, layout: Arc<WitnessLayout<B128>>) -> Self {
 		let mut public = vec![SymbolicElem::Constant(B128::ZERO); layout.public_size()];
-		for (slot, &constant) in public.iter_mut().zip(layout.constants()) {
+		let mut written = vec![false; layout.public_size()];
+		for ((slot, seen), &constant) in public
+			.iter_mut()
+			.zip(written.iter_mut())
+			.zip(layout.constants())
+		{
 			*slot = SymbolicElem::Constant(constant);
+			*seen = true;
 		}
 		Self {
 			recorder: SpartanRecorder::new(shared),
 			derived_alloc: WireAllocator::new(WireKind::Derived),
 			public,
+			written,
 			layout,
 		}
 	}
@@ -102,6 +115,7 @@ impl SymbolicInstanceGenerator {
 		if let Some(index) = self.layout.get(&wire) {
 			debug_assert_eq!(index.segment, WitnessSegment::Public);
 			self.public[index.index as usize] = self.recorder.elem(handle).clone();
+			self.written[index.index as usize] = true;
 		}
 		Some(handle)
 	}
@@ -125,12 +139,32 @@ impl SymbolicInstanceGenerator {
 		&self.public
 	}
 
+	/// The circuit being recorded into.
+	pub fn shared(&self) -> Rc<Shared> {
+		self.recorder.shared()
+	}
+
 	/// How many derived wires have been allocated so far.
 	///
 	/// The counterpart of `InstanceGenerator::n_derived`, so the two can be compared operation by
 	/// operation rather than only at the end.
 	pub const fn n_derived(&self) -> u32 {
 		self.derived_alloc.n_wires()
+	}
+
+	/// Slots the layout gave a wire that nothing has written, excluding the padding.
+	///
+	/// Zero once the inner verification has run to the end, and the cheapest statement of the
+	/// property the whole record/replay arrangement rests on: this allocated the same wires, in the
+	/// same order, as the constraint builder that produced `layout`. Non-zero means it did not, and
+	/// says how far short it fell. The tail of the public vector past `n_constants + n_inout +
+	/// n_derived` is padding no wire claims, so it is not counted.
+	pub fn n_unwritten_public_slots(&self) -> usize {
+		let claimed = self.layout.n_constants() + self.layout.n_inout() + self.layout.n_derived();
+		self.written[..claimed]
+			.iter()
+			.filter(|seen| !**seen)
+			.count()
 	}
 
 	/// The recorder underneath, for a caller that needs to emit gates outside the public segment.
@@ -235,9 +269,9 @@ mod tests {
 
 	/// One operation sequence, run against whichever builder is handed in.
 	///
-	/// Mixes the cases the allocation discipline turns on: values reached from public inputs, values
-	/// reached from a private one, constants, an assertion, and a hint over each. Returns the public
-	/// segment's shape as this builder saw it.
+	/// Mixes the cases the allocation discipline turns on: values reached from public inputs,
+	/// values reached from a private one, constants, an assertion, and a hint over each. Returns
+	/// the public segment's shape as this builder saw it.
 	fn scenario<B: CircuitBuilder<Field = B128>>(
 		b: &mut B,
 		public_in: B::Wire,

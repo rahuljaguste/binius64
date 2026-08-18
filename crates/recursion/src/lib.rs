@@ -47,10 +47,11 @@ mod channel;
 mod filler;
 mod hints;
 pub mod merkle;
-mod shared;
+pub mod shared;
 pub mod spartan_recorder;
 pub mod symbolic;
 pub mod symbolic_instance;
+pub mod zk_wrapped_builder;
 
 pub use channel::{
 	AggregationRecorder, Binius64BuilderChannel, Commitment, DelegatedClaimWires,
