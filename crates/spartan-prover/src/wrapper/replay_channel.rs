@@ -11,16 +11,17 @@ use std::{
 };
 
 use binius_core::word::Word;
-use binius_field::{BinaryField, Field, util::FieldFn};
+use binius_field::{BinaryField, BinaryField1b, ExtensionField, Field, util::FieldFn};
 use binius_iop::channel::{IOPVerifierChannel, OracleSpec, TransparentEvalFn};
-use binius_ip::channel::{
-	IPVerifierChannel, WordIPVerifierChannel, pack_words_concrete, select_word, subset_sum_word,
-};
+use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, subset_sum_word};
 use binius_spartan_frontend::{
 	circuit_builder::{CircuitBuilder, WireAllocator, WitnessError, WitnessGenerator},
 	constraint_system::{WireKind, Witness, WitnessLayout},
 };
-use binius_spartan_verifier::wrapper::circuit_elem::CircuitElem;
+use binius_spartan_verifier::wrapper::{
+	circuit_elem::CircuitElem,
+	word::{WrapperWord, statement_word_value},
+};
 
 /// A channel that replays recorded interaction values through a [`WitnessGenerator`], filling
 /// both inout and private wires in the outer witness.
@@ -68,6 +69,17 @@ impl<F: Field> ReplayChannel<F> {
 			.next()
 			.unwrap_or_else(|| panic!("replay exhausted: no more events"));
 
+		let wire = self.inout_alloc.alloc();
+		let witness_wire = self.witness_gen.borrow_mut().write_inout(wire, value);
+		CircuitElem::wire(&self.witness_gen, witness_wire)
+	}
+
+	/// Allocates the next inout wire and writes `value` into it.
+	///
+	/// Separate from [`Self::next_inout_elem`] because the statement's values come from the
+	/// statement rather than from the recorded interaction — but they take inout wires in the same
+	/// allocation order the builder channel used, which is the contract this type rests on.
+	fn write_inout_elem(&mut self, value: F) -> CircuitElem<F, WitnessGenerator<F>> {
 		let wire = self.inout_alloc.alloc();
 		let witness_wire = self.witness_gen.borrow_mut().write_inout(wire, value);
 		CircuitElem::wire(&self.witness_gen, witness_wire)
@@ -145,29 +157,47 @@ impl<F: Field> IPVerifierChannel<F> for ReplayChannel<F> {
 	}
 }
 
-impl<F: BinaryField> WordIPVerifierChannel<F> for ReplayChannel<F> {
-	type Word = Word;
+impl<F: BinaryField + ExtensionField<BinaryField1b>> WordIPVerifierChannel<F> for ReplayChannel<F> {
+	type Word = WrapperWord<F, WitnessGenerator<F>>;
 
 	// The recorded interaction already holds whatever the Fiat-Shamir state produced, so replaying
 	// observes nothing. This mirrors `IronSpartanBuilderChannel::observe_words`.
-	fn observe_words(&mut self, words: &[Word]) -> Vec<Word> {
-		words.to_vec()
+	/// Fills the statement's inout wires, in the order the builder channel allocated them.
+	///
+	/// The recorded interaction already holds whatever the Fiat-Shamir state produced, so replaying
+	/// observes nothing; what this does carry is the statement, which the builder introduced on
+	/// wires and which therefore has to be written here rather than handed back concretely.
+	fn observe_words(&mut self, words: &[Word]) -> Vec<Self::Word> {
+		words
+			.iter()
+			.map(|&word| WrapperWord::Symbolic(self.write_inout_elem(statement_word_value(word))))
+			.collect()
 	}
 
-	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Word) -> Self::Elem {
-		subset_sum_word(elems, *word)
+	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
+		subset_sum_word(elems, concrete(word))
 	}
 
-	fn select(&mut self, elems: &[Self::Elem], word: &Word) -> Self::Elem {
-		select_word(elems, *word)
+	fn select(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
+		select_word(elems, concrete(word))
 	}
 
-	fn sample_bits(&mut self, _bits: usize) -> Word {
-		Word::ZERO
+	fn sample_bits(&mut self, _bits: usize) -> Self::Word {
+		WrapperWord::Concrete(Word::ZERO)
 	}
 
-	fn pack_words(&mut self, words: &[Word]) -> Vec<Self::Elem> {
-		pack_words_concrete::<F, Self::Elem>(words)
+	fn pack_words(&mut self, words: &[Self::Word]) -> Vec<Self::Elem> {
+		binius_spartan_verifier::wrapper::word::pack_words(words)
+	}
+}
+
+/// The concrete value of a word the protocol fixes, for the operations that index by it.
+fn concrete<F: Field, B: CircuitBuilder<Field = F>>(word: &WrapperWord<F, B>) -> Word {
+	match word {
+		WrapperWord::Concrete(word) => *word,
+		WrapperWord::Symbolic(_) => {
+			panic!("indexing by a word requires one the protocol fixes, not the statement")
+		}
 	}
 }
 
