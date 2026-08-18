@@ -635,6 +635,12 @@ mod tests {
 		let mut cb = ConstraintBuilder::<B128>::new();
 		let cb_in: Vec<_> = (0..DEGREE).map(|_| cb.alloc_inout()).collect();
 		let cb_out = cb.square_transpose::<B1>(&cb_in);
+		// Every output is asserted so every output slot stays alive: without this the layout
+		// prunes them, their value comparison below is vacuous, and a transpose wrong only in
+		// output 5 would pass. (Satisfiability is irrelevant — nothing here is proved.)
+		for &out in &cb_out {
+			cb.assert_zero(out);
+		}
 		let cb_after = cb.mul(cb_out[0], cb_in[0]);
 		cb.assert_zero(cb_after);
 		let (_cs, layout) = compile(cb);
@@ -649,6 +655,9 @@ mod tests {
 			.map(|(i, &value)| ig.write_inout(ConstraintWire::inout(i as u32), value))
 			.collect();
 		let ig_out = ig.square_transpose::<B1>(&ig_in);
+		for &out in &ig_out {
+			ig.assert_zero(out);
+		}
 		let _ig_after = ig.mul(ig_out[0], ig_in[0]);
 
 		// Symbolic: the override, over constants so every slot folds to a comparable value.
@@ -662,6 +671,9 @@ mod tests {
 			})
 			.collect();
 		let sg_out = sg.square_transpose::<B1>(&sg_in);
+		for &out in &sg_out {
+			sg.assert_zero(out);
+		}
 		let _sg_after = sg.mul(sg_out[0], sg_in[0]);
 
 		assert_eq!(
@@ -688,5 +700,18 @@ mod tests {
 			}
 		}
 		assert_eq!(mismatches, 0, "{mismatches} slots disagree with the gadget's values");
+
+		// Vacuity guard on the output slots themselves: the field's own transpose of the inputs
+		// must appear among the compared IG slots, or the outputs were pruned and the comparison
+		// above never saw them.
+		let mut expected = values.clone();
+		<B128 as ExtensionField<B1>>::square_transpose(&mut expected);
+		for (j, want) in expected.iter().enumerate() {
+			assert!(
+				ig.public().contains(want),
+				"transposed output {j} does not appear in the public vector, so the output slots \
+				 are not being compared"
+			);
+		}
 	}
 }
