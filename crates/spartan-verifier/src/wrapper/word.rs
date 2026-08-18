@@ -191,16 +191,63 @@ mod tests {
 
 		let concrete: Vec<B128> = binius_ip::channel::pack_words_concrete::<B128, B128>(&words);
 
-		// Every word carried concretely: the packing must fold to constants and match.
-		let as_concrete = words
-			.iter()
-			.map(|&w| WrapperWord::<B128, Builder>::Concrete(w))
-			.collect::<Vec<_>>();
-		for (packed, expected) in pack_words(&as_concrete).iter().zip(&concrete) {
-			match packed {
-				CircuitElem::Constant(value) => assert_eq!(value, expected),
-				CircuitElem::Wire { .. } => panic!("concrete words must pack to a constant"),
+		let expect_constants = |packed: Vec<CircuitElem<B128, Builder>>, label: &str| {
+			for (packed, expected) in packed.iter().zip(&concrete) {
+				match packed {
+					CircuitElem::Constant(value) => assert_eq!(value, expected, "{label}"),
+					CircuitElem::Wire { .. } => panic!("{label}: expected a constant"),
+				}
 			}
-		}
+		};
+
+		// Every word carried concretely: the packing folds to constants and matches.
+		expect_constants(
+			pack_words(
+				&words
+					.iter()
+					.map(|&w| WrapperWord::<B128, Builder>::Concrete(w))
+					.collect::<Vec<_>>(),
+			),
+			"all concrete",
+		);
+
+		// Every word carried symbolically. A wire-backed element cannot be compared by value, so
+		// the payload is a constant holding exactly what a channel writes into that wire —
+		// `statement_word_value`. That takes the same branch a real statement word takes, including
+		// the `* basis(offset)` shift into slot 1, which the all-concrete case never reaches: with
+		// only the case above, changing that shift to `basis(offset + 1)` left this module's tests
+		// green and was caught nowhere nearer than an end-to-end proof.
+		expect_constants(
+			pack_words(
+				&words
+					.iter()
+					.map(|&w| {
+						WrapperWord::<B128, Builder>::Symbolic(CircuitElem::Constant(
+							statement_word_value(w),
+						))
+					})
+					.collect::<Vec<_>>(),
+			),
+			"all symbolic",
+		);
+
+		// And mixed, so a statement word sharing an element with a constant is covered — the shape
+		// an odd number of constraint-system constants produces.
+		expect_constants(
+			pack_words(
+				&words
+					.iter()
+					.enumerate()
+					.map(|(i, &w)| {
+						if i % 2 == 0 {
+							WrapperWord::<B128, Builder>::Concrete(w)
+						} else {
+							WrapperWord::Symbolic(CircuitElem::Constant(statement_word_value(w)))
+						}
+					})
+					.collect::<Vec<_>>(),
+			),
+			"mixed",
+		);
 	}
 }
