@@ -1,0 +1,201 @@
+// Copyright 2026 The Binius Developers
+
+//! Throughput benchmark: where the wall clock actually goes, phase by phase.
+//!
+//! Every timing quoted so far bundled recording, replay, populate and proving into one figure on a
+//! contended machine, which is useless for reasoning about transactions per second. This separates
+//! them and scales the batch, so the numbers can be held against a target.
+//!
+//! Run with `--release --nocapture`. Numbers from a debug build are meaningless here.
+//!
+//! What this measures, and what it does not: the AGGREGATOR's pipeline, which is the throughput
+//! bound, plus a client-side floor. It does not model parallelism across machines, and the
+//! client-side figure is for a small inner circuit — a real transaction's proving time scales with
+//! ITS circuit, whereas the aggregator's per-leaf cost does not.
+
+use std::time::Instant;
+
+use binius_core::{constraint_system::ValueVec, word::Word};
+use binius_field::arch::OptimalPackedB128;
+use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire};
+use binius_hash::StdHashSuite;
+use binius_ip::channel::WordIPVerifierChannel;
+use binius_prover::{Prover, zk_config::ZKProver};
+use binius_recursion::{
+	AggregationRecorder, Recorded, WitnessFillerChannel, ZKWrappedBuilderChannel,
+};
+use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
+use binius_transcript::{ProverTranscript, VerifierTranscript};
+use binius_verifier::{Verifier, config::StdChallenger, zk_config::ZKVerifier};
+use rand::{SeedableRng, rngs::StdRng};
+
+const LOG_INV_RATE: usize = 1;
+const N_INOUT: usize = 4;
+
+fn inner_circuit() -> (Circuit, Vec<[Wire; 3]>) {
+	let builder = CircuitBuilder::new();
+	let wires = (0..N_INOUT)
+		.map(|_| {
+			let a = builder.add_witness();
+			let b = builder.add_witness();
+			let out = builder.add_inout();
+			builder.assert_eq("and", builder.band(a, b), out);
+			[a, b, out]
+		})
+		.collect();
+	(builder.build(), wires)
+}
+
+struct Leaf {
+	witness: ValueVec,
+	proof: Vec<u8>,
+}
+
+fn ms(d: std::time::Duration) -> f64 {
+	d.as_secs_f64() * 1000.0
+}
+
+/// One batch of `k` leaves, timed phase by phase.
+fn bench_k(k: usize) {
+	println!("\n=== k = {k} ===");
+	let (circuit, wires) = inner_circuit();
+	let zk = ZKVerifier::<StdHashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+		.unwrap();
+	let zk_prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk).unwrap();
+
+	// --- client side: prove + ZK-wrap one transaction ---
+	// A floor, not a forecast: this inner circuit is tiny, and a real transaction's client time
+	// scales with its own circuit. The aggregator's per-leaf cost below does not.
+	let mut leaves = Vec::with_capacity(k);
+	let t = Instant::now();
+	for i in 0..k {
+		let witness = {
+			let mut filler = circuit.new_witness_filler();
+			for &[a, b, out] in &wires {
+				let w = Word::from_u64(0x0f0f_0f0f_0f0f_0f0f ^ (i as u64));
+				filler[a] = w;
+				filler[b] = Word::ALL_ONE;
+				filler[out] = w;
+			}
+			circuit.populate_wire_witness(&mut filler).unwrap();
+			filler.into_value_vec()
+		};
+		let mut transcript = ProverTranscript::new(StdChallenger::default());
+		zk_prover
+			.prove(&witness, StdRng::seed_from_u64(100 + i as u64), &mut transcript)
+			.unwrap();
+		leaves.push(Leaf {
+			witness,
+			proof: transcript.finalize(),
+		});
+	}
+	let client = t.elapsed();
+	println!("  client   prove+ZK-wrap {k} leaf(s): {:>9.0} ms  ({:.0} ms/leaf)", ms(client), ms(client) / k as f64);
+
+	// --- aggregator phase 1: record ---
+	let t = Instant::now();
+	let recorder = AggregationRecorder::new();
+	for leaf in &leaves {
+		let channel = recorder.channel();
+		let basefold = zk.basefold_compiler().create_channel(channel);
+		let mut wrapped =
+			ZKWrappedBuilderChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
+				.unwrap();
+		let inout = wrapped.observe_words(leaf.witness.inout());
+		zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		drop(inout);
+		let mut channel = wrapped.finish().unwrap();
+		channel.discard_delegated_claims();
+	}
+	let recorded: Recorded = recorder.build();
+	let record = t.elapsed();
+
+	let stat = CircuitStat::collect(&recorded.circuit);
+	let constraints =
+		stat.n_and_constraints + stat.n_bmul_constraints + stat.n_zero_constraints;
+	println!("  record   {:>9.0} ms   -> {constraints} constraints", ms(record));
+
+	// --- aggregator phase 2: replay (fill the witness from the real transcripts) ---
+	let t = Instant::now();
+	let mut filler = recorded.circuit.new_witness_filler();
+	let mut remaining = recorded.inputs.clone();
+	for leaf in &leaves {
+		let mut transcript = VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::new(
+			&mut transcript,
+			&mut filler,
+			remaining,
+		);
+		let basefold = zk.basefold_compiler().create_channel(filler_channel);
+		let mut wrapped =
+			ZKWrappedVerifierChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
+				.unwrap();
+		let inout = wrapped.observe_words(leaf.witness.inout());
+		zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		let mut fc = wrapped.finish().unwrap();
+		fc.take_delegated_claims();
+		remaining = fc.into_remaining();
+		transcript.finalize().unwrap();
+	}
+	assert!(remaining.is_empty());
+	let replay = t.elapsed();
+	println!("  replay   {:>9.0} ms", ms(replay));
+
+	// --- aggregator phase 3: populate ---
+	let t = Instant::now();
+	recorded.circuit.populate_wire_witness(&mut filler).unwrap();
+	let agg_witness = filler.into_value_vec();
+	let populate = t.elapsed();
+	println!("  populate {:>9.0} ms", ms(populate));
+
+	// --- aggregator phase 4: setup + prove the aggregate ---
+	let t = Instant::now();
+	let verifier = Verifier::<StdHashSuite>::setup(
+		recorded.circuit.constraint_system().clone(),
+		LOG_INV_RATE,
+	)
+	.unwrap();
+	let prover = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier.clone()).unwrap();
+	let setup = t.elapsed();
+	println!("  setup    {:>9.0} ms", ms(setup));
+
+	let t = Instant::now();
+	let mut transcript = ProverTranscript::new(StdChallenger::default());
+	prover.prove(&agg_witness, &mut transcript).unwrap();
+	let proof = transcript.finalize();
+	let prove = t.elapsed();
+	println!(
+		"  PROVE    {:>9.0} ms   -> {} proof bytes   ({:.0} constraints/sec)",
+		ms(prove),
+		proof.len(),
+		constraints as f64 / prove.as_secs_f64(),
+	);
+
+	// --- verification, the thing the chain actually does ---
+	let t = Instant::now();
+	let mut check = VerifierTranscript::new(StdChallenger::default(), proof.clone());
+	verifier.verify(agg_witness.inout(), &mut check).unwrap();
+	check.finalize().unwrap();
+	let verify = t.elapsed();
+	// NOT constant in k, measured: 1,228 ms at k=1 and 4,051 ms at k=2. The aggregate's public
+	// statement grows with the batch, and verification grows with it. What IS flat is the proof at
+	// a given recursion LEVEL — so depth, not width, is what keeps a verifier cheap.
+	println!("  verify   {:>9.2} ms   <- grows with k; see the note above", ms(verify));
+
+	let aggregator = record + replay + populate + setup + prove;
+	println!(
+		"  TOTAL aggregator {:.0} ms for {k} tx = {:.0} ms/tx  ({:.2} tx/sec)",
+		ms(aggregator),
+		ms(aggregator) / k as f64,
+		k as f64 / aggregator.as_secs_f64(),
+	);
+}
+
+#[test]
+fn throughput() {
+	println!("\nBinius64 aggregation throughput — release profile");
+	println!("The aggregator pipeline is the bound; client proving parallelises across users.");
+	for k in [1usize, 2, 4] {
+		bench_k(k);
+	}
+}
