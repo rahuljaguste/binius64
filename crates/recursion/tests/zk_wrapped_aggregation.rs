@@ -659,14 +659,17 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 	for leaf in &leaves {
 		let mut transcript =
 			VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
-		let filler_channel =
-			WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::with_collected_public_values(
-				&mut transcript,
-				&mut filler,
-				remaining,
-			);
+		// Two knobs, matching the recording's two: the filler's policy pairs with the OUTER
+		// recording (Constrain here), the wrapper's mode with the INNER one (Collect). The
+		// wrapper hands each computed inner value to the filler's collect hook, which fills the
+		// free wires and keeps the claim.
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::new(
+			&mut transcript,
+			&mut filler,
+			remaining,
+		);
 		let basefold = fx.zk.basefold_compiler().create_channel(filler_channel);
-		let mut wrapped = ZKWrappedVerifierChannel::new(
+		let mut wrapped = ZKWrappedVerifierChannel::with_collected_public_values(
 			basefold,
 			fx.zk.outer_iop_verifier(),
 			fx.zk.outer_layout_arc(),
@@ -752,13 +755,13 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 		for leaf in &leaves {
 			let mut transcript =
 				VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
-			let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::with_collected_public_values(
+			let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::new(
 				&mut transcript,
 				&mut filler,
 				remaining,
 			);
 			let basefold = fx.zk.basefold_compiler().create_channel(filler_channel);
-			let mut wrapped = ZKWrappedVerifierChannel::new(
+			let mut wrapped = ZKWrappedVerifierChannel::with_collected_public_values(
 				basefold,
 				fx.zk.outer_iop_verifier(),
 				fx.zk.outer_layout_arc(),
@@ -844,7 +847,7 @@ fn inner_monster_slope_census() {
 		let zk = ZKVerifier::<StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
 		let statement = vec![Word::ZERO; N_INOUT];
 
-		let mut totals = [0usize; 2];
+		let mut stats: [Option<CircuitStat>; 2] = [None, None];
 		for (slot, policy) in
 			[PublicValuePolicy::Constrain, PublicValuePolicy::Collect].into_iter().enumerate()
 		{
@@ -859,35 +862,66 @@ fn inner_monster_slope_census() {
 			}
 			let recorded = recorder.build();
 			let stat = CircuitStat::collect(&recorded.circuit);
-			totals[slot] =
-				stat.n_and_constraints + stat.n_bmul_constraints + stat.n_zero_constraints;
 			println!(
 				"inner n_and={n_constraints} {policy:?}: sum {} (AND {}, BMUL {}, ZERO {})",
-				totals[slot], stat.n_and_constraints, stat.n_bmul_constraints, stat.n_zero_constraints,
+				stat.n_and_constraints + stat.n_bmul_constraints + stat.n_zero_constraints,
+				stat.n_and_constraints,
+				stat.n_bmul_constraints,
+				stat.n_zero_constraints,
 			);
+			stats[slot] = Some(stat);
 		}
-		println!(
-			"inner n_and={n_constraints}: Constrain - Collect = {}",
-			totals[0] as i64 - totals[1] as i64
-		);
-		rows.push((n_constraints, totals[0], totals[1]));
+		let [constrain, collect] = stats;
+		rows.push((n_constraints, [constrain.unwrap(), collect.unwrap()]));
 	}
 
-	// The property, not just the prints: Constrain's delta over Collect must GROW with the inner
-	// circuit (the linear term), and Collect itself must stay near-flat. The thresholds are
-	// deliberately loose — the point is the shape, not the constant.
-	let deltas: Vec<i64> =
-		rows.iter().map(|&(_, con, col)| con as i64 - col as i64).collect();
+	// The property is the SLOPE of the linear term, which lives in the BMUL column — the totals
+	// are dominated by challenger/Merkle AND constraints, a logarithmic term that grows the same
+	// under both policies and swamps the linear one at small inner sizes. An earlier version of
+	// this assertion compared total growth and failed on exactly that: at 16k inner constraints
+	// the delegation had removed 99.6% of the linear BMUL term and the totals barely moved.
+	let bmul_slope = |i: usize, j: usize, which: usize| -> f64 {
+		let dy = rows[j].1[which].n_bmul_constraints as f64
+			- rows[i].1[which].n_bmul_constraints as f64;
+		let dx = rows[j].0 as f64 - rows[i].0 as f64;
+		dy / dx
+	};
+
+	// Vacuity guard on the fixture's range: Constrain's BMUL growth must itself be linear over
+	// the sizes used (the two step slopes agree within 20%), or the range is too small for the
+	// linear term to be the thing measured.
+	let s01 = bmul_slope(0, 1, 0);
+	let s12 = bmul_slope(1, 2, 0);
 	assert!(
-		deltas.windows(2).all(|w| w[1] > w[0] + (w[0] / 2)),
-		"the Constrain-Collect delta must grow with the inner circuit: {deltas:?}"
+		(s01 - s12).abs() < 0.2 * s12.max(s01),
+		"Constrain's BMUL growth is not linear over these sizes (step slopes {s01:.2} vs \
+		 {s12:.2}); widen the fixture range"
 	);
-	let collect_growth = rows.last().unwrap().2 as i64 - rows[0].2 as i64;
-	let constrain_growth = rows.last().unwrap().1 as i64 - rows[0].1 as i64;
+
+	// The claim the delegation rests on: Collect's BMUL slope is under 5% of Constrain's.
+	let constrain_slope = bmul_slope(0, 2, 0);
+	let collect_slope = bmul_slope(0, 2, 1);
+	println!(
+		"BMUL slope per inner constraint: Constrain {constrain_slope:.2}, Collect \
+		 {collect_slope:.4}"
+	);
 	assert!(
-		collect_growth * 4 < constrain_growth,
-		"Collect must be far flatter than Constrain across sizes: collect grew {collect_growth}, \
-		 constrain grew {constrain_growth}"
+		collect_slope < 0.05 * constrain_slope,
+		"Collect's BMUL slope must be under 5% of Constrain's: {collect_slope:.4} vs \
+		 {constrain_slope:.2}"
+	);
+
+	// The honest headline, so a reader does not mistake this for a win at toy scale: against the
+	// recording's fixed cost, a ~17 BMUL/constraint linear term only MATCHES that cost near the
+	// crossover below; well under it the delegation buys almost nothing, and at transaction
+	// scale (millions of inner constraints) it is roughly an order of magnitude.
+	let fixed = rows[0].1[1].n_and_constraints
+		+ rows[0].1[1].n_bmul_constraints
+		+ rows[0].1[1].n_zero_constraints;
+	println!(
+		"crossover: linear term ({constrain_slope:.1}/constraint) matches the ~{fixed} fixed \
+		 cost near {} inner constraints",
+		(fixed as f64 / constrain_slope) as usize
 	);
 }
 

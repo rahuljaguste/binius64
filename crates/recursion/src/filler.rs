@@ -299,6 +299,17 @@ where
 {
 	type Commitment = TranscriptMerkleCommitment<Output<H::LeafHash>>;
 
+	/// Fills the free value wires a collecting wrapped recording allocated, and keeps the claim.
+	///
+	/// The wrapped channel's own `compute_public_value` sites reach the filler through this hook
+	/// rather than the policy-gated `compute_public_value`, because the two kinds of site pair
+	/// with different recordings: this hook pairs with the WRAPPER's policy, the gated path with
+	/// the channel policy this filler was constructed with (the outer recording's).
+	fn collect_public_value(&mut self, inputs: &[B128], value: B128) {
+		self.fill_elem("public_value", value);
+		self.delegated_claims.push((inputs.to_vec(), value));
+	}
+
 	fn recv_merkle_commitment(
 		&mut self,
 		leaf_size: usize,

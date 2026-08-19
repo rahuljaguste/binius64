@@ -98,6 +98,15 @@ where
 		&self.channel
 	}
 
+	/// Forwards a collected public value to the Merkle channel's
+	/// [`collect_public_value`](MerkleIPVerifierChannel::collect_public_value) hook.
+	///
+	/// An inherent forwarder rather than a `channel_mut` accessor, so a wrapper can reach the
+	/// hook without gaining the ability to drive the Merkle channel past the oracle-spec cursor.
+	pub fn collect_public_value(&mut self, inputs: &[F], value: F) {
+		self.channel.collect_public_value(inputs, value);
+	}
+
 	/// Consumes the channel and verifies the single combined opening over **all** committed
 	/// oracles.
 	///
