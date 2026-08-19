@@ -24,7 +24,7 @@ use std::{
 	cell::RefCell,
 	fmt,
 	iter::{Product, Sum},
-	ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign},
+	ops::{Add, AddAssign, Deref, Mul, MulAssign, Neg, Sub, SubAssign},
 	rc::{Rc, Weak},
 };
 
@@ -33,9 +33,48 @@ use binius_field::{
 	arithmetic_traits::{InvertOrZero, Square},
 	field::FieldOps,
 };
-use binius_spartan_frontend::circuit_builder::CircuitBuilder;
+use binius_spartan_frontend::{
+	circuit_builder::{CircuitBuilder, ConstraintBuilder, InstanceGenerator, WitnessGenerator},
+	constraint_system::WitnessLayout,
+};
 
 use super::gadgets;
+
+/// The square transpose over a builder's wires, overridable per backend.
+///
+/// [`CircuitElem`]'s [`FieldOps::square_transpose`] lowers through this rather than calling
+/// [`gadgets::square_transpose`] directly, because one backend must not take the gadget as it
+/// stands: a builder that *records* the verifier as a circuit lowers the transpose to word
+/// operations (768 AND constraints at degree 128), where the gadget's hint-and-constrain shape
+/// records 48,769 multiplications — and, worse, hints, which on a recording become wires nothing
+/// on that path fills. The default is the gadget, so the value-computing backends change nothing;
+/// an override owes the gadget's exact wire-allocation walk, since the layout was compiled from
+/// it.
+pub trait SquareTranspose: CircuitBuilder + Sized {
+	/// Transpose the `FSub`-coefficient matrix of the elements on `wires`.
+	///
+	/// Same contract as [`gadgets::square_transpose`], including its allocation behavior: whoever
+	/// overrides this must allocate wires in the same order and on the same public/private
+	/// condition, or every wire id after the first transpose shifts.
+	fn square_transpose<FSub: Field>(&mut self, wires: &[Self::Wire]) -> Vec<Self::Wire>
+	where
+		Self::Field: ExtensionField<FSub>,
+	{
+		gadgets::square_transpose::<Self, FSub>(self, wires)
+	}
+}
+
+impl<F: Field> SquareTranspose for ConstraintBuilder<F> {}
+
+impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> SquareTranspose
+	for InstanceGenerator<F, LayoutRef>
+{
+}
+
+impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> SquareTranspose
+	for WitnessGenerator<F, LayoutRef>
+{
+}
 
 /// A field element that is either a known constant or a wire in a [`CircuitBuilder`] `B`.
 ///
@@ -456,7 +495,7 @@ impl<F: Field, B: CircuitBuilder<Field = F>> InvertOrZero for CircuitElem<F, B> 
 	}
 }
 
-impl<F: Field, B: CircuitBuilder<Field = F>> FieldOps for CircuitElem<F, B> {
+impl<F: Field, B: SquareTranspose<Field = F>> FieldOps for CircuitElem<F, B> {
 	type Scalar = F;
 
 	fn zero() -> Self {
@@ -512,7 +551,9 @@ impl<F: Field, B: CircuitBuilder<Field = F>> FieldOps for CircuitElem<F, B> {
 				<F as ExtensionField<FSub>>::square_transpose(&mut out);
 				out
 			},
-			|builder, wires| gadgets::square_transpose::<_, FSub>(builder, wires),
+			// Through the builder's hook, so a backend that must not run the field-generic
+			// gadget can substitute its own lowering. See [`SquareTranspose`].
+			|builder, wires| builder.square_transpose::<FSub>(wires),
 		);
 		for (e, out) in elems.iter_mut().zip(outputs) {
 			*e = out;

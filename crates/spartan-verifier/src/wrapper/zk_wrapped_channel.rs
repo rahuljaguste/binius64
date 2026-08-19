@@ -34,6 +34,23 @@ use crate::{
 	},
 };
 
+/// What [`ZKWrappedVerifierChannel::compute_public_value`] does beyond computing.
+///
+/// The two-knob shape of a wrapped replay: the Merkle channel's own policy pairs with the OUTER
+/// recording's `compute_public_value` sites, and this mode pairs with the INNER ones. The inner
+/// sites never touch the Merkle channel's policy-gated path, so the two cannot conflate.
+///
+/// [`ZKWrappedVerifierChannel::compute_public_value`]: IPVerifierChannel::compute_public_value
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PublicValueMode {
+	/// Compute the value and slot it; nothing else. Pairs with a recording that evaluated the
+	/// value in gates.
+	Compute,
+	/// Compute, slot, and hand the value to the Merkle channel's `collect_public_value` hook.
+	/// Pairs with a recording that collected the value as a claim on free wires.
+	Collect,
+}
+
 /// A verifier channel that wraps a [`BaseFoldVerifierChannel`] and an [`IOPVerifier`].
 ///
 /// `Self::Elem = CircuitElem<F, InstanceGenerator>`. F values received or sampled from the inner
@@ -67,6 +84,8 @@ where
 	/// Number of outer oracles still to be received on `inner_channel` after inner verification
 	/// completes (i.e. the outer verifier's non-precommit oracles — private and mask).
 	n_outer_suffix_oracles: usize,
+	/// See [`PublicValueMode`].
+	public_values: PublicValueMode,
 }
 
 impl<'a, F, Channel> ZKWrappedVerifierChannel<'a, F, Channel>
@@ -128,7 +147,25 @@ where
 			inout_alloc: WireAllocator::new(WireKind::InOut),
 			precommit_alloc: WireAllocator::new(WireKind::Precommit),
 			n_outer_suffix_oracles: suffix_len,
+			public_values: PublicValueMode::Compute,
 		})
+	}
+
+	/// As [`Self::new`], additionally handing every computed public value to the Merkle
+	/// channel's [`collect_public_value`] hook — the replay mode pairing with a recording that
+	/// collected its inner `compute_public_value` results as claims on free wires. The hook is a
+	/// no-op on every channel but a collecting witness filler, which fills those wires and keeps
+	/// the concrete claim for the batched-discharge prover.
+	///
+	/// [`collect_public_value`]: binius_iop::merkle_channel::MerkleIPVerifierChannel::collect_public_value
+	pub fn with_collected_public_values(
+		inner_channel: BaseFoldVerifierChannel<'a, F, Channel>,
+		outer_verifier: &'a IOPVerifier<F>,
+		outer_layout: Arc<WitnessLayout<F>>,
+	) -> Result<Self, Error> {
+		let mut channel = Self::new(inner_channel, outer_verifier, outer_layout)?;
+		channel.public_values = PublicValueMode::Collect;
+		Ok(channel)
 	}
 
 	/// Allocates the next inout wire, writing `value` into the public segment, and wraps it as an
@@ -151,7 +188,13 @@ where
 	///
 	/// Reads the outer public-input vector `[constants | inout | derived]` from the
 	/// [`InstanceGenerator`] and runs [`IOPVerifier::verify`] against the inner channel.
-	pub fn finish(self) -> Result<(), Error> {
+	///
+	/// Returns the Merkle channel, so a caller can still reach what it accumulated — the same
+	/// courtesy [`BaseFoldVerifierChannel::finish`] extends, and load-bearing for one caller:
+	/// the recursion replay drives this channel over a witness-filling Merkle channel, and that
+	/// channel's own `finish()` is the check that the replay consumed every recorded wire.
+	/// Dropping it here would silence exactly the misalignment that check exists to catch.
+	pub fn finish(self) -> Result<Channel, Error> {
 		// The instance generator produced every public value (inout + alive-derived) as the inner
 		// verifier ran, so the public segment is already final here — read it by borrow. We must
 		// NOT consume the generator: the oracle relations queued onto `inner_channel` carry
@@ -167,8 +210,8 @@ where
 		// Both the inner and outer proofs queued their oracle relations onto `inner_channel`; run
 		// the single combined opening over all committed oracles now. `instance_gen` stays alive in
 		// `self` for the duration, so the transparent closures' `Weak` upgrades succeed.
-		inner_channel.finish()?;
-		Ok(())
+		let channel = inner_channel.finish()?;
+		Ok(channel)
 	}
 }
 
@@ -222,14 +265,44 @@ where
 		// The function's result enters as a single derived public wire (matching the symbolic
 		// builder's `hint_varsize`), whose value the verifier computes natively from the
 		// public-derived inputs. See `IronSpartanBuilderChannel::compute_public_value`.
-		let out_wire = {
+		//
+		// Two `compute_public_value` sites funnel through one witness-filling channel on a
+		// replay — this one (the inner monster and its kin) and the outer verifier's own (the
+		// wiring evaluation, reaching the filler directly) — and their recordings may run under
+		// different policies. So this site never touches the filler's policy-gated path: the
+		// value is computed here, and only a channel constructed with
+		// [`Self::with_collected_public_values`] hands it onward, through the Merkle channel's
+		// dedicated `collect_public_value` hook (a no-op everywhere but a collecting filler).
+		let (out_wire, collect) = {
 			let mut instance_gen = self.instance_gen.borrow_mut();
 			let input_wires: Vec<_> = inputs
 				.iter()
 				.map(|elem| elem.to_wire(&mut instance_gen))
 				.collect();
-			instance_gen.hint_varsize(&input_wires, 1, move |vals| vec![f.call_native(vals)])[0]
+			let out_wire =
+				instance_gen.hint_varsize(&input_wires, 1, move |vals| vec![f.call_native(vals)])
+					[0];
+			let collect = if self.public_values == PublicValueMode::Collect {
+				// The value the generator just computed and slotted; `None` on the private
+				// branch, where the sibling recordings allocate no wires and collect no claim.
+				out_wire.value().map(|value| {
+					let input_values: Vec<F> = input_wires
+						.iter()
+						.map(|wire| {
+							wire.value()
+								.expect("a public hint output implies public inputs")
+						})
+						.collect();
+					(input_values, value)
+				})
+			} else {
+				None
+			};
+			(out_wire, collect)
 		};
+		if let Some((input_values, value)) = collect {
+			self.inner_channel.collect_public_value(&input_values, value);
+		}
 		CircuitElem::wire(&self.instance_gen, out_wire)
 	}
 }

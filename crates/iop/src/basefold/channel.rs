@@ -88,6 +88,25 @@ where
 		}
 	}
 
+	/// The Merkle channel underneath, borrowed.
+	///
+	/// A wrapper that drives this channel sometimes needs the context the Merkle channel
+	/// carries — a recording channel, for example, reaches the circuit it is recording into
+	/// through here. Read-only: mutating interaction stays on this channel's own methods, so
+	/// the oracle-spec cursor cannot be bypassed.
+	pub const fn channel(&self) -> &Channel {
+		&self.channel
+	}
+
+	/// Forwards a collected public value to the Merkle channel's
+	/// [`collect_public_value`](MerkleIPVerifierChannel::collect_public_value) hook.
+	///
+	/// An inherent forwarder rather than a `channel_mut` accessor, so a wrapper can reach the
+	/// hook without gaining the ability to drive the Merkle channel past the oracle-spec cursor.
+	pub fn collect_public_value(&mut self, inputs: &[F], value: F) {
+		self.channel.collect_public_value(inputs, value);
+	}
+
 	/// Consumes the channel and verifies the single combined opening over **all** committed
 	/// oracles.
 	///

@@ -468,6 +468,16 @@ impl Binius64BuilderChannel {
 		self.challenger.observe_words(&words);
 	}
 
+	/// The shared circuit this channel records into.
+	///
+	/// For a companion recorder that must emit gates into the *same* circuit — the ZK-wrapped
+	/// channel's [`SymbolicInstanceGenerator`](crate::symbolic_instance::SymbolicInstanceGenerator)
+	/// — so the outer public vector it assembles and the interaction this channel records land in
+	/// one recording.
+	pub(crate) fn shared(&self) -> Rc<Shared> {
+		Rc::clone(&self.shared)
+	}
+
 	/// Allocates the `(lo, hi)` pair one field element occupies, as circuit inputs.
 	fn input_element(&mut self, kind: &'static str) -> Element {
 		array::from_fn(|_| self.shared.input_wire(kind))

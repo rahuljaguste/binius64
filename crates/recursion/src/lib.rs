@@ -51,6 +51,7 @@ mod shared;
 pub mod spartan_recorder;
 pub mod symbolic;
 pub mod symbolic_instance;
+mod wrapped_channel;
 
 pub use channel::{
 	AggregationRecorder, Binius64BuilderChannel, Commitment, DelegatedClaimWires,
@@ -58,3 +59,4 @@ pub use channel::{
 };
 pub use filler::WitnessFillerChannel;
 pub use symbolic::{SymbolicElem, SymbolicWord};
+pub use wrapped_channel::ZKWrappedBuilderChannel;
