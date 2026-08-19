@@ -154,10 +154,16 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	let proof_1 = transcript_1.finalize();
 	println!("LEVEL 1 PROVED: {} proof bytes", proof_1.len());
 
+	let t_v1 = std::time::Instant::now();
 	let mut check = VerifierTranscript::new(StdChallenger::default(), proof_1.clone());
 	verifier_1.verify(level_1_witness.inout(), &mut check).unwrap();
 	check.finalize().unwrap();
-	println!("LEVEL 1 proof verifies natively — a ZK leaf can sit under a recursion chain");
+	let verify_1 = t_v1.elapsed();
+	println!(
+		"LEVEL 1 VERIFY: {:.1} ms ({} inout)",
+		verify_1.as_secs_f64() * 1000.0,
+		level_1_witness.inout().len()
+	);
 
 	// --- level 2: verify the level-1 proof in circuit ---
 	//
@@ -241,10 +247,21 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	let mut transcript_2 = ProverTranscript::new(StdChallenger::default());
 	prover_2.prove(&level_2_witness, &mut transcript_2).unwrap();
 	let proof_2 = transcript_2.finalize();
+	let t_v2 = std::time::Instant::now();
 	let mut check_2 = VerifierTranscript::new(StdChallenger::default(), proof_2.clone());
 	verifier_2.verify(level_2_witness.inout(), &mut check_2).unwrap();
 	check_2.finalize().unwrap();
+	let verify_2 = t_v2.elapsed();
 	println!("LEVEL 2 PROVED: {} proof bytes", proof_2.len());
+	// The question piece 3 turns on: does verification stay flat with DEPTH, the way proof size
+	// does? Width is already known to cost — verify went 1,228 ms at k=1 to 4,051 ms at k=2.
+	println!(
+		"LEVEL 2 VERIFY: {:.1} ms ({} inout) vs level 1 {:.1} ms ({} inout)",
+		verify_2.as_secs_f64() * 1000.0,
+		level_2_witness.inout().len(),
+		verify_1.as_secs_f64() * 1000.0,
+		level_1_witness.inout().len(),
+	);
 
 	// A satisfied delegating circuit is not yet a sound one: level 2 took the monster as a free
 	// wire and published a claim instead of constraining it. Nothing above has checked that claim
