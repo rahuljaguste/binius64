@@ -97,7 +97,9 @@ use binius_spartan_verifier::{
 };
 
 use crate::{
-	channel::Binius64BuilderChannel, shared::Shared, symbolic::SymbolicElem,
+	channel::{Binius64BuilderChannel, DelegatedClaimWires, PublicValuePolicy},
+	shared::Shared,
+	symbolic::SymbolicElem,
 	symbolic_instance::SymbolicInstanceGenerator,
 };
 
@@ -135,6 +137,38 @@ pub struct ZKWrappedBuilderChannel<'a> {
 	/// Number of outer oracles still to be received on `inner_channel` after inner verification
 	/// completes (the outer verifier's non-precommit oracles — private and mask).
 	n_outer_suffix_oracles: usize,
+	/// What [`compute_public_value`](IPVerifierChannel::compute_public_value) does with the inner
+	/// monster: evaluate it in recorded gates, or take it as a claim for a batched discharge.
+	public_values: PublicValuePolicy,
+	/// The claims a collecting [`compute_public_value`] left behind, in the order the verifier
+	/// reached them. Guarded: dropping them untaken is the mistake the wrapper's Drop complains
+	/// about, because an undischarged claim's value wire is constrained by nothing.
+	///
+	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
+	delegated_claims: CollectedClaims,
+}
+
+/// The collected claims, with a drop guard.
+///
+/// Under [`PublicValuePolicy::Collect`] a claim's value sits on a free witness wire and is
+/// published nowhere; it is redeemed only by the batched discharge the caller runs over the same
+/// circuit. Forgetting to take the claims leaves that wire constrained by nothing, and — unlike
+/// `Delegate` — nothing downstream can tell. This is the same complaint
+/// [`Binius64BuilderChannel`]'s own drop guard makes, carried on the field rather than the
+/// channel so `finish()` can still move the channel's other fields out.
+#[derive(Default)]
+struct CollectedClaims(Vec<DelegatedClaimWires>);
+
+impl Drop for CollectedClaims {
+	fn drop(&mut self) {
+		debug_assert!(
+			self.0.is_empty() || std::thread::panicking(),
+			"a Collect run left {} inner-monster claim(s) undischarged: their value wires are \
+			 constrained by nothing until a batched discharge consumes them, so take the claims \
+			 (take_delegated_claims) before finishing",
+			self.0.len()
+		);
+	}
 }
 
 impl<'a> ZKWrappedBuilderChannel<'a> {
@@ -153,9 +187,46 @@ impl<'a> ZKWrappedBuilderChannel<'a> {
 	/// Panics if the channel's oracle specs do not match the expected layout
 	/// `[outer_precommit, inner..., outer_private, outer_mask]`.
 	pub fn new(
+		inner_channel: BaseFoldVerifierChannel<'a, B128, Binius64BuilderChannel>,
+		outer_verifier: &'a SpartanIOPVerifier<B128>,
+		outer_layout: Arc<WitnessLayout<B128>>,
+	) -> Result<Self, SpartanError> {
+		Self::with_public_value_policy(
+			inner_channel,
+			outer_verifier,
+			outer_layout,
+			PublicValuePolicy::Constrain,
+		)
+	}
+
+	/// Creates a recording channel that takes the inner monster as a claim for a batched
+	/// discharge, instead of evaluating it in recorded gates.
+	///
+	/// See [`PublicValuePolicy::Collect`]: the resulting circuit is sound only once the claims —
+	/// [`Self::take_delegated_claims`], before [`Self::finish`] — are consumed by a batched
+	/// discharge recorded over the same circuit. The claims are `MonsterEvalLayout`-shaped about
+	/// the INNER system, so [`crate::batch::record_batched_discharge`] consumes them unchanged.
+	/// The replay must run its filler channel with the same policy
+	/// ([`crate::WitnessFillerChannel::with_collected_public_values`]) or the wire cursor
+	/// misaligns loudly.
+	pub fn with_collected_public_values(
+		inner_channel: BaseFoldVerifierChannel<'a, B128, Binius64BuilderChannel>,
+		outer_verifier: &'a SpartanIOPVerifier<B128>,
+		outer_layout: Arc<WitnessLayout<B128>>,
+	) -> Result<Self, SpartanError> {
+		Self::with_public_value_policy(
+			inner_channel,
+			outer_verifier,
+			outer_layout,
+			PublicValuePolicy::Collect,
+		)
+	}
+
+	fn with_public_value_policy(
 		mut inner_channel: BaseFoldVerifierChannel<'a, B128, Binius64BuilderChannel>,
 		outer_verifier: &'a SpartanIOPVerifier<B128>,
 		outer_layout: Arc<WitnessLayout<B128>>,
+		public_values: PublicValuePolicy,
 	) -> Result<Self, SpartanError> {
 		let outer_oracle_specs = outer_verifier.oracle_specs();
 		let channel_oracle_specs = inner_channel.remaining_oracle_specs();
@@ -197,7 +268,20 @@ impl<'a> ZKWrappedBuilderChannel<'a> {
 			inout_alloc: WireAllocator::new(WireKind::InOut),
 			precommit_alloc: WireAllocator::new(WireKind::Precommit),
 			n_outer_suffix_oracles: suffix_len,
+			public_values,
+			delegated_claims: CollectedClaims::default(),
 		})
+	}
+
+	/// Hands over the claims a collecting [`compute_public_value`] left behind, in the order the
+	/// verifier reached them — the wrapped counterpart of
+	/// [`Binius64BuilderChannel::take_delegated_claims`]. Call after the inner verification and
+	/// before [`Self::finish`]; the claims' elements hold weak handles, so parse them before the
+	/// recording is built.
+	///
+	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
+	pub fn take_delegated_claims(&mut self) -> Vec<DelegatedClaimWires> {
+		std::mem::take(&mut self.delegated_claims.0)
 	}
 
 	/// Allocates the next inout wire, writing the recorded element into the public segment, and
@@ -331,7 +415,34 @@ impl IPVerifierChannel<B128> for ZKWrappedBuilderChannel<'_> {
 		let Some(sym_inputs) = sym_inputs else {
 			return CircuitElem::wire(&self.instance_gen, None);
 		};
-		let value = f.call::<SymbolicElem>(&sym_inputs);
+		let value = match self.public_values {
+			// Evaluated in recorded gates, so the circuit constrains it. For the inner monster
+			// this is linear in the inner circuit, which is what stops recursion nesting.
+			PublicValuePolicy::Constrain => f.call::<SymbolicElem>(&sym_inputs),
+			// Taken as a claim: the value lands on a free witness wire pair — filled by a
+			// collecting replay — and the (point, value) pair goes to `take_delegated_claims`
+			// for the caller's batched discharge to consume. Until that discharge runs, nothing
+			// constrains the wire; see `CollectedClaims`.
+			//
+			// The derived slot below is allocated either way, so the outer layout walk is
+			// policy-invariant; only the element written into it changes.
+			PublicValuePolicy::Collect => {
+				let lo = self.shared.input_wire("public_value");
+				let hi = self.shared.input_wire("public_value");
+				let value = SymbolicElem::wires(&self.shared, lo, hi);
+				self.delegated_claims.0.push(DelegatedClaimWires {
+					inputs: sym_inputs.clone(),
+					value: value.clone(),
+				});
+				value
+			}
+			// The published form of the inner-monster claim belongs to the plain path; nothing
+			// commissions it here, and an untested arm would be a liability rather than symmetry.
+			PublicValuePolicy::Delegate => unimplemented!(
+				"Delegate is not plumbed for the wrapped channel's inner monster; use Collect \
+				 with a batched discharge, or Constrain"
+			),
+		};
 		let out_wire = self.instance_gen.borrow_mut().derive_computed(value);
 		CircuitElem::wire(&self.instance_gen, out_wire)
 	}

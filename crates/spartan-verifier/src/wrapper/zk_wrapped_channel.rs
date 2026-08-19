@@ -228,13 +228,36 @@ where
 		// The function's result enters as a single derived public wire (matching the symbolic
 		// builder's `hint_varsize`), whose value the verifier computes natively from the
 		// public-derived inputs. See `IronSpartanBuilderChannel::compute_public_value`.
+		//
+		// The evaluation itself goes through the inner channel rather than the closure, so a
+		// witness-filling channel underneath can apply its public-value policy: fill the free
+		// wires a collecting recording allocated here, and hand the concrete claim to the
+		// batched-discharge prover. A transcript channel's `compute_public_value` is a pure
+		// native evaluation (no Fiat-Shamir interaction), so on the ordinary verify path this
+		// computes exactly the value the closure did. The private branch keeps the closure: its
+		// inputs carry no values, `hint_varsize` skips the closure there, and the inner channel
+		// must not be turned for an operation the sibling walks allocate nothing for.
 		let out_wire = {
 			let mut instance_gen = self.instance_gen.borrow_mut();
 			let input_wires: Vec<_> = inputs
 				.iter()
 				.map(|elem| elem.to_wire(&mut instance_gen))
 				.collect();
-			instance_gen.hint_varsize(&input_wires, 1, move |vals| vec![f.call_native(vals)])[0]
+			let input_values: Option<Vec<F>> =
+				input_wires.iter().map(|wire| wire.value()).collect();
+			match input_values {
+				Some(input_values) => {
+					let value = self
+						.inner_channel
+						.compute_public_value(&input_values, f);
+					instance_gen.hint_varsize(&input_wires, 1, move |_| vec![value])[0]
+				}
+				None => {
+					instance_gen.hint_varsize(&input_wires, 1, move |vals| {
+						vec![f.call_native(vals)]
+					})[0]
+				}
+			}
 		};
 		CircuitElem::wire(&self.instance_gen, out_wire)
 	}
