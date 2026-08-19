@@ -99,6 +99,16 @@ where
 	/// is committed and there is a single sumcheck point, so the precomputed combined `FRIParams`
 	/// (`optimal_for_batch` over all oracle specs) serves the opening.
 	///
+	/// The channel underneath, for a caller that has to reach it mid-protocol.
+	///
+	/// [`finish`](Self::finish) hands it back at the end, which is enough for a caller that only
+	/// reads what it accumulated. A recursion replay is not one: it writes into the recorded
+	/// circuit's witness at the moment each value is produced, because the wires are consumed in
+	/// order and a value held back would fill a later wire.
+	pub fn channel_mut(&mut self) -> &mut Channel {
+		&mut self.channel
+	}
+
 	/// Returns the Merkle channel, so a caller can still reach what it accumulated.
 	pub fn finish(self) -> Result<Channel, Error> {
 		let Self {

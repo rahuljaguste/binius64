@@ -71,11 +71,6 @@ impl SpartanRecorder {
 		}
 	}
 
-	/// The circuit being recorded into.
-	pub fn shared(&self) -> Rc<Shared> {
-		Rc::clone(&self.shared)
-	}
-
 	/// The element a wire names.
 	pub fn elem(&self, wire: RecordedWire) -> &SymbolicElem {
 		&self.elems[wire.0 as usize]

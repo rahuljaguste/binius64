@@ -426,14 +426,6 @@ pub struct WitnessLayout<F: Field> {
 	pub(crate) constants: Vec<F>,
 	n_inout: u32,
 	n_derived: u32,
-	/// Every derived wire the builder allocated, pruned ones included.
-	///
-	/// [`Self::n_derived`] counts only those that kept a slot, so it cannot say whether a
-	/// generator walked the same allocation sequence: a generator that skips one allocation still
-	/// fills every live slot whenever the pruned tail absorbs the shortfall. This is the quantity
-	/// a generator has to match exactly, so it is kept rather than discarded with the liveness
-	/// flags.
-	n_derived_allocated: u32,
 	n_precommit: u32,
 	n_private: u32,
 	log_public: u32,
@@ -466,7 +458,6 @@ impl<F: Field> WitnessLayout<F> {
 			.collect::<HashMap<_, _>>();
 
 		let n_derived = derived_index_map.len() as u32;
-		let n_derived_allocated = derived_alive.len() as u32;
 		let n_public = n_constants + n_inout + n_derived;
 		let log_public = log2_ceil_usize(n_public as usize) as u32;
 
@@ -485,7 +476,6 @@ impl<F: Field> WitnessLayout<F> {
 			constants,
 			n_inout,
 			n_derived,
-			n_derived_allocated,
 			n_precommit,
 			n_private,
 			log_public,
@@ -546,16 +536,6 @@ impl<F: Field> WitnessLayout<F> {
 
 	pub const fn n_derived(&self) -> usize {
 		self.n_derived as usize
-	}
-
-	/// Every derived wire the builder allocated, pruned ones included.
-	///
-	/// A generator filling this layout must allocate exactly this many, because slots are found by
-	/// wire id: one allocation too few and every wire past that point takes its neighbour's id.
-	/// Comparing against [`Self::n_derived`] instead misses that, since the pruned tail hides a
-	/// small shortfall.
-	pub const fn n_derived_allocated(&self) -> usize {
-		self.n_derived_allocated as usize
 	}
 
 	pub const fn n_precommit(&self) -> usize {

@@ -402,14 +402,6 @@ impl Binius64BuilderChannel {
 		self.elem(element)
 	}
 
-	/// The circuit this channel records into.
-	///
-	/// For composing recordings: a wrapper channel that records alongside this one has to emit into
-	/// the same circuit, or the two produce unrelated fragments.
-	pub fn shared(&self) -> Rc<Shared> {
-		Rc::clone(&self.shared)
-	}
-
 	/// Consumes the channel and compiles what it recorded.
 	///
 	/// Every [`SymbolicElem`] and [`SymbolicWord`] derived from this channel must be dropped first:

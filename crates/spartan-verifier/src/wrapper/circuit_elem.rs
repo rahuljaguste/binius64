@@ -479,6 +479,31 @@ impl<F: Field, B: CircuitBuilder<Field = F>> FieldOps for CircuitElem<F, B> {
 		}
 
 		let inputs = elems.iter().collect::<Vec<_>>();
+		if std::env::var_os("BINIUS_TRACE_TRANSPOSE").is_some() {
+			let n_wire = inputs
+				.iter()
+				.filter(|e| matches!(e, Self::Wire { .. }))
+				.count();
+			let preview: Vec<String> = inputs
+				.iter()
+				.take(4)
+				.map(|e| match e {
+					Self::Constant(c) => format!("C{c:?}"),
+					Self::Wire { .. } => "W".to_string(),
+				})
+				.collect();
+			let bt = std::backtrace::Backtrace::force_capture().to_string();
+			let frames: Vec<&str> = bt
+				.lines()
+				.filter(|l| l.contains("binius") && !l.contains("circuit_elem"))
+				.take(4)
+				.collect();
+			let frames: Vec<String> = frames
+				.iter()
+				.map(|l| l.trim().split_whitespace().nth(1).unwrap_or(l).to_string())
+				.collect();
+			eprintln!("[transpose] {n_wire}/{} {}", inputs.len(), frames.join(" <- "));
+		}
 		let outputs = Self::combine_varlen(
 			&inputs,
 			degree,
