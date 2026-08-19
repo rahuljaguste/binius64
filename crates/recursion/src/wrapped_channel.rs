@@ -228,6 +228,13 @@ impl<'a> ZKWrappedBuilderChannel<'a> {
 		// are ignored, so a divergence in event order shows up nowhere until values are wrong.
 		// The channel-level dimensions are cheap to check exactly: the interaction must have
 		// allocated precisely the layout's inout and precommit wires.
+		//
+		// What each actually catches, from the mutation run: the inout segment is dense in the
+		// layout, so OVER-allocating inout dies at the frontend's bounds assert on the first
+		// out-of-range write, long before this — the inout check here is the backstop for
+		// UNDER-allocation, which writes nothing out of range. Precommit wires never touch the
+		// layout at all (`placeholder_precommit` resolves no slot), so for them this check is the
+		// only observer in either direction; a dropped key slot is caught here and nowhere else.
 		assert_eq!(
 			self.inout_alloc.n_wires() as usize,
 			self.outer_layout.n_inout(),
