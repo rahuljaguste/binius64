@@ -20,7 +20,8 @@ use binius_hash::StdHashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{Prover, zk_config::ZKProver};
 use binius_recursion::{
-	AggregationRecorder, Recorded, WitnessFillerChannel, ZKWrappedBuilderChannel,
+	AggregationRecorder, Binius64BuilderChannel, Recorded, WitnessFillerChannel,
+	ZKWrappedBuilderChannel,
 };
 use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript};
@@ -149,4 +150,75 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	verifier_1.verify(level_1_witness.inout(), &mut check).unwrap();
 	check.finalize().unwrap();
 	println!("LEVEL 1 proof verifies natively — a ZK leaf can sit under a recursion chain");
+
+	// --- level 2: verify the level-1 proof in circuit ---
+	//
+	// Level 1's proof is a plain Binius64 proof, so this is the ordinary recursion path — the same
+	// one `recursion_end_to_end` exercises — not the wrapped channel. Only the leaves are ZK.
+	//
+	// It must DELEGATE. Constraining the monster here would evaluate it over the level-1 system,
+	// which is linear in that system's 9.8M constraints at roughly 7.7 BMUL each: some 76M BMUL
+	// for the monster alone. Delegation is what makes a second level possible at all, which is the
+	// property this half of the spike is really testing.
+	let builder_channel = Binius64BuilderChannel::with_delegated_public_values();
+	let mut channel_2 = verifier_1.iop_compiler().create_channel(builder_channel);
+	let inout_2 = channel_2.observe_words(level_1_witness.inout());
+	verifier_1
+		.iop_verifier()
+		.verify(&inout_2, &mut channel_2)
+		.expect("the symbolic run records rather than checks");
+	let recorded_2: Recorded = channel_2.finish().unwrap().build();
+
+	let stat_2 = CircuitStat::collect(&recorded_2.circuit);
+	let constraints_2 =
+		stat_2.n_and_constraints + stat_2.n_bmul_constraints + stat_2.n_zero_constraints;
+	println!(
+		"LEVEL 2 (verifies the level-1 proof): {} gates, {} AND, {} BMUL, {} ZERO (sum {}), {} inout",
+		stat_2.n_gates,
+		stat_2.n_and_constraints,
+		stat_2.n_bmul_constraints,
+		stat_2.n_zero_constraints,
+		constraints_2,
+		recorded_2.circuit.constraint_system().n_inout,
+	);
+
+	// Delegation is what keeps level 2 from growing with level 1's size. If the claim were
+	// constrained instead, the monster alone would dominate everything measured above.
+	let claim_wires = recorded_2
+		.inputs
+		.iter()
+		.filter(|i| i.kind == "public_value" || i.kind == "public_value_input")
+		.count();
+	assert!(
+		claim_wires > 0,
+		"level 2 must delegate: a constrained monster over a 9.8M-constraint system is the \
+		 blow-up this level exists to avoid"
+	);
+
+	let mut filler_2 = recorded_2.circuit.new_witness_filler();
+	{
+		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof_1.clone());
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::with_delegated_public_values(
+			&mut transcript,
+			&mut filler_2,
+			recorded_2.inputs.clone(),
+		);
+		let mut channel = verifier_1.iop_compiler().create_channel(filler_channel);
+		let inout = channel.observe_words(level_1_witness.inout());
+		verifier_1.iop_verifier().verify(&inout, &mut channel).unwrap();
+		let filler_channel = channel.finish().unwrap();
+		assert!(
+			filler_channel.into_remaining().is_empty(),
+			"the level-2 replay must consume exactly what the level-2 recording laid down"
+		);
+		transcript.finalize().unwrap();
+	}
+	recorded_2
+		.circuit
+		.populate_wire_witness(&mut filler_2)
+		.expect("the level-2 circuit must be satisfied by the level-1 proof's replay");
+	println!(
+		"LEVEL 2 SATISFIED: a circuit verifying a proof that verifies a ZK leaf. \
+		 level 1 {constraints} constraints -> level 2 {constraints_2} constraints"
+	);
 }
