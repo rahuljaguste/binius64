@@ -299,6 +299,20 @@ impl AggregationRecorder {
 		);
 		let builder = self.shared.builder();
 		let leaves: Vec<&[Wire]> = statement_wires.chunks(statement_len).collect();
+		// The chunking must recover exactly the runs recorded, or this binds the wrong thing while
+		// appearing to work. Three ways that happens, all closed here: a `statement_len` that is
+		// wrong but still divides (fewer, wider chunks); calling this before every leaf is recorded
+		// (a prefix is bound and the shortfall shows only in the return value); and the degenerate
+		// single-chunk case, which asserts nothing at all. Returning the link count leaves all three
+		// to a caller who remembers to check, and silent vacuity is this code's recurring failure
+		// mode, so check it here instead.
+		assert_eq!(
+			leaves.len(),
+			self.next_run.get(),
+			"the statement layout recovers {} leaves but {} were recorded",
+			leaves.len(),
+			self.next_run.get()
+		);
 		for pair in leaves.windows(2) {
 			let (prev, next) = (pair[0], pair[1]);
 			for word in 0..root_words {

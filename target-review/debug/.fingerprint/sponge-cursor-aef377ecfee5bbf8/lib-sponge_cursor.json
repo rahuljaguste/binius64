@@ -1,0 +1,1 @@
+{"rustc":11722972603611519644,"features":"[]","declared_features":"[\"zeroize\"]","target":12775425605805367737,"profile":16983964994329486059,"path":18419574361395182780,"deps":[],"local":[{"CheckDepInfo":{"dep_info":"debug/.fingerprint/sponge-cursor-aef377ecfee5bbf8/dep-lib-sponge_cursor","checksum":false}}],"rustflags":[],"config":9396254390672932401,"compile_kind":0}

@@ -43,9 +43,12 @@
 //!
 //! The native wrapper computes a delegated public value natively and writes it into its derived
 //! slot; nothing else constrains it — the slot *is* the claim. Recording it as a wire the witness
-//! supplies (any form of `hint`) would let the prover choose it, and `public_eval` feeds
-//! `private_claim = batched_sum - public_eval - precommit_claim`, so choosing it chooses the
-//! private claim. Here the value is evaluated in recorded gates over [`SymbolicElem`]s —
+//! supplies (any form of `hint`) would let the prover choose it, and a chosen value propagates:
+//! the inner monster's leverage is `expected_eval = trace_eval * monster_eval` in the shift
+//! reduction (`verifier/src/protocols/shift/verify.rs`), so a free monster wire buys a free
+//! expected evaluation. The outer wiring eval has the same shape one layer up, where `public_eval`
+//! feeds `private_claim = batched_sum - public_eval - precommit_claim`. Either way the choice is
+//! not local to the slot. Here the value is evaluated in recorded gates over [`SymbolicElem`]s —
 //! [`FieldFn::call`] with the recorder's element type — and enters the public vector through
 //! [`SymbolicInstanceGenerator::derive_computed`], which allocates the one derived slot the
 //! siblings allocate and takes the caller's computed element rather than a free wire.
