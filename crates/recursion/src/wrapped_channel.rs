@@ -164,7 +164,9 @@ struct CollectedClaims(Vec<DelegatedClaimWires>);
 
 impl Drop for CollectedClaims {
 	fn drop(&mut self) {
-		debug_assert!(
+		// A hard error in release too, not a `debug_assert`: a guard that vanishes from the
+		// build that matters is not a guard, and the test pinning it cannot see the difference.
+		assert!(
 			self.0.is_empty() || std::thread::panicking(),
 			"a Collect run left {} inner-monster claim(s) undischarged: their value wires are \
 			 constrained by nothing until a batched discharge consumes them, so take the claims \

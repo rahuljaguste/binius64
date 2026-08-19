@@ -742,11 +742,14 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 /// The policy's own documentation calls taking them the caller's job, which is true and was the
 /// only thing enforcing it. This makes forgetting loud in debug builds rather than silent.
 ///
-/// Deliberately not a hard error: a caller unwinding from an earlier failure has every right to
-/// drop a half-built channel, so the check stands down while panicking.
+/// It stands down while panicking — a caller unwinding from an earlier failure has every right to
+/// drop a half-built channel — but is otherwise a hard error, in release as well as debug. It was
+/// a `debug_assert` until a release run showed what that meant: the test that pins this guard
+/// (`dropping_collected_inner_claims_untaken_is_loud`) passed only because the profile compiled the
+/// check in, so a production build had no guard at all and no test could tell.
 impl Drop for Binius64BuilderChannel {
 	fn drop(&mut self) {
-		debug_assert!(
+		assert!(
 			!(self.public_values == PublicValuePolicy::Collect
 				&& self.undischarged_claims() > 0
 				&& !std::thread::panicking()),

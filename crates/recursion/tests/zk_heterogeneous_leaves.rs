@@ -31,7 +31,11 @@ use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{config::StdChallenger, zk_config::ZKVerifier};
 use rand::{SeedableRng, rngs::StdRng};
 
-const LOG_INV_RATE: usize = 1;
+/// Rate 2, not 1: measured 1.37x fewer constraints in the recorded leaf (9,820,589 -> 7,155,330),
+/// a 22% smaller leaf proof, and half the recording time, for 26% more client proving. Security is
+/// unchanged — `calculate_n_test_queries` trades redundancy against query count to hold 96 bits.
+/// See `rate_probe.rs`.
+const LOG_INV_RATE: usize = 2;
 
 /// Circuit A: `n` public words, each the AND of two witnesses.
 fn circuit_and(n: usize) -> (Circuit, Vec<[Wire; 3]>) {
