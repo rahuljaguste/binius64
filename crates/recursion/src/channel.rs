@@ -7,7 +7,7 @@ use std::{array, rc::Rc};
 use binius_circuits::{bytes::swap_bytes_32, multiplexer::multi_wire_multiplex};
 use binius_core::word::Word;
 use binius_field::{BinaryField128bGhash as B128, Field, FieldOps, util::FieldFn};
-use binius_frontend::{Circuit, CircuitBuilder};
+use binius_frontend::{Circuit, CircuitBuilder, Wire};
 use binius_hash::StdHashSuite;
 use binius_iop::{
 	merkle_channel::{self, MerkleIPVerifierChannel},
@@ -242,6 +242,71 @@ impl AggregationRecorder {
 			PublicValuePolicy::Delegate,
 			Some("batched_discharge".to_string()),
 		)
+	}
+
+	/// Binds the recorded leaves into an ordered chain of state transitions.
+	///
+	/// Aggregating k proofs shows that each verifies. It does not, on its own, say they belong
+	/// together: nothing stops two leaves describing incompatible histories, so the aggregate
+	/// means "these k things are true" rather than "this batch advanced the state from A to B".
+	///
+	/// This supplies the missing part. Each leaf's statement is expected to begin with two state
+	/// roots of `root_words` words each — the root it starts from, then the root it ends at — and
+	/// this asserts that consecutive leaves meet: leaf *i* starts where leaf *i-1* ended. The
+	/// endpoints need no publishing; [`WordIPVerifierChannel::observe_words`] already puts every
+	/// statement word on an inout wire, so a verifier reads the first leaf's prior root and the
+	/// last leaf's new root straight off the aggregate's public statement.
+	///
+	/// Equality is free here in the way that matters: `a == b` is `a XOR b == 0`, and XOR rides
+	/// the operand structure, so each link costs `root_words` ZERO constraints and no
+	/// multiplications. Binding a batch is a rounding error against a ~10M-constraint leaf.
+	///
+	/// Returns the number of links asserted — `k - 1` for k leaves — so a caller can guard against
+	/// binding a chain that has no links to assert.
+	///
+	/// # What this does and does not prove
+	///
+	/// It proves the roots **chain**. It does not prove any transition is **valid**: a leaf may
+	/// claim whatever `new_root` it likes, and this only forces its successor to start there.
+	/// Validity — that the new root really is the old one with the right notes inserted and
+	/// nullifiers consumed — belongs to the transaction-semantics layer above this one.
+	///
+	/// # Panics
+	///
+	/// If a statement cannot hold two roots, or if the recorded statement wires do not divide
+	/// evenly into `statement_len` — either means the layout passed here is not the one recorded.
+	pub fn bind_state_chain(&self, statement_len: usize, root_words: usize) -> usize {
+		assert!(
+			statement_len >= 2 * root_words,
+			"a statement of {statement_len} words cannot carry two {root_words}-word roots"
+		);
+		let statement_wires: Vec<Wire> = self
+			.shared
+			.inputs()
+			.iter()
+			.filter(|input| input.kind == "observe_words")
+			.map(|input| input.wire)
+			.collect();
+		assert!(
+			!statement_wires.is_empty(),
+			"no statement wires recorded: bind the chain after recording the leaves, not before"
+		);
+		assert_eq!(
+			statement_wires.len() % statement_len,
+			0,
+			"{} recorded statement wires do not divide into {statement_len}-word statements",
+			statement_wires.len()
+		);
+		let builder = self.shared.builder();
+		let leaves: Vec<&[Wire]> = statement_wires.chunks(statement_len).collect();
+		for pair in leaves.windows(2) {
+			let (prev, next) = (pair[0], pair[1]);
+			for word in 0..root_words {
+				// `prev`'s new root is its second root; `next`'s prior root is its first.
+				builder.assert_eq("state_chain", prev[root_words + word], next[word]);
+			}
+		}
+		leaves.len().saturating_sub(1)
 	}
 
 	/// Compiles everything recorded so far.
