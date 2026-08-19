@@ -13,7 +13,10 @@
 //! numbers it prints are what decide whether ZK leaves can sit under a recursion chain on this
 //! hardware.
 
-use binius_core::{constraint_system::ValueVec, word::Word};
+use binius_core::{
+	constraint_system::{InoutSegment, ValueVec},
+	word::Word,
+};
 use binius_field::arch::OptimalPackedB128;
 use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire};
 use binius_hash::StdHashSuite;
@@ -25,7 +28,12 @@ use binius_recursion::{
 };
 use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript};
-use binius_verifier::{Verifier, config::StdChallenger, zk_config::ZKVerifier};
+use binius_verifier::{
+	Verifier,
+	config::StdChallenger,
+	delegated_claim::{Error as DischargeError, claim_words, discharge_all},
+	zk_config::ZKVerifier,
+};
 use rand::{SeedableRng, rngs::StdRng};
 
 const LOG_INV_RATE: usize = 1;
@@ -220,5 +228,58 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	println!(
 		"LEVEL 2 SATISFIED: a circuit verifying a proof that verifies a ZK leaf. \
 		 level 1 {constraints} constraints -> level 2 {constraints_2} constraints"
+	);
+
+	// --- close the loop: prove level 2, then discharge what it delegated ---
+	let level_2_witness: ValueVec = filler_2.into_value_vec();
+	let verifier_2 = Verifier::<StdHashSuite>::setup(
+		recorded_2.circuit.constraint_system().clone(),
+		LOG_INV_RATE,
+	)
+	.unwrap();
+	let prover_2 = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier_2.clone()).unwrap();
+	let mut transcript_2 = ProverTranscript::new(StdChallenger::default());
+	prover_2.prove(&level_2_witness, &mut transcript_2).unwrap();
+	let proof_2 = transcript_2.finalize();
+	let mut check_2 = VerifierTranscript::new(StdChallenger::default(), proof_2.clone());
+	verifier_2.verify(level_2_witness.inout(), &mut check_2).unwrap();
+	check_2.finalize().unwrap();
+	println!("LEVEL 2 PROVED: {} proof bytes", proof_2.len());
+
+	// A satisfied delegating circuit is not yet a sound one: level 2 took the monster as a free
+	// wire and published a claim instead of constraining it. Nothing above has checked that claim
+	// yet, so until this discharge runs, level 2 proves only that SOME value sat on that wire.
+	let level_1_cs = verifier_1.constraint_system();
+	let public_2 = level_2_witness.inout();
+	let n_statement_2 = level_1_witness.inout().len();
+	assert_eq!(
+		discharge_all(level_1_cs, InoutSegment::Public, public_2, n_statement_2),
+		Ok(1),
+		"the claim level 2 published must be the evaluation it says it is"
+	);
+
+	// Two forgeries the discharge must refuse. Both are past the first gate by construction: the
+	// level-2 proof itself is untouched and still verifies: only the claim is wrong.
+	let mut tampered = public_2.to_vec();
+	let value_lo = tampered.len() - 2;
+	tampered[value_lo] = Word(tampered[value_lo].0 ^ 1);
+	assert_eq!(
+		discharge_all(level_1_cs, InoutSegment::Public, &tampered, n_statement_2),
+		Err(DischargeError::Mismatch),
+		"a claimed value that is not the evaluation must be rejected"
+	);
+
+	let mut moved = public_2.to_vec();
+	let point_start = moved.len() - claim_words(level_1_cs, InoutSegment::Public);
+	moved[point_start] = Word(moved[point_start].0 ^ 1);
+	assert_eq!(
+		discharge_all(level_1_cs, InoutSegment::Public, &moved, n_statement_2),
+		Err(DischargeError::Mismatch),
+		"an honest value claimed at a point it was not evaluated at must be rejected"
+	);
+
+	println!(
+		"LEVEL 2 CLOSED: proved, and its delegated claim discharges natively \
+		 (tampered value and moved point both refused)"
 	);
 }
