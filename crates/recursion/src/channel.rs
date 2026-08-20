@@ -953,6 +953,25 @@ impl MerkleIPVerifierChannel<B128> for Binius64BuilderChannel {
 			// Hashes the leaf, climbs the branch, then matches the layer entry the index addresses.
 			let builder = self.merkle_subcircuit("opening");
 			let index = index.to_wire(&builder);
+
+			// The climb consumes one index bit per level and the remainder addresses the layer, so
+			// the index must fit in `tree_depth` bits. `sample_bits` masks to its own width with a
+			// real gate, so an index is never wider than it was sampled — but nothing ties that
+			// width to THIS commitment's depth. The fit is `index_bits() - sum(fold arities)`
+			// against `tree_depth`, maintained across FRI rounds in `fri/verify.rs` and asserted
+			// nowhere. Were it ever to drift high, `layer_index` would run past the layer and the
+			// multiplexer would select on the low bits: the circuit would verify a leaf at a
+			// different position than the transcript named, and stay satisfiable doing it.
+			//
+			// Both sides of the fit are protocol parameters, so no prover reaches this — it is a
+			// parameter-change hazard, not an attack. Constraining it here is a shift and one
+			// assertion per opening against a leaf of millions, and it turns a silent wrong answer
+			// into an unsatisfiable circuit. Tracking the width in `SymbolicWord` instead would
+			// carry provenance through every word in the channel to prove the same thing.
+			builder.assert_zero(
+				"index_fits_tree_depth",
+				builder.shr(index, tree_depth as u32),
+			);
 			merkle::verify_opening(
 				&builder,
 				index,
