@@ -878,21 +878,18 @@ impl MerkleIPVerifierChannel<B128> for Binius64BuilderChannel {
 		depth: usize,
 	) -> Result<Commitment, merkle_channel::Error> {
 		// `Blake3HashSuite` gives leaves and inner nodes no domain separation: a node is plain
-		// `blake3` over its two 32-byte children concatenated, and a leaf is plain `blake3` over
-		// its elements. A leaf of exactly 64 bytes therefore hashes identically to some node, and a
-		// prover could offer one where the other is expected. Nothing in the scheme prevents it;
-		// what prevents it here is that the ZK BaseFold channel fixes `log_batch_size = 1`, so a
-		// leaf is two elements. That is a coincidence of configuration, not a property of the hash,
-		// and it was unasserted until now — so assert it, and fail loudly the day a batch size
-		// changes rather than silently weakening the tree. The real fix belongs in
-		// `Blake3HashSuite`, but that changes the native scheme and so every proof.
-		const NODE_BYTES: usize = 64;
-		assert_ne!(
-			leaf_size * (ELEMENT_WORDS * Word::BYTES),
-			NODE_BYTES,
-			"a {leaf_size}-element leaf serializes to exactly an inner node's 64 bytes, which this \
-			 hash suite cannot tell apart"
-		);
+		// `blake3` over its two 32-byte children concatenated, and a leaf is plain `blake3` over its
+		// elements, so a four-element leaf hashes identically to some node. That is NOT hypothetical
+		// here — the plain recursion path commits with four-element leaves, and an assertion added on
+		// the assumption it did not fired across six tests in 0.02s.
+		//
+		// What makes it safe is structural, and worth stating because the obvious guard is the wrong
+		// one: both `leaf_size` and `depth` come from the oracle spec, not from the proof, and
+		// `verify_opening` asserts the branch is exactly `tree_depth - layer_depth` long. A prover
+		// cannot offer a node where a leaf is expected without changing how many levels are climbed,
+		// and that count is fixed and checked. The SHA-256 sibling does not rely on this — it
+		// domain-separates via its compression IV — so the property is BLAKE3-specific and would be
+		// worth revisiting if either dimension ever became prover-influenced.
 
 		// The native reads a root through `message()`, so it is absorbed. The layer, branch and
 		// leaf digests below are not: those come from `decommitment()`, which reads without
