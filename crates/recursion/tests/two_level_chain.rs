@@ -23,7 +23,7 @@ use binius_core::{
 };
 use binius_field::{Field, arch::OptimalPackedB128};
 use binius_frontend::{Circuit, CircuitBuilder, Wire, WitnessFiller};
-use binius_hash::StdHashSuite;
+use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{
 	Prover,
@@ -78,13 +78,13 @@ fn crc64_circuit() -> (Circuit, [Wire; N_INPUT_WORDS]) {
 }
 
 struct Proved {
-	verifier: Verifier<StdHashSuite>,
+	verifier: Verifier<Blake3HashSuite>,
 	witness: ValueVec,
 	proof: Vec<u8>,
 }
 
-fn prove_witness(verifier: &Verifier<StdHashSuite>, witness: ValueVec) -> Proved {
-	let prover = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier.clone()).unwrap();
+fn prove_witness(verifier: &Verifier<Blake3HashSuite>, witness: ValueVec) -> Proved {
+	let prover = Prover::<OptimalPackedB128, Blake3HashSuite>::setup(verifier.clone()).unwrap();
 	let mut transcript = ProverTranscript::new(StdChallenger::default());
 	prover.prove(&witness, &mut transcript).unwrap();
 	let proof = transcript.finalize();
@@ -107,7 +107,7 @@ fn prove_crc64_message(message: [u64; N_INPUT_WORDS]) -> Proved {
 	circuit.populate_wire_witness(&mut filler).unwrap();
 	let witness = filler.into_value_vec();
 	let verifier =
-		Verifier::<StdHashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE).unwrap();
+		Verifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE).unwrap();
 	prove_witness(&verifier, witness)
 }
 
@@ -146,7 +146,7 @@ fn fill_level_1(recorded: &Recorded, leaf: &Proved) -> ValueVec {
 	{
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
 		let filler_channel =
-			WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::with_collected_public_values(
+			WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::with_collected_public_values(
 				&mut transcript,
 				&mut filler,
 				remaining,
@@ -183,7 +183,7 @@ fn fill_level_1(recorded: &Recorded, leaf: &Proved) -> ValueVec {
 	let batch_proof = prover_transcript.finalize();
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), batch_proof);
 	let filler_channel =
-		WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::with_delegated_public_values(
+		WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
 			&mut transcript,
 			&mut filler,
 			remaining,
@@ -217,7 +217,7 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 
 	let recorded_1 = record_level_1(&leaf_a);
 	let verifier_1 =
-		Verifier::<StdHashSuite>::setup(recorded_1.circuit.constraint_system().clone(), LOG_INV_RATE)
+		Verifier::<Blake3HashSuite>::setup(recorded_1.circuit.constraint_system().clone(), LOG_INV_RATE)
 			.unwrap();
 	let level_1_statement = recorded_1.circuit.constraint_system().n_inout;
 	assert_eq!(
@@ -306,7 +306,7 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		for child in children {
 			let mut transcript =
 				VerifierTranscript::new(StdChallenger::default(), child.proof.clone());
-			let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::
+			let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::
 				with_collected_public_values(&mut transcript, &mut filler, remaining);
 			let mut channel = verifier_1.iop_compiler().create_channel(filler_channel);
 			let statement = channel.observe_words(child.witness.inout());
@@ -344,7 +344,7 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		let batch_proof = prover_transcript.finalize();
 
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), batch_proof);
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::
 			with_delegated_public_values(&mut transcript, &mut filler, remaining);
 		let channel =
 			replay_batched_basis_discharge(filler_channel, &groups, &bound, &lowered)?;
@@ -452,7 +452,7 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 			let mut transcript =
 				VerifierTranscript::new(StdChallenger::default(), child_a.proof.clone());
 			let mut sink = recorded_2.circuit.new_witness_filler();
-			let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::
+			let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::
 				with_collected_public_values(&mut transcript, &mut sink, recorded_2.inputs.clone());
 			let mut channel = verifier_1.iop_compiler().create_channel(filler_channel);
 			let inout = channel.observe_words(child_a.witness.inout());

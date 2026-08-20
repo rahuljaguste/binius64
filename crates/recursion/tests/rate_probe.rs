@@ -18,7 +18,7 @@ use std::time::Instant;
 use binius_core::word::Word;
 use binius_field::arch::OptimalPackedB128;
 use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire};
-use binius_hash::StdHashSuite;
+use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::zk_config::ZKProver;
 use binius_recursion::{AggregationRecorder, Recorded, ZKWrappedBuilderChannel};
@@ -50,14 +50,14 @@ fn recorded_leaf_cost_by_rate() {
 	let mut baseline = 0usize;
 	for rate in [1usize, 2, 3] {
 		let zk =
-			match ZKVerifier::<StdHashSuite>::setup(circuit.constraint_system().clone(), rate) {
+			match ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), rate) {
 				Ok(zk) => zk,
 				Err(e) => {
 					println!("rate {rate}: setup refused — {e:?}");
 					continue;
 				}
 			};
-		let prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk).unwrap();
+		let prover = ZKProver::<OptimalPackedB128, Blake3HashSuite>::setup(&zk).unwrap();
 
 		// Client side: prove and ZK-wrap one leaf.
 		let witness = {

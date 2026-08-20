@@ -19,7 +19,7 @@ use std::time::Instant;
 use binius_core::{constraint_system::ValueVec, word::Word};
 use binius_field::arch::OptimalPackedB128;
 use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire};
-use binius_hash::StdHashSuite;
+use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{Prover, zk_config::ZKProver};
 use binius_recursion::{
@@ -66,9 +66,9 @@ fn ms(d: std::time::Duration) -> f64 {
 fn one_recording_serves_many_batches() {
 	println!("\nRecording reuse — release profile\n");
 	let (circuit, wires) = inner_circuit();
-	let zk = ZKVerifier::<StdHashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+	let zk = ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
 		.unwrap();
-	let zk_prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk).unwrap();
+	let zk_prover = ZKProver::<OptimalPackedB128, Blake3HashSuite>::setup(&zk).unwrap();
 
 	// --- one-time: the template. Paid once per batch shape, not per batch. ---
 	let t = Instant::now();
@@ -90,12 +90,12 @@ fn one_recording_serves_many_batches() {
 	let record = t.elapsed();
 
 	let t = Instant::now();
-	let verifier = Verifier::<StdHashSuite>::setup(
+	let verifier = Verifier::<Blake3HashSuite>::setup(
 		recorded.circuit.constraint_system().clone(),
 		LOG_INV_RATE,
 	)
 	.unwrap();
-	let prover = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier.clone()).unwrap();
+	let prover = Prover::<OptimalPackedB128, Blake3HashSuite>::setup(verifier.clone()).unwrap();
 	let setup = t.elapsed();
 
 	let stat = CircuitStat::collect(&recorded.circuit);
@@ -138,7 +138,7 @@ fn one_recording_serves_many_batches() {
 		{
 			let mut transcript =
 				VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
-			let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::new(
+			let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
 				&mut transcript,
 				&mut filler,
 				recorded.inputs.clone(),

@@ -19,7 +19,7 @@ use digest::Output;
 
 use crate::{
 	channel::PublicValuePolicy,
-	merkle::{DIGEST_WORDS, digest_words},
+	merkle_blake3::{DIGEST_WORDS, digest_words},
 	shared::Input,
 };
 

@@ -18,7 +18,7 @@ use binius_core::{
 };
 use binius_field::{Field, Random, arch::OptimalPackedB128};
 use binius_frontend::{Circuit, CircuitBuilder, Wire, WitnessFiller};
-use binius_hash::StdHashSuite;
+use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{
 	Prover, delegated_batch::prove_batched_discharge, protocols::shift::build_key_collection,
@@ -75,7 +75,7 @@ fn crc64_circuit() -> Crc64 {
 }
 
 struct Proved {
-	verifier: Verifier<StdHashSuite>,
+	verifier: Verifier<Blake3HashSuite>,
 	witness: ValueVec,
 	proof: Vec<u8>,
 }
@@ -90,9 +90,9 @@ fn prove_crc64_message(message: [u64; N_INPUT_WORDS]) -> Proved {
 	let witness = filler.into_value_vec();
 
 	let verifier =
-		Verifier::<StdHashSuite>::setup(crc64.circuit.constraint_system().clone(), LOG_INV_RATE)
+		Verifier::<Blake3HashSuite>::setup(crc64.circuit.constraint_system().clone(), LOG_INV_RATE)
 			.unwrap();
-	let prover = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier.clone()).unwrap();
+	let prover = Prover::<OptimalPackedB128, Blake3HashSuite>::setup(verifier.clone()).unwrap();
 
 	let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 	prover.prove(&witness, &mut prover_transcript).unwrap();
@@ -135,7 +135,7 @@ fn replay_aggregate(proofs: &[Proved], recorded: &Recorded, filler: &mut Witness
 		let mut transcript =
 			VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
 		let filler_channel =
-			WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::with_delegated_public_values(
+			WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
 				&mut transcript,
 				filler,
 				remaining,
@@ -486,7 +486,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 			let mut transcript =
 				VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
 			let filler_channel =
-				Filler::<_, StdChallenger, StdHashSuite>::with_collected_public_values(
+				Filler::<_, StdChallenger, Blake3HashSuite>::with_collected_public_values(
 					&mut transcript,
 					&mut filler,
 					remaining,
@@ -536,7 +536,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 		}
 
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), batch_proof.clone());
-		let filler_channel = Filler::<_, StdChallenger, StdHashSuite>::with_delegated_public_values(
+		let filler_channel = Filler::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
 			&mut transcript,
 			&mut filler,
 			remaining,
@@ -740,7 +740,7 @@ fn a_collect_build_rejects_a_delegate_replay() {
 
 	let mut filler = recorded.circuit.new_witness_filler();
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-	let filler_channel = binius_recursion::WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::
+	let filler_channel = binius_recursion::WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::
 		with_delegated_public_values(&mut transcript, &mut filler, recorded.inputs.clone());
 	let mut channel = proved
 		.verifier
@@ -769,7 +769,7 @@ fn a_delegate_build_rejects_a_collect_replay() {
 
 	let mut filler = recorded.circuit.new_witness_filler();
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-	let filler_channel = binius_recursion::WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::
+	let filler_channel = binius_recursion::WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::
 		with_collected_public_values(&mut transcript, &mut filler, recorded.inputs.clone());
 	let mut channel = proved
 		.verifier

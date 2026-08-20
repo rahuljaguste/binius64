@@ -4,11 +4,11 @@
 
 use std::{array, rc::Rc};
 
-use binius_circuits::{bytes::swap_bytes_32, multiplexer::multi_wire_multiplex};
+use binius_circuits::multiplexer::multi_wire_multiplex;
 use binius_core::word::Word;
 use binius_field::{BinaryField128bGhash as B128, Field, FieldOps, util::FieldFn};
 use binius_frontend::{Circuit, CircuitBuilder, Wire};
-use binius_hash::StdHashSuite;
+use binius_hash::Blake3HashSuite;
 use binius_iop::{
 	merkle_channel::{self, MerkleIPVerifierChannel},
 	merkle_tree::{BinaryMerkleTreeScheme, MerkleTreeScheme},
@@ -17,7 +17,7 @@ use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, 
 
 use crate::{
 	challenger::Sha256Challenger,
-	merkle::{self, Digest, ELEMENT_WORDS, Element},
+	merkle_blake3::{self as merkle, Digest, ELEMENT_WORDS, Element},
 	shared::Shared,
 	symbolic::{SymbolicElem, SymbolicWord},
 };
@@ -89,7 +89,7 @@ pub struct Binius64BuilderChannel {
 	/// How many assertions have been recorded, so each gets a distinct name.
 	n_assertions: usize,
 	/// Consulted only for the layer depth an opening decommits to, so no tree is ever built.
-	scheme: BinaryMerkleTreeScheme<B128, StdHashSuite>,
+	scheme: BinaryMerkleTreeScheme<B128, Blake3HashSuite>,
 	/// Merkle verifications emitted so far, used to name subcircuits.
 	n_merkle_checks: usize,
 	/// Where this run's gates are emitted.
@@ -456,17 +456,22 @@ impl Binius64BuilderChannel {
 
 	/// Allocates a digest as circuit inputs and absorbs its 32 bytes, as a transcript message does.
 	///
-	/// The two conventions disagree, and silently. [`digest_words`](crate::merkle::digest_words)
-	/// packs a digest as two *big-endian* 32-bit words to a wire, the order a SHA-256 schedule
-	/// consumes; the challenger reads a word wire as eight *little-endian* stream bytes and
-	/// byte-reverses each half on the way in. Absorbing the wire as it stands would reverse
-	/// already-reversed bytes and commit to the wrong 32 bytes, against a replay making the same
-	/// mistake — satisfiable, and bound to nothing. Reversing first cancels that.
+	/// The conventions agree here, and the agreement is load-bearing.
+	/// [`digest_words`](crate::merkle_blake3::digest_words) packs a digest as eight *little-endian*
+	/// bytes to a wire, and [`absorb_word`] takes exactly that — "eight stream bytes held
+	/// little-endian in one wire" — reversing each 32-bit half itself on the way in. So the wire is
+	/// absorbed as it stands.
+	///
+	/// The SHA-256 sibling could not: it packs two *big-endian* 32-bit words to a wire, the order a
+	/// SHA-256 schedule consumes, so it reverses first to cancel the challenger's own reversal.
+	/// Getting that wrong is silent — a replay makes the same mistake, so the circuit stays
+	/// satisfiable while committing to the wrong 32 bytes and binding nothing. Do not add a
+	/// reversal here on the assumption that the sibling's is missing.
+	///
+	/// [`absorb_word`]: crate::challenger::Sha256Challenger
 	fn observe_digest(&mut self, kind: &'static str) -> Digest {
 		let digest = self.input_digest(kind);
-		let builder = &self.builder;
-		let stream: Digest = digest.map(|wire| swap_bytes_32(builder, wire));
-		self.challenger.observe_words(&stream);
+		self.challenger.observe_words(&digest);
 		digest
 	}
 
@@ -872,6 +877,23 @@ impl MerkleIPVerifierChannel<B128> for Binius64BuilderChannel {
 		leaf_size: usize,
 		depth: usize,
 	) -> Result<Commitment, merkle_channel::Error> {
+		// `Blake3HashSuite` gives leaves and inner nodes no domain separation: a node is plain
+		// `blake3` over its two 32-byte children concatenated, and a leaf is plain `blake3` over
+		// its elements. A leaf of exactly 64 bytes therefore hashes identically to some node, and a
+		// prover could offer one where the other is expected. Nothing in the scheme prevents it;
+		// what prevents it here is that the ZK BaseFold channel fixes `log_batch_size = 1`, so a
+		// leaf is two elements. That is a coincidence of configuration, not a property of the hash,
+		// and it was unasserted until now — so assert it, and fail loudly the day a batch size
+		// changes rather than silently weakening the tree. The real fix belongs in
+		// `Blake3HashSuite`, but that changes the native scheme and so every proof.
+		const NODE_BYTES: usize = 64;
+		assert_ne!(
+			leaf_size * (ELEMENT_WORDS * Word::BYTES),
+			NODE_BYTES,
+			"a {leaf_size}-element leaf serializes to exactly an inner node's 64 bytes, which this \
+			 hash suite cannot tell apart"
+		);
+
 		// The native reads a root through `message()`, so it is absorbed. The layer, branch and
 		// leaf digests below are not: those come from `decommitment()`, which reads without
 		// observing, because the root already binds them.

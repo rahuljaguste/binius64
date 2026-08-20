@@ -27,7 +27,7 @@
 use binius_core::{constraint_system::ValueVec, word::Word};
 use binius_field::{BinaryField128bGhash as B128, Field, util::FieldFn};
 use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire, WitnessFiller};
-use binius_hash::StdHashSuite;
+use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::zk_config::ZKProver;
 use binius_core::constraint_system::InoutSegment;
@@ -82,8 +82,8 @@ fn witness_for(circuit: &Circuit, wires: &[[Wire; 3]], word: Word) -> ValueVec {
 }
 
 struct ZkFixture {
-	zk: ZKVerifier<StdHashSuite>,
-	prover: ZKProver<binius_field::arch::OptimalPackedB128, StdHashSuite>,
+	zk: ZKVerifier<Blake3HashSuite>,
+	prover: ZKProver<binius_field::arch::OptimalPackedB128, Blake3HashSuite>,
 	circuit: Circuit,
 	wires: Vec<[Wire; 3]>,
 }
@@ -91,7 +91,7 @@ struct ZkFixture {
 fn zk_fixture() -> ZkFixture {
 	let (circuit, wires) = inner_circuit();
 	let zk =
-		ZKVerifier::<StdHashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+		ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
 			.unwrap();
 	let prover = ZKProver::setup(&zk).unwrap();
 	ZkFixture {
@@ -128,7 +128,7 @@ fn prove_leaf(fx: &ZkFixture, word: Word, seed: u64) -> Leaf {
 /// off the builder channel before it is dropped, and parsed to plain sizes before the recorder is
 /// built — the elements hold weak handles.
 fn record_leaf(
-	zk: &ZKVerifier<StdHashSuite>,
+	zk: &ZKVerifier<Blake3HashSuite>,
 	recorder: &AggregationRecorder,
 	statement: &[Word],
 ) -> Vec<(usize, [binius_frontend::Wire; 4])> {
@@ -140,7 +140,7 @@ fn record_leaf(
 /// wiring, under a collecting recorder). Collected claim wires are parsed to sizes and dropped —
 /// callers that record to measure discard them deliberately.
 fn record_leaf_with_inner_policy(
-	zk: &ZKVerifier<StdHashSuite>,
+	zk: &ZKVerifier<Blake3HashSuite>,
 	recorder: &AggregationRecorder,
 	statement: &[Word],
 	inner_policy: PublicValuePolicy,
@@ -202,7 +202,7 @@ fn replay_leaves(
 			VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
 		let filler_channel = match policy {
 			PublicValuePolicy::Constrain => {
-				WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::new(
+				WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
 					&mut transcript,
 					filler,
 					remaining,
@@ -549,7 +549,7 @@ fn two_zk_leaves_under_collect_check_out_but_the_discharge_has_no_vocabulary_for
 fn single_leaf_policy_census() {
 	let (circuit, _) = inner_circuit();
 	let zk =
-		ZKVerifier::<StdHashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+		ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
 			.unwrap();
 	let statement = vec![Word::ZERO; N_INOUT];
 
@@ -667,7 +667,7 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 		// recording (Constrain here), the wrapper's mode with the INNER one (Collect). The
 		// wrapper hands each computed inner value to the filler's collect hook, which fills the
 		// free wires and keeps the claim.
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::new(
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
 			&mut transcript,
 			&mut filler,
 			remaining,
@@ -715,7 +715,7 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), batch_proof);
 	let filler_channel =
-		WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::with_delegated_public_values(
+		WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
 			&mut transcript,
 			&mut filler,
 			remaining,
@@ -759,7 +759,7 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 		for leaf in &leaves {
 			let mut transcript =
 				VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
-			let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::new(
+			let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
 				&mut transcript,
 				&mut filler,
 				remaining,
@@ -794,7 +794,7 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 			},
 		);
 		let filler_channel =
-			WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::with_delegated_public_values(
+			WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
 				&mut transcript2,
 				&mut filler,
 				remaining,
@@ -848,7 +848,7 @@ fn inner_monster_slope_census() {
 		let circuit = inner_with_n_ands(n);
 		let cs = circuit.constraint_system().clone();
 		let n_constraints = cs.and_constraints.len();
-		let zk = ZKVerifier::<StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
+		let zk = ZKVerifier::<Blake3HashSuite>::setup(cs, LOG_INV_RATE).unwrap();
 		let statement = vec![Word::ZERO; N_INOUT];
 
 		let mut stats: [Option<CircuitStat>; 2] = [None, None];
@@ -937,7 +937,7 @@ fn inner_monster_slope_census() {
 fn dropping_collected_inner_claims_untaken_is_loud() {
 	let (circuit, _) = inner_circuit();
 	let zk =
-		ZKVerifier::<StdHashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+		ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
 			.unwrap();
 	let statement = vec![Word::ZERO; N_INOUT];
 	let recorder = AggregationRecorder::new();

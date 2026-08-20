@@ -17,7 +17,7 @@
 use binius_core::{constraint_system::ConstraintSystem, word::Word};
 use binius_field::{BinaryField128bGhash as B128, Field, util::FieldFn};
 use binius_frontend::{CircuitBuilder, CircuitStat, Wire};
-use binius_hash::StdHashSuite;
+use binius_hash::Blake3HashSuite;
 use binius_iop::{
 	fri::FRIParams,
 	merkle_channel::{Error as MerkleError, MerkleIPVerifierChannel},
@@ -219,7 +219,7 @@ impl MerkleIPVerifierChannel<B128> for CountingChannel {
 // ---------------------------------------------------------------------------------------------
 
 /// Event trace of the plain (transparent) verify.
-fn trace_plain(verifier: &Verifier<StdHashSuite>) -> Counts {
+fn trace_plain(verifier: &Verifier<Blake3HashSuite>) -> Counts {
 	let counting = CountingChannel::default();
 	let mut ch = verifier.iop_compiler().create_channel(counting);
 	let inout = ch.observe_words(&vec![Word::ZERO; verifier.constraint_system().n_inout]);
@@ -233,7 +233,7 @@ fn trace_plain(verifier: &Verifier<StdHashSuite>) -> Counts {
 /// This mirrors `ZKVerifier::verify` / `ZKWrappedVerifierChannel` exactly, except that the
 /// wrapper's one extra `recv_one` per inner `verify_oracle_relation` (the decrypted evaluation)
 /// is not replayed here; the caller accounts for it separately (one element per inner relation).
-fn trace_zk(zk: &ZKVerifier<StdHashSuite>) -> Counts {
+fn trace_zk(zk: &ZKVerifier<Blake3HashSuite>) -> Counts {
 	let counting = CountingChannel::default();
 	let mut ch = zk.basefold_compiler().create_channel(counting);
 
@@ -338,7 +338,7 @@ fn challenger_model(c: &Counts) -> String {
 ///
 /// Leaf hashing is `697` AND for one 64-byte-padded block plus ~`396` per further block.
 fn merkle_model(c: &Counts) -> String {
-	let scheme = BinaryMerkleTreeScheme::<B128, StdHashSuite>::new();
+	let scheme = BinaryMerkleTreeScheme::<B128, Blake3HashSuite>::new();
 	let leaf_and = |elems: usize| {
 		let blocks = (elems * 16 + 9).div_ceil(64);
 		697.0 + 396.0 * (blocks as f64 - 1.0)
@@ -375,19 +375,19 @@ fn measure_at_rate(name: &str, cs: ConstraintSystem, log_inv_rate: usize) {
 		cs.n_inout,
 		cs.and_constraints.len(),
 		cs.imul_constraints.len(),
-		Verifier::<StdHashSuite>::setup(cs.clone(), log_inv_rate)
+		Verifier::<Blake3HashSuite>::setup(cs.clone(), log_inv_rate)
 			.unwrap()
 			.log_witness_words(),
 	);
 
 	// --- plain ---
-	let verifier = Verifier::<StdHashSuite>::setup(cs.clone(), log_inv_rate).unwrap();
+	let verifier = Verifier::<Blake3HashSuite>::setup(cs.clone(), log_inv_rate).unwrap();
 	dump_fri_params("plain", verifier.fri_params());
 	let plain_counts = trace_plain(&verifier);
 	dump_counts("plain", &plain_counts);
 
 	// --- ZK ---
-	let zk = ZKVerifier::<StdHashSuite>::setup(cs, log_inv_rate).unwrap();
+	let zk = ZKVerifier::<Blake3HashSuite>::setup(cs, log_inv_rate).unwrap();
 	let outer_cs = zk.outer_iop_verifier().constraint_system();
 	println!(
 		"  [zk] outer CS (padded): n_public={} (log={}) n_inout={} n_precommit={} (log={}) n_private={} (log={}) n_mul={} mask_dims={:?}",
@@ -461,7 +461,7 @@ fn zk_leaf_cost_zk_recorded() {
 		("sha256", sha256_chain_cs(1)),
 		("sha256x64", sha256_chain_cs(64)),
 	] {
-		let zk = ZKVerifier::<StdHashSuite>::setup(cs.clone(), LOG_INV_RATE).unwrap();
+		let zk = ZKVerifier::<Blake3HashSuite>::setup(cs.clone(), LOG_INV_RATE).unwrap();
 		let builder_channel = Binius64BuilderChannel::with_collected_public_values();
 		let mut ch = zk.basefold_compiler().create_channel(builder_channel);
 
@@ -516,7 +516,7 @@ fn zk_leaf_cost_plain_recorded_baseline() {
 		("sha256x64", sha256_chain_cs(64)),
 		("sha256x256", sha256_chain_cs(256)),
 	] {
-		let verifier = Verifier::<StdHashSuite>::setup(cs.clone(), LOG_INV_RATE).unwrap();
+		let verifier = Verifier::<Blake3HashSuite>::setup(cs.clone(), LOG_INV_RATE).unwrap();
 		let builder_channel = Binius64BuilderChannel::with_delegated_public_values();
 		let mut ch = verifier.iop_compiler().create_channel(builder_channel);
 		let inout = ch.observe_words(&vec![Word::ZERO; cs.n_inout]);

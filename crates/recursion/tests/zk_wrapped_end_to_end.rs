@@ -24,7 +24,7 @@
 use binius_core::{constraint_system::ValueVec, word::Word};
 use binius_field::arch::OptimalPackedB128;
 use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire, WitnessFiller};
-use binius_hash::StdHashSuite;
+use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::zk_config::ZKProver;
 use binius_recursion::{
@@ -75,17 +75,17 @@ fn witness_for(circuit: &Circuit, wires: &[[Wire; 3]], word: Word) -> ValueVec {
 
 /// One ZK setup, shared by every proof in a test.
 struct ZkFixture {
-	zk: ZKVerifier<StdHashSuite>,
-	prover: ZKProver<OptimalPackedB128, StdHashSuite>,
+	zk: ZKVerifier<Blake3HashSuite>,
+	prover: ZKProver<OptimalPackedB128, Blake3HashSuite>,
 	circuit: Circuit,
 	wires: Vec<[Wire; 3]>,
 }
 
 fn zk_fixture() -> ZkFixture {
 	let (circuit, wires) = inner_circuit();
-	let zk = ZKVerifier::<StdHashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+	let zk = ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
 		.unwrap();
-	let prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk).unwrap();
+	let prover = ZKProver::<OptimalPackedB128, Blake3HashSuite>::setup(&zk).unwrap();
 	ZkFixture {
 		zk,
 		prover,
@@ -148,7 +148,7 @@ fn replay(
 	filler: &mut WitnessFiller,
 ) {
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof.to_vec());
-	let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::new(
+	let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
 		&mut transcript,
 		filler,
 		recorded.inputs.clone(),

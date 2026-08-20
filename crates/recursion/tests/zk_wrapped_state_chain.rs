@@ -16,7 +16,7 @@
 
 use binius_core::{constraint_system::ValueVec, word::Word};
 use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire, WitnessFiller};
-use binius_hash::StdHashSuite;
+use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::zk_config::ZKProver;
 use binius_recursion::{
@@ -80,15 +80,15 @@ fn witness_for(
 }
 
 struct ZkFixture {
-	zk: ZKVerifier<StdHashSuite>,
-	prover: ZKProver<binius_field::arch::OptimalPackedB128, StdHashSuite>,
+	zk: ZKVerifier<Blake3HashSuite>,
+	prover: ZKProver<binius_field::arch::OptimalPackedB128, Blake3HashSuite>,
 	circuit: Circuit,
 	wires: Vec<[Wire; 3]>,
 }
 
 fn zk_fixture() -> ZkFixture {
 	let (circuit, wires) = inner_circuit();
-	let zk = ZKVerifier::<StdHashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+	let zk = ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
 		.unwrap();
 	let prover = ZKProver::setup(&zk).unwrap();
 	ZkFixture {
@@ -127,7 +127,7 @@ fn prove_leaf(
 	Leaf { witness, proof }
 }
 
-fn record_leaf(zk: &ZKVerifier<StdHashSuite>, recorder: &AggregationRecorder, statement: &[Word]) {
+fn record_leaf(zk: &ZKVerifier<Blake3HashSuite>, recorder: &AggregationRecorder, statement: &[Word]) {
 	let channel = recorder.channel();
 	let basefold = zk.basefold_compiler().create_channel(channel);
 	let mut wrapped =
@@ -146,7 +146,7 @@ fn replay_leaves(fx: &ZkFixture, leaves: &[&Leaf], recorded: &Recorded, filler: 
 	let mut remaining = recorded.inputs.clone();
 	for leaf in leaves {
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::new(
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
 			&mut transcript,
 			filler,
 			remaining,

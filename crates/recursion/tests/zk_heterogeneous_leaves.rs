@@ -20,7 +20,7 @@
 use binius_core::{constraint_system::ValueVec, word::Word};
 use binius_field::arch::OptimalPackedB128;
 use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire};
-use binius_hash::StdHashSuite;
+use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::zk_config::ZKProver;
 use binius_recursion::{
@@ -73,14 +73,14 @@ fn circuit_and_chain(n: usize, depth: usize) -> (Circuit, Vec<[Wire; 3]>) {
 }
 
 struct Fixture {
-	zk: ZKVerifier<StdHashSuite>,
-	prover: ZKProver<OptimalPackedB128, StdHashSuite>,
+	zk: ZKVerifier<Blake3HashSuite>,
+	prover: ZKProver<OptimalPackedB128, Blake3HashSuite>,
 	circuit: Circuit,
 	wires: Vec<[Wire; 3]>,
 }
 
 fn fixture(circuit: Circuit, wires: Vec<[Wire; 3]>) -> Fixture {
-	let zk = ZKVerifier::<StdHashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+	let zk = ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
 		.unwrap();
 	let prover = ZKProver::setup(&zk).unwrap();
 	Fixture {
@@ -145,7 +145,7 @@ macro_rules! replay_leaf {
 	($fx:expr, $leaf:expr, $filler:expr, $remaining:expr) => {{
 		let mut transcript =
 			VerifierTranscript::new(StdChallenger::default(), $leaf.proof.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::new(
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
 			&mut transcript,
 			$filler,
 			$remaining,

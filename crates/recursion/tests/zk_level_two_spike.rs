@@ -19,7 +19,7 @@ use binius_core::{
 };
 use binius_field::arch::OptimalPackedB128;
 use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire};
-use binius_hash::StdHashSuite;
+use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{Prover, zk_config::ZKProver};
 use binius_recursion::{
@@ -61,9 +61,9 @@ fn inner_circuit() -> (Circuit, Vec<[Wire; 3]>) {
 fn level_one_over_a_zk_leaf_can_be_proved() {
 	// --- level 0: a ZK leaf ---
 	let (circuit, wires) = inner_circuit();
-	let zk = ZKVerifier::<StdHashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+	let zk = ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
 		.unwrap();
-	let zk_prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk).unwrap();
+	let zk_prover = ZKProver::<OptimalPackedB128, Blake3HashSuite>::setup(&zk).unwrap();
 
 	let witness = {
 		let mut filler = circuit.new_witness_filler();
@@ -120,7 +120,7 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	{
 		let mut transcript =
 			VerifierTranscript::new(StdChallenger::default(), leaf_proof.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::new(
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
 			&mut transcript,
 			&mut filler,
 			recorded.inputs.clone(),
@@ -147,10 +147,10 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 
 	// --- the question: can that circuit be proved? ---
 	let verifier_1 =
-		Verifier::<StdHashSuite>::setup(recorded.circuit.constraint_system().clone(), LOG_INV_RATE)
+		Verifier::<Blake3HashSuite>::setup(recorded.circuit.constraint_system().clone(), LOG_INV_RATE)
 			.unwrap();
 	println!("LEVEL 1 verifier set up");
-	let prover_1 = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier_1.clone()).unwrap();
+	let prover_1 = Prover::<OptimalPackedB128, Blake3HashSuite>::setup(verifier_1.clone()).unwrap();
 	println!("LEVEL 1 prover set up");
 
 	let mut transcript_1 = ProverTranscript::new(StdChallenger::default());
@@ -216,7 +216,7 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	let mut filler_2 = recorded_2.circuit.new_witness_filler();
 	{
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof_1.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, StdHashSuite>::with_delegated_public_values(
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
 			&mut transcript,
 			&mut filler_2,
 			recorded_2.inputs.clone(),
@@ -242,12 +242,12 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 
 	// --- close the loop: prove level 2, then discharge what it delegated ---
 	let level_2_witness: ValueVec = filler_2.into_value_vec();
-	let verifier_2 = Verifier::<StdHashSuite>::setup(
+	let verifier_2 = Verifier::<Blake3HashSuite>::setup(
 		recorded_2.circuit.constraint_system().clone(),
 		LOG_INV_RATE,
 	)
 	.unwrap();
-	let prover_2 = Prover::<OptimalPackedB128, StdHashSuite>::setup(verifier_2.clone()).unwrap();
+	let prover_2 = Prover::<OptimalPackedB128, Blake3HashSuite>::setup(verifier_2.clone()).unwrap();
 	let mut transcript_2 = ProverTranscript::new(StdChallenger::default());
 	prover_2.prove(&level_2_witness, &mut transcript_2).unwrap();
 	let proof_2 = transcript_2.finalize();
