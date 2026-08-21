@@ -45,26 +45,34 @@ pub enum Error {
 	/// The claim is not the value the function takes at the point it was claimed at.
 	#[error("the claimed value is not the evaluation at the published point")]
 	Mismatch,
-	/// The constraint system carries a term this evaluation cannot read.
-	#[error("the constraint system holds a doubly-shifted term, which discharging cannot evaluate")]
-	Unsupported,
 }
 
-/// Whether a constraint system can be discharged against at all.
+/// Whether the **batched** argument ([`crate::delegated_batch`]) can read this system.
 ///
-/// The batched argument ([`crate::delegated_batch`]) sumchecks one shift slot and reads the outer
-/// slot at its identity, so a system carrying a genuine shift pair is outside what it proves. The
-/// per-claim walk here *could* evaluate such a system — the wiring evaluation reads both slots
-/// since the reduction widened — but the two dischargers deliberately share one domain: whether a
-/// deployment can discharge must not depend on which path it happens to run.
+/// That argument sumchecks one shift slot and reads the outer slot at its identity, which lets the
+/// outer weight factor out as one scalar shared by every term. A system carrying a genuine shift
+/// pair breaks that factoring, so it is outside what the batch proves.
 ///
-/// The shift *prover* and verifier handle pairs, so such a system is not malformed — just outside
-/// what the batch can read today.
+/// The per-claim walk ([`discharge_tree`]) has no such restriction: the wiring evaluation reads
+/// both slots, and a claim's point carries an eq run per slot, so it evaluates a paired system
+/// directly. Measured on the CRC-64 aggregate whose terms are 30% `Sll(63) then Sar(63)`, the
+/// per-claim discharge accepts the honest claims and rejects corrupted ones.
+///
+/// **The two domains therefore differ, deliberately.** They used to be held equal so that whether
+/// a deployment can discharge would not depend on which path it ran. That equality cost more than
+/// it bought once upstream's compiler began emitting pairs for the broadcast-LSB idiom
+/// `sar(shl(x, 63), 63)`: it left *neither* path able to discharge a plain CRC-64. The batch still
+/// fails closed on such a system, naming itself, so the difference surfaces as an error rather
+/// than as a wrong answer.
+///
+/// The shift prover and verifier handle pairs, so such a system is not malformed — just outside
+/// what the batch can read today. Widening it needs a second sumcheck axis over the outer slot:
+/// grouping terms by outer shift and running the one-axis argument per group does not scale, since
+/// a BLAKE3 Merkle opening carries twelve distinct outer shifts.
 ///
 /// Checked once per level rather than per claim, so it costs one pass over the constraints against
-/// the many the evaluations make. The batched discharge ([`crate::delegated_batch`]) reaches the
-/// same evaluation and applies the same guard.
-pub(crate) fn is_dischargeable(cs: &ConstraintSystem) -> bool {
+/// the many the evaluations make.
+pub(crate) fn is_batch_dischargeable(cs: &ConstraintSystem) -> bool {
 	let no_pairs = |operands: &[Vec<binius_core::constraint_system::ShiftedValueIndex>]| {
 		operands
 			.iter()
@@ -252,10 +260,6 @@ pub fn discharge_tree(
 			})
 		};
 	};
-
-	if !is_dischargeable(level.constraint_system) {
-		return Err(Error::Unsupported);
-	}
 
 	let claim = claim_words(level.constraint_system, inout);
 	if level.arity == 0 || public.len() < level.arity * claim {

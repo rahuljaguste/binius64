@@ -27,19 +27,19 @@
 //!
 //! The widened reduction gives a term two shift slots, and a claim's point carries an eq run per
 //! slot. The argument still sumchecks one shift axis: it runs only over systems whose every term
-//! holds the identity in the outer slot ([`is_dischargeable`] refuses the rest), where the outer
-//! factor is the same for every term — the outer runs' eq weight at the identity,
+//! holds the identity in the outer slot ([`is_batch_dischargeable`] refuses the rest), where the
+//! outer factor is the same for every term — the outer runs' eq weight at the identity,
 //! `eq_0(r_s_outer) * eq_0(r_v_outer)` — so it rides each claim's weight as a scalar coefficient
 //! instead of an axis. The terminal's basis pass fixes the outer runs at zero, whose eq tensor
 //! selects exactly the identity entry with weight one.
 //!
 //! ## The protocol
 //!
-//! 1. The verifier samples `alpha`. **The claims must already be bound to the channel's
-//!    Fiat-Shamir state** — they are part of the public statement, which whoever runs this has
-//!    absorbed — or the prover could pick claims after seeing `alpha`.
-//! 2. The prover sends one claimed sum per live operation; their total must equal
-//!    `sum_i alpha^i value_i`.
+//! 1. The verifier samples `alpha`. **The claims must already be bound to the channel's Fiat-Shamir
+//!    state** — they are part of the public statement, which whoever runs this has absorbed — or
+//!    the prover could pick claims after seeing `alpha`.
+//! 2. The prover sends one claimed sum per live operation; their total must equal `sum_i alpha^i
+//!    value_i`.
 //! 3. Each live operation runs a degree-2 sumcheck over its own axes, binding the variant, the
 //!    amount, the word index, the constraint index and the operand slot, in that order.
 //! 4. At each operation's terminal point the verifier evaluates both factors itself: `W_op` from
@@ -85,7 +85,7 @@ use binius_math::multilinear::eq::{eq_ind, eq_ind_partial_eval_scalars, eq_ind_z
 use binius_utils::checked_arithmetics::log2_ceil_usize;
 
 use crate::{
-	delegated_claim::is_dischargeable,
+	delegated_claim::is_batch_dischargeable,
 	protocols::shift::{
 		BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, MonsterEvalLayout, MonsterOperandScalars,
 		ZERO_ARITY, evaluate_monster_basis, evaluate_monster_basis_in,
@@ -344,8 +344,7 @@ impl<E: FieldOps> DelegatedClaim<E> {
 		// claimed value factors as the outer runs' identity weight times the one-slot combination
 		// the batch proves. That factor is a function of the claim's own published point, so it
 		// rides the coefficient; a claim whose outer weight is zero can only claim zero.
-		let outer_identity =
-			eq_ind_zero(&self.r_s_outer) * eq_ind_zero(&self.r_v_outer);
+		let outer_identity = eq_ind_zero(&self.r_s_outer) * eq_ind_zero(&self.r_v_outer);
 		let weights = live_operations(constraint_system, &layout)
 			.iter()
 			.map(|slot| OperationWeight {
@@ -549,15 +548,15 @@ where
 /// sumcheck per pair, and one combined terminal covering every pair's basis evaluation. The
 /// terminal is not checked here: it comes back as a [`CollapsedEvalClaim`] — the transcript's
 /// combined value with the function and inputs that recompute it — for the caller to discharge,
-/// or to publish as the level's own collapsed claim. Claims of different kinds and about different systems ride together;
-/// their lowerings ([`DelegatedClaim::to_basis_claim`], [`CollapsedClaim::to_basis_claim`]) said
-/// which groups each speaks for.
+/// or to publish as the level's own collapsed claim. Claims of different kinds and about different
+/// systems ride together; their lowerings ([`DelegatedClaim::to_basis_claim`],
+/// [`CollapsedClaim::to_basis_claim`]) said which groups each speaks for.
 ///
 /// ## Preconditions
 ///
-/// * Every claim is bound to the channel's Fiat-Shamir state before this call — fresh claims by
-///   the caller's absorb, inherited ones by the observed statements that carry them, all before
-///   the batching challenge is drawn.
+/// * Every claim is bound to the channel's Fiat-Shamir state before this call — fresh claims by the
+///   caller's absorb, inherited ones by the observed statements that carry them, all before the
+///   batching challenge is drawn.
 /// * `claims[i].groups` runs parallel to `groups`.
 pub fn verify_batched_basis_discharge<'a, F, C>(
 	groups: &[(&'a ConstraintSystem, InoutSegment)],
@@ -574,7 +573,7 @@ where
 	// constraint systems as parameters must error rather than abort. Checked before anything
 	// touches the channel.
 	for &(constraint_system, _) in groups {
-		if !is_dischargeable(constraint_system) {
+		if !is_batch_dischargeable(constraint_system) {
 			return Err(Error::Unsupported);
 		}
 	}
@@ -786,11 +785,12 @@ pub fn collapsed_claim_words(groups: &[(&ConstraintSystem, InoutSegment)]) -> us
 /// claim off the end of a multi-proof statement checks the last and silently passes over the rest,
 /// which is a bug this codebase has shipped twice.
 ///
-/// [`crate::delegated_claim::discharge_all`] is the same thing for a delegating level. A circuit that verifies a batched discharge in-circuit under the delegating policy leaves
-/// exactly one value unconstrained — the combined basis evaluation — and publishes it with its
-/// inputs as its own claim. Everything else in that claim (the combining challenge, the weight
-/// evaluations, the terminal points) is constrained by the circuit to be derived from its
-/// children's claims and transcript, so checking this one equation closes the loop.
+/// [`crate::delegated_claim::discharge_all`] is the same thing for a delegating level. A circuit
+/// that verifies a batched discharge in-circuit under the delegating policy leaves exactly one
+/// value unconstrained — the combined basis evaluation — and publishes it with its inputs as its
+/// own claim. Everything else in that claim (the combining challenge, the weight evaluations, the
+/// terminal points) is constrained by the circuit to be derived from its children's claims and
+/// transcript, so checking this one equation closes the loop.
 ///
 /// `elems` is the flat `[inputs.. | value]` run, as the claim is published.
 pub fn discharge_collapsed(
@@ -798,7 +798,7 @@ pub fn discharge_collapsed(
 	elems: &[B128],
 ) -> Result<(), Error> {
 	for &(constraint_system, _) in groups {
-		if !is_dischargeable(constraint_system) {
+		if !is_batch_dischargeable(constraint_system) {
 			return Err(Error::Unsupported);
 		}
 	}
@@ -1022,17 +1022,26 @@ mod tests {
 		}
 	}
 
-	/// A system discharging cannot read is refused with an error, never an abort — by the batched
-	/// check here, and by the one-by-one walk whose guard this also pins (it landed untested).
+	/// A system the *batch* cannot read is refused with an error, never an abort — and the
+	/// per-claim walk reads the same system rather than refusing it.
 	///
-	/// Such a system is not malformed: the shift prover weights a pair's outer slot to zero. It is
-	/// simply outside what the monster evaluation can read, and both dischargers take it as a
-	/// deployment parameter, where a wrong one must return rather than kill the process.
+	/// The two domains differ on purpose. The batch factors the outer slot's weight out as one
+	/// scalar, which a genuine pair breaks; the per-claim walk evaluates both slots directly. That
+	/// difference is load-bearing: upstream's compiler emits `Sll(63) then Sar(63)` for the
+	/// broadcast-LSB idiom, so a shared pair-free domain would leave a plain CRC-64 dischargeable
+	/// by neither path. `batched_discharge.rs` pins the working end of it on a real aggregate.
+	///
+	/// Such a system is not malformed, so the batch must return rather than kill the process — it
+	/// takes the system as a deployment parameter, and a wrong one is an error, not a panic.
 	#[test]
-	fn an_undischargeable_system_is_refused_not_aborted() {
+	fn the_batch_refuses_a_shift_pair_and_the_per_claim_walk_does_not() {
 		let cs = doubly_shifted_system();
 		cs.validate()
 			.expect("a genuine shift pair is a well-formed system");
+		assert!(
+			!is_batch_dischargeable(&cs),
+			"the fixture must carry a pair, or neither half below says anything"
+		);
 
 		// The batched discharge refuses before touching the channel, so an empty transcript and an
 		// empty claim set suffice.
@@ -1043,7 +1052,9 @@ mod tests {
 			Err(Error::Unsupported)
 		));
 
-		// The one-by-one walk refuses the same way, before its shape checks.
+		// The one-by-one walk reaches its shape checks instead of refusing on the pair. An empty
+		// statement cannot hold the claim this system calls for, so `TooShort` is what a walk that
+		// got past the guard reports — and it is what proves the guard is no longer there.
 		assert!(matches!(
 			discharge_tree(
 				&[Level {
@@ -1054,7 +1065,7 @@ mod tests {
 				&[],
 				0,
 			),
-			Err(DischargeError::Unsupported)
+			Err(DischargeError::TooShort { .. })
 		));
 	}
 }
