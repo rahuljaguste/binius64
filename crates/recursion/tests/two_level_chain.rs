@@ -31,6 +31,7 @@ use binius_prover::{
 	protocols::shift::build_key_collection,
 };
 use binius_recursion::{
+	merkle_gadget::Blake3Merkle,
 	AggregationRecorder, Recorded, WitnessFillerChannel,
 	batch::{
 		claim_elems_flat, record_batched_basis_discharge, record_batched_discharge,
@@ -370,7 +371,7 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 	// The un-collapsed baseline at the same k and depth, from a really-built uncollapsed level-1
 	// recording rather than remembered constants.
 	let uncollapsed_1 = {
-		let builder_channel = binius_recursion::Binius64BuilderChannel::new();
+		let builder_channel = binius_recursion::Binius64BuilderChannel::<Blake3Merkle>::new();
 		let mut channel = leaf_a.verifier.iop_compiler().create_channel(builder_channel);
 		let inout = channel.observe_words(leaf_a.witness.inout());
 		let claim = leaf_a.verifier.iop_verifier().verify(&inout, &mut channel).unwrap();

@@ -4,11 +4,11 @@
 
 use std::{array, rc::Rc};
 
-use binius_circuits::multiplexer::multi_wire_multiplex;
+use binius_circuits::{bytes::swap_bytes_32, multiplexer::multi_wire_multiplex};
 use binius_core::word::Word;
 use binius_field::{BinaryField128bGhash as B128, Field, FieldOps};
 use binius_frontend::{Circuit, CircuitBuilder, Wire};
-use binius_hash::Blake3HashSuite;
+
 use binius_iop::{
 	merkle_channel::{self, MerkleIPVerifierChannel},
 	merkle_tree::{BinaryMerkleTreeScheme, MerkleTreeScheme},
@@ -17,7 +17,8 @@ use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, 
 
 use crate::{
 	challenger::Sha256Challenger,
-	merkle_blake3::{self as merkle, Digest, ELEMENT_WORDS, Element},
+	merkle::{Digest, ELEMENT_WORDS, Element},
+	merkle_gadget::{Blake3Merkle, MerkleGadget},
 	shared::Shared,
 	symbolic::{SymbolicElem, SymbolicWord},
 };
@@ -83,7 +84,7 @@ impl Recorded {
 /// it.
 ///
 /// See the crate docs for what this does and does not constrain.
-pub struct Binius64BuilderChannel {
+pub struct Binius64BuilderChannel<M: MerkleGadget = Blake3Merkle> {
 	shared: Rc<Shared>,
 	/// The Fiat-Shamir state, rebuilt over wires.
 	///
@@ -94,7 +95,7 @@ pub struct Binius64BuilderChannel {
 	/// How many assertions have been recorded, so each gets a distinct name.
 	n_assertions: usize,
 	/// Consulted only for the layer depth an opening decommits to, so no tree is ever built.
-	scheme: BinaryMerkleTreeScheme<B128, Blake3HashSuite>,
+	scheme: BinaryMerkleTreeScheme<B128, M::Suite>,
 	/// Merkle verifications emitted so far, used to name subcircuits.
 	n_merkle_checks: usize,
 	/// How many words [`Self::bind_public`] has bound, so bindings are numbered across calls.
@@ -406,7 +407,7 @@ pub enum PublicValuePolicy {
 	Collect,
 }
 
-impl Binius64BuilderChannel {
+impl<M: MerkleGadget> Binius64BuilderChannel<M> {
 	/// Creates a channel over a fresh builder.
 	///
 	/// The inner statement enters through [`observe_words`] as inout wires, so the recorded circuit
@@ -461,7 +462,18 @@ impl Binius64BuilderChannel {
 	/// [`absorb_word`]: crate::challenger::Sha256Challenger
 	fn observe_digest(&mut self, kind: &'static str) -> Digest {
 		let digest = self.input_digest(kind);
-		self.challenger.observe_words(&digest);
+		// The challenger takes eight stream bytes held little-endian in a wire. SHA-256 packs a
+		// digest as two big-endian 32-bit words and so must reverse to cancel the challenger's own
+		// reversal; BLAKE3 already packs little-endian and must not. Getting this wrong is silent
+		// — a replay repeats the mistake, so the circuit stays satisfiable while committing to the
+		// wrong 32 bytes and binding nothing.
+		if M::ABSORB_NEEDS_SWAP {
+			let builder = &self.builder;
+			let stream: Digest = digest.map(|wire| swap_bytes_32(builder, wire));
+			self.challenger.observe_words(&stream);
+		} else {
+			self.challenger.observe_words(&digest);
+		}
 		digest
 	}
 
@@ -600,13 +612,13 @@ impl Binius64BuilderChannel {
 	}
 }
 
-impl Default for Binius64BuilderChannel {
+impl<M: MerkleGadget> Default for Binius64BuilderChannel<M> {
 	fn default() -> Self {
 		Self::new()
 	}
 }
 
-impl IPVerifierChannel<B128> for Binius64BuilderChannel {
+impl<M: MerkleGadget> IPVerifierChannel<B128> for Binius64BuilderChannel<M> {
 	type Elem = SymbolicElem;
 
 	fn recv_one(&mut self) -> Result<SymbolicElem, binius_ip::channel::Error> {
@@ -694,7 +706,7 @@ impl IPVerifierChannel<B128> for Binius64BuilderChannel {
 
 }
 
-impl WordIPVerifierChannel<B128> for Binius64BuilderChannel {
+impl<M: MerkleGadget> WordIPVerifierChannel<B128> for Binius64BuilderChannel<M> {
 	type Word = SymbolicWord;
 
 	fn observe_words(&mut self, words: &[Word]) -> Vec<SymbolicWord> {
@@ -798,7 +810,7 @@ impl WordIPVerifierChannel<B128> for Binius64BuilderChannel {
 	}
 }
 
-impl MerkleIPVerifierChannel<B128> for Binius64BuilderChannel {
+impl<M: MerkleGadget> MerkleIPVerifierChannel<B128> for Binius64BuilderChannel<M> {
 	type Commitment = Commitment;
 
 	fn recv_merkle_commitment(
@@ -867,7 +879,7 @@ impl MerkleIPVerifierChannel<B128> for Binius64BuilderChannel {
 			.map(|_| self.input_digest("merkle_layer"))
 			.collect::<Vec<_>>();
 		let builder = self.merkle_subcircuit("layer");
-		merkle::verify_layer(&builder, commitment.root, &layer);
+		M::verify_layer(&builder, commitment.root, &layer);
 
 		// Every query then climbs from its own leaf up to that layer.
 		let mut values = Vec::with_capacity(indices.len() * commitment.leaf_size);
@@ -901,7 +913,7 @@ impl MerkleIPVerifierChannel<B128> for Binius64BuilderChannel {
 				"index_fits_tree_depth",
 				builder.shr(index, tree_depth as u32),
 			);
-			merkle::verify_opening(
+			M::verify_opening(
 				&builder,
 				index,
 				&leaf,
@@ -929,7 +941,7 @@ impl MerkleIPVerifierChannel<B128> for Binius64BuilderChannel {
 			.collect::<Vec<_>>();
 
 		let builder = self.merkle_subcircuit("vector");
-		merkle::verify_vector(&builder, commitment.root, &data, commitment.leaf_size);
+		M::verify_vector(&builder, commitment.root, &data, commitment.leaf_size);
 
 		Ok(data.into_iter().map(|element| self.elem(element)).collect())
 	}

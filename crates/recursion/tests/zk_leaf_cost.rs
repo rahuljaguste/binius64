@@ -27,6 +27,7 @@ use binius_ip::channel::{
 	Error as IpError, IPVerifierChannel, WordIPVerifierChannel, pack_words_concrete, select_word,
 	subset_sum_word,
 };
+use binius_recursion::merkle_gadget::Blake3Merkle;
 use binius_recursion::Binius64BuilderChannel;
 use binius_verifier::{Verifier, zk_config::ZKVerifier};
 
@@ -461,7 +462,7 @@ fn zk_leaf_cost_zk_recorded() {
 		("sha256x64", sha256_chain_cs(64)),
 	] {
 		let zk = ZKVerifier::<Blake3HashSuite>::setup(cs.clone(), LOG_INV_RATE).unwrap();
-		let builder_channel = Binius64BuilderChannel::new();
+		let builder_channel = Binius64BuilderChannel::<Blake3Merkle>::new();
 		let mut ch = zk.basefold_compiler().create_channel(builder_channel);
 
 		let inout = ch.observe_words(&vec![Word::ZERO; cs.n_inout]);
@@ -515,7 +516,7 @@ fn zk_leaf_cost_plain_recorded_baseline() {
 		("sha256x256", sha256_chain_cs(256)),
 	] {
 		let verifier = Verifier::<Blake3HashSuite>::setup(cs.clone(), LOG_INV_RATE).unwrap();
-		let builder_channel = Binius64BuilderChannel::new();
+		let builder_channel = Binius64BuilderChannel::<Blake3Merkle>::new();
 		let mut ch = verifier.iop_compiler().create_channel(builder_channel);
 		let inout = ch.observe_words(&vec![Word::ZERO; cs.n_inout]);
 		let claim = verifier.iop_verifier().verify(&inout, &mut ch).unwrap();

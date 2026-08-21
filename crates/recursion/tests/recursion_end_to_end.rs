@@ -29,6 +29,7 @@ use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::Prover;
 use binius_recursion::{
+	merkle_gadget::Blake3Merkle,
 	AggregationRecorder, Binius64BuilderChannel, Recorded, WitnessFillerChannel,
 };
 use binius_transcript::{ProverTranscript, VerifierTranscript};
@@ -153,7 +154,7 @@ fn prove_crc64_message(message: [u64; N_INPUT_WORDS]) -> Proved {
 /// The builder channel is wrapped in the same BaseFold layer the transcript channel gets.
 /// What the verifier does over it becomes the circuit.
 fn record(proved: &Proved) -> Recorded {
-	let builder_channel = Binius64BuilderChannel::new();
+	let builder_channel = Binius64BuilderChannel::<Blake3Merkle>::new();
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
@@ -313,7 +314,7 @@ fn a_tampered_committed_vector_leaves_the_circuit_unsatisfied() {
 
 /// Records the verifier run with computed public values left as claims.
 fn record_delegated(proved: &Proved) -> Recorded {
-	let builder_channel = Binius64BuilderChannel::new();
+	let builder_channel = Binius64BuilderChannel::<Blake3Merkle>::new();
 	let mut channel = proved
 		.verifier
 		.iop_compiler()

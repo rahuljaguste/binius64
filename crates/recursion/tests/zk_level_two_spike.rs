@@ -22,6 +22,7 @@ use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire};
 use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{Prover, zk_config::ZKProver};
+use binius_recursion::merkle_gadget::Blake3Merkle;
 use binius_recursion::{
 	AggregationRecorder, Binius64BuilderChannel, Recorded, WitnessFillerChannel,
 	ZKWrappedBuilderChannel,
@@ -193,7 +194,7 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	// which is linear in that system's 9.8M constraints at roughly 7.7 BMUL each: some 76M BMUL
 	// for the monster alone. Delegation is what makes a second level possible at all, which is the
 	// property this half of the spike is really testing.
-	let builder_channel = Binius64BuilderChannel::new();
+	let builder_channel = Binius64BuilderChannel::<Blake3Merkle>::new();
 	let mut channel_2 = verifier_1.iop_compiler().create_channel(builder_channel);
 	let inout_2 = channel_2.observe_words(level_1_witness.inout());
 	let claim_2 = verifier_1

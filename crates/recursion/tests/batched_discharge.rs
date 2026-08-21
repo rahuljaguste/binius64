@@ -23,7 +23,8 @@ use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{
 	Prover, delegated_batch::prove_batched_discharge, protocols::shift::build_key_collection,
 };
-use binius_recursion::{AggregationRecorder, Recorded, WitnessFillerChannel};
+use binius_recursion::{
+	merkle_gadget::Blake3Merkle,AggregationRecorder, Recorded, WitnessFillerChannel};
 use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	Verifier,
@@ -724,7 +725,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 #[test]
 fn a_published_claim_missing_from_the_replay_is_loud() {
 	let proved = prove_crc64_message([1, 2, 3, 4]);
-	let builder_channel = binius_recursion::Binius64BuilderChannel::new();
+	let builder_channel = binius_recursion::Binius64BuilderChannel::<Blake3Merkle>::new();
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
@@ -775,7 +776,7 @@ fn a_published_claim_missing_from_the_replay_is_loud() {
 #[should_panic(expected = "the replay asked for more wires than the build recorded")]
 fn a_replay_filling_an_unpublished_claim_is_loud() {
 	let proved = prove_crc64_message([1, 2, 3, 4]);
-	let builder_channel = binius_recursion::Binius64BuilderChannel::new();
+	let builder_channel = binius_recursion::Binius64BuilderChannel::<Blake3Merkle>::new();
 	let mut channel = proved
 		.verifier
 		.iop_compiler()

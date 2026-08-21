@@ -66,7 +66,8 @@ use binius_math::{
 	ntt::{NeighborsLastSingleThread, domain_context::GaoMateerOnTheFly},
 	test_utils::{random_field_buffer, random_scalars},
 };
-use binius_recursion::{Binius64BuilderChannel, Recorded, WitnessFillerChannel};
+use binius_recursion::{
+	merkle_gadget::Sha256Merkle,Binius64BuilderChannel, Recorded, WitnessFillerChannel};
 use binius_transcript::{ProverTranscript, VerifierTranscript, fiat_shamir::HasherChallenger};
 use binius_utils::rayon::prelude::*;
 use rand::{SeedableRng, rngs::StdRng};
@@ -271,7 +272,7 @@ struct VerifierCircuit {
 /// `observe_words` reads only the *length* of what it is handed.
 /// Placeholder words therefore allocate the wires a real statement later fills.
 fn record(shape: &Shape, setup: &Setup) -> VerifierCircuit {
-	let mut channel = Binius64BuilderChannel::new();
+	let mut channel = Binius64BuilderChannel::<Sha256Merkle>::new();
 
 	// Placeholders, for their count alone.
 	// The values never reach a gate.
