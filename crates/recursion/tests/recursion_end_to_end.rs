@@ -930,10 +930,44 @@ fn an_unsatisfied_aggregate_names_the_proof_that_failed() {
 		"the failure must name which proof it came from: {paths:?}"
 	);
 
-	// A layer digest reaches no arithmetic, so that failure surfaces in `verify_layer`. The final
-	// check lands in `assert_zero` instead, which is emitted separately — so tamper something that
-	// reaches it, or the namespacing of the case that matters most goes untested.
+	// A layer digest reaches no arithmetic, so that failure surfaces in `verify_layer`. The
+	// arithmetic's own checks land in `assert_zero`, which the channel emits itself rather than a
+	// gadget — so tamper something that reaches it, or the namespacing of the case that matters
+	// most goes untested. An opened value does: it is hashed into its leaf *and* consumed by the
+	// sumcheck, so one tamper exercises both namespaces at once.
 	let recorded = record_aggregate(&proofs, true);
+	let mut filler = recorded.circuit.new_witness_filler();
+	replay_aggregate(&proofs, &recorded, &mut filler, true);
+	let opened = recorded
+		.inputs
+		.iter()
+		.filter(|input| input.kind == "opening")
+		.next_back()
+		.expect("the query phase must record opened values");
+	filler[opened.wire] = Word(filler[opened.wire].0 ^ 1);
+	let PopulateError { failures, .. } = recorded
+		.circuit
+		.populate_wire_witness(&mut filler)
+		.expect_err("a tampered opening must be unsatisfied");
+	let paths: Vec<String> = failures.into_iter().map(|f| f.path).collect();
+	assert!(
+		paths.iter().any(|p| p.contains("assert_zero")),
+		"a tampered opening must fail the arithmetic: {paths:?}"
+	);
+	assert!(
+		paths.iter().any(|p| p.contains("proof[2]")),
+		"even the arithmetic's own check must name the proof it came from: {paths:?}"
+	);
+	assert!(
+		!paths.iter().any(|p| p.contains("proof[0]")),
+		"an untouched proof must not be blamed: {paths:?}"
+	);
+
+	// The published claim is a case of its own, and one the merge onto `WiringEval` created.
+	// The claimed value now sits on the witness wire `recv_public_claim` read it onto, and
+	// `publish_claim` pins a public copy to it; the arithmetic reads the witness wire, not the
+	// copy. So moving the copy is caught by that pin alone — a prover who forges the claim it
+	// publishes, while leaving the run beneath it honest, is refused by name.
 	let mut filler = recorded.circuit.new_witness_filler();
 	replay_aggregate(&proofs, &recorded, &mut filler, true);
 	let claim = recorded
@@ -946,19 +980,17 @@ fn an_unsatisfied_aggregate_names_the_proof_that_failed() {
 	let PopulateError { failures, .. } = recorded
 		.circuit
 		.populate_wire_witness(&mut filler)
-		.expect_err("a tampered claim must be unsatisfied");
+		.expect_err("a forged published claim must be unsatisfied");
 	let paths: Vec<String> = failures.into_iter().map(|f| f.path).collect();
 	assert!(
-		paths.iter().any(|p| p.contains("assert_zero")),
-		"a tampered claim must fail the final check: {paths:?}"
+		paths.iter().any(|p| p.contains("public_value")),
+		"a forged published claim must fail the pin that ties it to the run: {paths:?}"
 	);
+	// `all` over an empty list is true, so the blame check below would pass on no failures at all.
+	assert!(!paths.is_empty(), "an unsatisfied circuit must name at least one check");
 	assert!(
-		paths.iter().any(|p| p.contains("proof[2]")),
-		"even the final check must name the proof it came from: {paths:?}"
-	);
-	assert!(
-		!paths.iter().any(|p| p.contains("proof[0]")),
-		"an untouched proof must not be blamed: {paths:?}"
+		paths.iter().all(|p| p.contains("proof[2]")),
+		"only the proof whose claim was moved may be blamed: {paths:?}"
 	);
 }
 
