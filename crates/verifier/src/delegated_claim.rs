@@ -52,14 +52,14 @@ pub enum Error {
 
 /// Whether a constraint system can be discharged against at all.
 ///
-/// The monster evaluation reads only a term's inner shift and asserts on a doubly-shifted one, so
-/// a system carrying a genuine shift pair would abort the process rather than return. That is
-/// tolerable inside a verifier already committed to a proof; it is not tolerable in a library
-/// entry point, where the constraint system is a deployment parameter and a wrong one should be an
-/// error.
+/// The batched argument ([`crate::delegated_batch`]) sumchecks one shift slot and reads the outer
+/// slot at its identity, so a system carrying a genuine shift pair is outside what it proves. The
+/// per-claim walk here *could* evaluate such a system — the wiring evaluation reads both slots
+/// since the reduction widened — but the two dischargers deliberately share one domain: whether a
+/// deployment can discharge must not depend on which path it happens to run.
 ///
-/// The shift *prover* does handle pairs, so such a system is not malformed — just outside what
-/// discharging can read.
+/// The shift *prover* and verifier handle pairs, so such a system is not malformed — just outside
+/// what the batch can read today.
 ///
 /// Checked once per level rather than per claim, so it costs one pass over the constraints against
 /// the many the evaluations make. The batched discharge ([`crate::delegated_batch`]) reaches the

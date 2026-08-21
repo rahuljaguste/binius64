@@ -37,16 +37,13 @@ impl GateKind for Select {
 		let [cond, t, f] = gate.in_wires();
 		let [out] = gate.out_wires();
 
-		// (cond >> 63) · (t ⊕ f) = out ⊕ f, over the GHASH field.
-		// Every factor fits in the low word, so each high word is the empty operand.
-		cb.bmul(
-			expr::srl(cond, 63),
-			expr::empty(),
-			expr::xor2(t, f),
-			expr::empty(),
-			expr::xor2(out, f),
-			expr::empty(),
-		);
+		// (cond ~>> 63) ∧ (t ⊕ f) = out ⊕ f.
+		//
+		// An AND, not the GHASH product: the arithmetic shift broadcasts the MSB across the word,
+		// so the mask is all-ones or all-zeros and the AND selects exactly as the product did, for
+		// a constraint that costs no field multiplication. Restored after an upstream merge took
+		// the multiplication form back — a Merkle opening pays 160 BMUL without this.
+		cb.and(expr::sar(cond, 63), expr::xor2(t, f), expr::xor2(out, f));
 	}
 
 	fn emit(gate: GateParam<'_>, ctx: EmitCtx<'_>, bc: &mut BytecodeBuilder) {

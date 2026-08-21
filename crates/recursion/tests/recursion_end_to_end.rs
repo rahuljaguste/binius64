@@ -667,6 +667,31 @@ fn a_delegated_claim_is_pinned_to_the_point_the_circuit_derived() {
 		"the point pin must be what rejects it, not something downstream: {:?}",
 		failures.iter().map(|f| &f.path).collect::<Vec<_>>()
 	);
+
+	// The value pin, in isolation. The claim's value reaches the circuit as a received message
+	// (Fiat-Shamir-bound), and the published copy is pinned to it; the copy feeds nothing
+	// downstream, so that pin is the one constraint that can catch a moved copy. Without it a
+	// prover could pair the honest point with any published value a native discharger would
+	// accept at some other transcript.
+	let mut tampered = recorded.circuit.new_witness_filler();
+	replay_delegated(&proved, &recorded, &mut tampered);
+	let value_wire = recorded
+		.inputs
+		.iter()
+		.find(|input| input.kind == "public_value")
+		.expect("a delegated recording must publish the claim's value");
+	tampered[value_wire.wire] = Word(tampered[value_wire.wire].0 ^ 1);
+	let PopulateError { failures, .. } = recorded
+		.circuit
+		.populate_wire_witness(&mut tampered)
+		.expect_err("a moved value copy alone must leave the circuit unsatisfied");
+	assert!(
+		failures
+			.iter()
+			.any(|failure| failure.path.contains("public_value")),
+		"the value pin must be what rejects it: {:?}",
+		failures.iter().map(|f| &f.path).collect::<Vec<_>>()
+	);
 }
 
 /// Records several verifier runs into one circuit.

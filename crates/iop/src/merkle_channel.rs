@@ -55,21 +55,6 @@ pub trait MerkleIPVerifierChannel<F: Field>: WordIPVerifierChannel<F> {
 		indices: &[Self::Word],
 	) -> Result<Vec<Self::Elem>, Error>;
 
-	/// Takes note of a computed public value a wrapping channel collected, filling whatever a
-	/// collecting recording allocated for it.
-	///
-	/// A wrapped replay funnels two kinds of `compute_public_value` through one Merkle channel —
-	/// the outer verifier's own calls (this channel's policy-gated path) and the wrapper's inner
-	/// ones — and their recordings may run under different policies. This hook is the inner
-	/// sites' separate path: the wrapper computes the value itself and hands it here, with the
-	/// public inputs it was computed from. The default does nothing, which is correct for every
-	/// channel that fills no witness: a transcript channel has nothing to write, and a recording
-	/// channel allocates its wires on the recording side. A collecting witness filler overrides
-	/// it to fill the free value wires and keep the concrete claim.
-	fn collect_public_value(&mut self, inputs: &[F], value: F) {
-		let _ = (inputs, value);
-	}
-
 	/// Receives the full committed vector, bound by a Merkle commitment.
 	///
 	/// Returns `leaf_size << depth` elements, in leaf order.

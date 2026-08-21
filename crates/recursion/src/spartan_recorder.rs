@@ -18,7 +18,7 @@
 //!
 //! ## Two things whoever wires this up needs to know
 //!
-//! **`compute_public_value` must not reach `hint`.** See the note on [`CircuitBuilder::hint`]
+//! **An unconstrained value must not reach `hint`.** See the note on [`CircuitBuilder::hint`]
 //! below: it is the one caller whose hint nothing constrains, and recording it as a free wire
 //! loses the binding the native verifier gets by recomputing the value itself.
 //!
@@ -169,24 +169,18 @@ impl CircuitBuilder for SpartanRecorder {
 		// witness must fill. The closure is not run: it computes concrete values, and there are
 		// none here.
 		//
-		// THIS IS ONLY SOUND FOR HINTS THE CIRCUIT CONSTRAINS ELSEWHERE, and not every caller is
-		// one. It holds for `CircuitElem::invert` (pinned afterwards by `x * inv == 1`) and for
+		// THIS IS ONLY SOUND FOR HINTS THE CIRCUIT CONSTRAINS ELSEWHERE, and every caller today
+		// is one: `CircuitElem::invert` (pinned afterwards by `x * inv == 1`) and
 		// `gadgets::square_transpose` (pinned by the Frobenius membership and reconstruction
-		// checks) — both verified to reject forgeries through the recorded constraints alone. It
-		// does NOT hold for `IronSpartanBuilderChannel::compute_public_value`, which is a
-		// one-output `hint_varsize` with no constraints at all: in the native system it is
-		// enforced because the verifier recomputes the value itself, and recording it as a free
-		// wire loses exactly that. `public_eval` feeds
-		// `private_claim = batched_sum - public_eval - precommit_claim`, so a prover who chooses
-		// it chooses the private claim, and the recorded outer verification stops binding the
-		// statement.
+		// checks) — both verified to reject forgeries through the recorded constraints alone.
 		//
-		// The trait cannot tell the two apart — a hint is a hint — so this cannot be fixed here.
-		// Whoever makes the wrapper channel generic over its builder must route
-		// `compute_public_value` around `hint_varsize`: delegate it as a claim discharged
-		// elsewhere, the way `Binius64BuilderChannel`'s `PublicValuePolicy` already does for the
-		// same class of value, or recompute it in circuit. Nothing is wired yet, so nothing is
-		// broken today.
+		// The caller that was NOT of that kind — the channel seam's delegated public value, a
+		// one-output `hint_varsize` with no constraints at all, where `public_eval` feeds
+		// `private_claim = batched_sum - public_eval - precommit_claim` — retired with the seam:
+		// the Spartan verifier evaluates its public wiring inline over channel elements now, so
+		// it can no longer arrive through a hint. A new unconstrained hint caller would recreate
+		// the hazard; the recording census pins today's absence of `spartan_hint` wires beyond
+		// the transposes'.
 		std::array::from_fn(|_| self.input_elem("spartan_hint"))
 	}
 
@@ -450,7 +444,12 @@ mod differential_tests {
 			})
 			.collect();
 		let inputs = shared.inputs();
-		let circuit = builder.clone().build();
+		// Upstream's `build()` consumes the builder and requires sole ownership. `builder` is a
+		// borrow into `shared`, so take an owned handle first, then release `shared` — leaving the
+		// clone as the only one.
+		let owned = builder.clone();
+		drop(shared);
+		let circuit = owned.build();
 		let stat = CircuitStat::collect(&circuit);
 		Recording {
 			circuit,
@@ -596,7 +595,12 @@ mod differential_tests {
 			})
 			.collect();
 		let inputs = shared.inputs();
-		let circuit = builder.clone().build();
+		// Upstream's `build()` consumes the builder and requires sole ownership. `builder` is a
+		// borrow into `shared`, so take an owned handle first, then release `shared` — leaving the
+		// clone as the only one.
+		let owned = builder.clone();
+		drop(shared);
+		let circuit = owned.build();
 		let stat = CircuitStat::collect(&circuit);
 		println!(
 			"square_transpose via recorder: {} gates, {} AND, {} BMUL (SymbolicElem path: 192*4 AND, 0 BMUL)",
@@ -665,7 +669,9 @@ mod differential_tests {
 		let builder = shared.builder();
 		let w = builder.add_witness();
 		builder.assert_zero("post_drop", builder.band(w, builder.add_constant_64(0)));
-		let circuit = builder.clone().build();
+		let owned = builder.clone();
+		drop(shared);
+		let circuit = owned.build();
 		let mut filler = circuit.new_witness_filler();
 		filler[w] = binius_core::word::Word(3);
 		circuit

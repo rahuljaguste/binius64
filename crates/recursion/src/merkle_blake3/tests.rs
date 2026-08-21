@@ -253,6 +253,9 @@ fn run_leaf(values: &[B128], claimed: &[u8; 32]) -> Result<(), PopulateError> {
 	let b = builder.subcircuit("leaf");
 	b.assert_eq_v("digest", leaf_digest(&b, &wires), claimed_wires);
 
+	// Upstream's `build()` consumes the builder and requires sole ownership,
+	// so a live subcircuit handle has to go first.
+	drop(b);
 	let circuit = builder.build();
 	let mut w = circuit.new_witness_filler();
 	// Only the inputs and the claim are written; the digest wires are derived.
@@ -431,6 +434,9 @@ fn run_node(children: &[[u8; 32]; 2], claimed: &[u8; 32]) -> Result<(), Populate
 	// Left child first, which is the order the message block lays them out in.
 	b.assert_eq_v("digest", compress_node(&b, inputs[0], inputs[1]), claimed_wires);
 
+	// Upstream's `build()` consumes the builder and requires sole ownership,
+	// so a live subcircuit handle has to go first.
+	drop(b);
 	let circuit = builder.build();
 	let mut w = circuit.new_witness_filler();
 	fill_digests(&mut w, &inputs, children);

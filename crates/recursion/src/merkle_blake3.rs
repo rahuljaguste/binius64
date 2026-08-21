@@ -396,6 +396,13 @@ pub fn compress_node(builder: &CircuitBuilder, left: Digest, right: Digest) -> D
 		builder.add_constant(Word(NODE_FLAGS as u64)),
 	);
 
+	// Upstream #2142 splits a single compression's rounds across both 32-bit lanes, so the
+	// output's high half carries the discarded high lane rather than zero — its own doc says a
+	// caller reading it must mask it off. Packing without this yields a digest whose low half is
+	// right and whose high half is garbage, which is exactly how it failed: every root word
+	// matched in its low 32 bits and differed in its high 32.
+	let out: [Wire; 8] = out.map(|w| clear_high_bits(builder, w, 32));
+
 	// A node digest is the output serialized little-endian, so no reversal is due here or ever.
 	pack_words(builder, &out)
 }

@@ -33,9 +33,10 @@
 //! by `x * inv == 1`) and of `square_transpose`'s coefficient matrix (pinned by the Frobenius
 //! membership and reconstruction checks).
 //!
-//! It is NOT true of a channel's `compute_public_value`, which has no constraints at all and is
-//! enforced natively only because the verifier recomputes it. That one must never reach a hint —
-//! see [`crate::spartan_recorder`] — and the channel above this is where that is arranged.
+//! Everything reaching a hint on this path today is of that constrained kind. The delegated
+//! public value that once had no constraints at all — the old channel seam's claim — retired
+//! with the seam: the wiring claim now enters as a received public element and is tied down by
+//! whoever holds the `WiringEvalClaim`, never by a hint.
 
 use std::{rc::Rc, sync::Arc};
 
@@ -111,23 +112,6 @@ impl SymbolicInstanceGenerator {
 	fn derive(&mut self, handle: RecordedWire) -> PublicElem {
 		let wire = self.derived_alloc.alloc();
 		self.write_public(wire, handle)
-	}
-
-	/// One derived slot for a value the caller computed in gates: the channel's
-	/// `compute_public_value`.
-	///
-	/// Allocation-wise this is a one-output `hint_varsize` over public inputs — exactly one
-	/// derived slot, so the wire ids stay aligned with the sibling builders. Value-wise it is the
-	/// opposite of a hint: the slot holds an element the caller derived from public inputs with
-	/// recorded gates, never a free wire the witness supplies. A delegated public value is
-	/// constrained by nothing else — it *is* the claim — so a free wire here would let the prover
-	/// choose it; see the module docs.
-	///
-	/// The private branch (`hint_varsize` over a private input) is the caller's to mirror: pass
-	/// nothing and allocate nothing, as [`CircuitBuilder::hint_varsize`] does.
-	pub fn derive_computed(&mut self, value: SymbolicElem) -> PublicElem {
-		let handle = self.recorder.adopt(value);
-		self.derive(handle)
 	}
 
 	/// The element a public wire names, for a caller that needs the value rather than the slot.
@@ -550,69 +534,6 @@ mod tests {
 					);
 				}
 			}
-		}
-	}
-
-	/// `derive_computed` must take exactly the slot a one-output `hint_varsize` takes.
-	///
-	/// The wrapped channel's `compute_public_value` calls it where the sibling builders run
-	/// `hint_varsize(inputs, 1, f)`, so its allocation — one derived slot, at that point in the
-	/// walk — is what keeps every later wire id aligned. Checked by running the same operation
-	/// sequence through the concrete generator (with the hint) and the symbolic one (with
-	/// `derive_computed`), over constant inputs so the symbolic public vector folds to values and
-	/// the two vectors can be compared slot for slot. An operation *after* the hint is part of the
-	/// sequence on purpose: a `derive_computed` that allocated zero or two slots would shift that
-	/// operation's slot and the vectors would disagree.
-	#[test]
-	fn derive_computed_takes_the_slot_a_one_output_hint_varsize_takes() {
-		let mut rng = StdRng::seed_from_u64(0xdc01);
-		let k = B128::random(&mut rng);
-		let x = B128::random(&mut rng);
-		let f = |v: B128| v * v + k;
-
-		// The layout, with the hint at a known point and an operation after it.
-		let mut cb = ConstraintBuilder::<B128>::new();
-		let cb_in = cb.alloc_inout();
-		let cb_konst = <ConstraintBuilder<B128> as CircuitBuilder>::constant(&mut cb, k);
-		let cb_before = cb.mul(cb_in, cb_konst);
-		let cb_value = cb.hint_varsize(&[cb_before], 1, |vals| vec![f(vals[0])])[0];
-		let cb_after = cb.add(cb_value, cb_before);
-		cb.assert_zero(cb_after);
-		let (_cs, layout) = compile(cb);
-		let layout = Arc::new(layout);
-
-		// Concrete: the generator runs the hint's closure.
-		let mut ig = InstanceGenerator::new(Arc::clone(&layout));
-		let ig_in = ig.write_inout(ConstraintWire::inout(0), x);
-		let ig_konst = ig.constant(k);
-		let ig_before = ig.mul(ig_in, ig_konst);
-		let ig_value = ig.hint_varsize(&[ig_before], 1, |vals| vec![f(vals[0])])[0];
-		let _ig_after = ig.add(ig_value, ig_before);
-
-		// Symbolic: the channel computed the value itself; `derive_computed` only slots it. The
-		// input is a constant, so the computed element folds and the vectors compare by value.
-		let shared = Rc::new(Shared::new());
-		let mut sg = SymbolicInstanceGenerator::new(Rc::clone(&shared), Arc::clone(&layout));
-		let sg_in = sg.write_inout(ConstraintWire::inout(0), SymbolicElem::Constant(x));
-		let sg_konst = sg.constant(k);
-		let sg_before = sg.mul(sg_in, sg_konst);
-		assert_eq!(sg.n_derived(), ig.n_derived() - 2, "traces already diverged before the hint");
-		let sg_value = sg.derive_computed(SymbolicElem::Constant(f(x * k)));
-		let _sg_after = sg.add(sg_value, sg_before);
-
-		assert_eq!(
-			sg.n_derived(),
-			ig.n_derived(),
-			"derive_computed must allocate exactly the one slot the hint_varsize allocates"
-		);
-		for (i, (c, s)) in ig.public().iter().zip(sg.public()).enumerate() {
-			let SymbolicElem::Constant(s) = s else {
-				panic!("slot {i}: constant inputs must fold to a constant public vector");
-			};
-			assert_eq!(
-				c, s,
-				"slot {i} disagrees, so an id shifted between the hint and its reader"
-			);
 		}
 	}
 
