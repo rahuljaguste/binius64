@@ -29,14 +29,16 @@ use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::Prover;
 use binius_recursion::{
-	merkle_gadget::Blake3Merkle,
 	AggregationRecorder, Binius64BuilderChannel, Recorded, WitnessFillerChannel,
+	merkle_gadget::Blake3Merkle,
 };
 use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	Verifier,
 	config::StdChallenger,
-	delegated_claim::{Error as DischargeError, Level, claim_words, discharge_all, discharge_tree, runs},
+	delegated_claim::{
+		Error as DischargeError, Level, claim_words, discharge_all, discharge_tree, runs,
+	},
 	protocols::shift::evaluate_monster,
 };
 
@@ -178,7 +180,7 @@ fn record(proved: &Proved) -> Recorded {
 /// Replays the verifier over the real transcript, filling every wire the build recorded.
 fn replay(proved: &Proved, recorded: &Recorded, filler: &mut WitnessFiller) {
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-	let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+	let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 		&mut transcript,
 		filler,
 		recorded.inputs.clone(),
@@ -334,7 +336,7 @@ fn record_delegated(proved: &Proved) -> Recorded {
 /// Replays against a delegated build, writing the claimed values into their wires.
 fn replay_delegated(proved: &Proved, recorded: &Recorded, filler: &mut WitnessFiller) {
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-	let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+	let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 		&mut transcript,
 		filler,
 		recorded.inputs.clone(),
@@ -457,9 +459,11 @@ fn a_recursion_proof_rejects_a_different_statement() {
 	recorded.circuit.populate_wire_witness(&mut filler).unwrap();
 	let witness = filler.into_value_vec();
 
-	let verifier =
-		Verifier::<Blake3HashSuite>::setup(recorded.circuit.constraint_system().clone(), LOG_INV_RATE)
-			.unwrap();
+	let verifier = Verifier::<Blake3HashSuite>::setup(
+		recorded.circuit.constraint_system().clone(),
+		LOG_INV_RATE,
+	)
+	.unwrap();
 	let prover = Prover::<OptimalPackedB128, Blake3HashSuite>::setup(verifier.clone()).unwrap();
 	let mut pt = ProverTranscript::new(StdChallenger::default());
 	prover.prove(&witness, &mut pt).unwrap();
@@ -508,13 +512,18 @@ fn delegated_claims_accumulate_up_the_levels() {
 
 	let mut filler1 = recorded1.circuit.new_witness_filler();
 	replay_delegated(&proved0, &recorded1, &mut filler1);
-	recorded1.circuit.populate_wire_witness(&mut filler1).unwrap();
+	recorded1
+		.circuit
+		.populate_wire_witness(&mut filler1)
+		.unwrap();
 	let witness1 = filler1.into_value_vec();
 	assert_eq!(witness1.inout().len(), inout1);
 
-	let verifier1 =
-		Verifier::<Blake3HashSuite>::setup(recorded1.circuit.constraint_system().clone(), LOG_INV_RATE)
-			.unwrap();
+	let verifier1 = Verifier::<Blake3HashSuite>::setup(
+		recorded1.circuit.constraint_system().clone(),
+		LOG_INV_RATE,
+	)
+	.unwrap();
 	let prover1 = Prover::<OptimalPackedB128, Blake3HashSuite>::setup(verifier1.clone()).unwrap();
 	let mut pt = ProverTranscript::new(StdChallenger::default());
 	prover1.prove(&witness1, &mut pt).unwrap();
@@ -736,8 +745,9 @@ fn replay_aggregate(
 ) {
 	let mut remaining = recorded.inputs.clone();
 	for proved in proofs {
-		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		let mut transcript =
+			VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 			&mut transcript,
 			filler,
 			remaining,
@@ -1014,13 +1024,18 @@ fn a_nested_chain_discharges_every_level() {
 	let recorded1 = record_delegated(&proved0);
 	let mut filler1 = recorded1.circuit.new_witness_filler();
 	replay_delegated(&proved0, &recorded1, &mut filler1);
-	recorded1.circuit.populate_wire_witness(&mut filler1).unwrap();
+	recorded1
+		.circuit
+		.populate_wire_witness(&mut filler1)
+		.unwrap();
 	let witness1 = filler1.into_value_vec();
 	let level1_statement = witness1.inout().len();
 
-	let verifier1 =
-		Verifier::<Blake3HashSuite>::setup(recorded1.circuit.constraint_system().clone(), LOG_INV_RATE)
-			.unwrap();
+	let verifier1 = Verifier::<Blake3HashSuite>::setup(
+		recorded1.circuit.constraint_system().clone(),
+		LOG_INV_RATE,
+	)
+	.unwrap();
 	let prover1 = Prover::<OptimalPackedB128, Blake3HashSuite>::setup(verifier1.clone()).unwrap();
 	let mut pt = ProverTranscript::new(StdChallenger::default());
 	prover1.prove(&witness1, &mut pt).unwrap();
@@ -1033,7 +1048,10 @@ fn a_nested_chain_discharges_every_level() {
 	let recorded2 = record_delegated(&proved1);
 	let mut filler2 = recorded2.circuit.new_witness_filler();
 	replay_delegated(&proved1, &recorded2, &mut filler2);
-	recorded2.circuit.populate_wire_witness(&mut filler2).unwrap();
+	recorded2
+		.circuit
+		.populate_wire_witness(&mut filler2)
+		.unwrap();
 	let witness2 = filler2.into_value_vec();
 
 	let cs0 = proved0.verifier.constraint_system();

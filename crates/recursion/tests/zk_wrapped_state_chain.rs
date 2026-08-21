@@ -21,6 +21,7 @@ use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::zk_config::ZKProver;
 use binius_recursion::{
 	AggregationRecorder, Recorded, WitnessFillerChannel, ZKWrappedBuilderChannel,
+	merkle_gadget::Blake3Merkle,
 };
 use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript};
@@ -88,8 +89,9 @@ struct ZkFixture {
 
 fn zk_fixture() -> ZkFixture {
 	let (circuit, wires) = inner_circuit();
-	let zk = ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
-		.unwrap();
+	let zk =
+		ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+			.unwrap();
 	let prover = ZKProver::setup(&zk).unwrap();
 	ZkFixture {
 		zk,
@@ -127,7 +129,11 @@ fn prove_leaf(
 	Leaf { witness, proof }
 }
 
-fn record_leaf(zk: &ZKVerifier<Blake3HashSuite>, recorder: &AggregationRecorder, statement: &[Word]) {
+fn record_leaf(
+	zk: &ZKVerifier<Blake3HashSuite>,
+	recorder: &AggregationRecorder,
+	statement: &[Word],
+) {
 	let channel = recorder.channel();
 	let basefold = zk.basefold_compiler().create_channel(channel);
 	let mut wrapped =
@@ -145,11 +151,16 @@ fn record_leaf(zk: &ZKVerifier<Blake3HashSuite>, recorder: &AggregationRecorder,
 	let _ = wrapped.finish().expect("recording cannot fail");
 }
 
-fn replay_leaves(fx: &ZkFixture, leaves: &[&Leaf], recorded: &Recorded, filler: &mut WitnessFiller) {
+fn replay_leaves(
+	fx: &ZkFixture,
+	leaves: &[&Leaf],
+	recorded: &Recorded,
+	filler: &mut WitnessFiller,
+) {
 	let mut remaining = recorded.inputs.clone();
 	for leaf in leaves {
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 			&mut transcript,
 			filler,
 			remaining,
@@ -162,7 +173,11 @@ fn replay_leaves(fx: &ZkFixture, leaves: &[&Leaf], recorded: &Recorded, filler: 
 		)
 		.unwrap();
 		let inout = wrapped.observe_words(leaf.witness.inout());
-		let claim = fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		let claim = fx
+			.zk
+			.inner_iop_verifier()
+			.verify(&inout, &mut wrapped)
+			.unwrap();
 		// The native discharge, exactly as `ZKVerifier::verify` performs it: the claim and its
 		// inputs are public wires, so the equality is between values the replay already holds.
 		let public_value = |elem| {
@@ -188,7 +203,11 @@ fn replay_leaves(fx: &ZkFixture, leaves: &[&Leaf], recorded: &Recorded, filler: 
 }
 
 fn census(recorded: &Recorded, kind: &str) -> usize {
-	recorded.inputs.iter().filter(|input| input.kind == kind).count()
+	recorded
+		.inputs
+		.iter()
+		.filter(|input| input.kind == kind)
+		.count()
 }
 
 /// Records `leaves` in the order given, binds the chain, and returns the circuit and link count.
@@ -273,8 +292,5 @@ fn a_chain_whose_roots_do_not_meet_is_unsatisfiable() {
 	// is where the mismatch surfaces.
 	replay_leaves(&fx, &[&leaves[1], &leaves[0]], &recorded, &mut filler);
 	let result = recorded.circuit.populate_wire_witness(&mut filler);
-	assert!(
-		result.is_err(),
-		"leaves whose roots do not meet must not satisfy a bound chain"
-	);
+	assert!(result.is_err(), "leaves whose roots do not meet must not satisfy a bound chain");
 }

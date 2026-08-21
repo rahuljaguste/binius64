@@ -25,6 +25,7 @@ use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::zk_config::ZKProver;
 use binius_recursion::{
 	AggregationRecorder, Recorded, WitnessFillerChannel, ZKWrappedBuilderChannel,
+	merkle_gadget::Blake3Merkle,
 };
 use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript};
@@ -80,8 +81,9 @@ struct Fixture {
 }
 
 fn fixture(circuit: Circuit, wires: Vec<[Wire; 3]>) -> Fixture {
-	let zk = ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
-		.unwrap();
+	let zk =
+		ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+			.unwrap();
 	let prover = ZKProver::setup(&zk).unwrap();
 	Fixture {
 		zk,
@@ -144,9 +146,8 @@ fn record_leaf(fx: &Fixture, recorder: &AggregationRecorder, statement: &[Word])
 /// cursor's type has to stay inferred.
 macro_rules! replay_leaf {
 	($fx:expr, $leaf:expr, $filler:expr, $remaining:expr) => {{
-		let mut transcript =
-			VerifierTranscript::new(StdChallenger::default(), $leaf.proof.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		let mut transcript = VerifierTranscript::new(StdChallenger::default(), $leaf.proof.clone());
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 			&mut transcript,
 			$filler,
 			$remaining,
@@ -159,7 +160,11 @@ macro_rules! replay_leaf {
 		)
 		.unwrap();
 		let inout = wrapped.observe_words($leaf.witness.inout());
-		let claim = $fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		let claim = $fx
+			.zk
+			.inner_iop_verifier()
+			.verify(&inout, &mut wrapped)
+			.unwrap();
 		// The native discharge, as `ZKVerifier::verify` performs it.
 		let public_value = |elem| {
 			wrapped

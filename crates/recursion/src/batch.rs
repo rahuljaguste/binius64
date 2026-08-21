@@ -28,7 +28,6 @@ use std::borrow::BorrowMut;
 
 use binius_core::constraint_system::{ConstraintSystem, InoutSegment};
 use binius_field::BinaryField128bGhash as B128;
-use binius_hash::binary_merkle_tree::HashSuite;
 use binius_transcript::{VerifierTranscript, fiat_shamir::Challenger};
 use binius_verifier::{
 	delegated_batch::{
@@ -41,6 +40,7 @@ use binius_verifier::{
 use crate::{
 	WitnessFillerChannel,
 	channel::{Binius64BuilderChannel, DelegatedClaimWires},
+	merkle_gadget::MerkleGadget,
 };
 
 /// The flat run all three sides absorb before the batching challenge: each claim's point, then
@@ -108,16 +108,16 @@ pub fn record_batched_discharge(
 /// `binius_prover::delegated_batch::prove_batched_discharge` over the same claims, bound with
 /// [`claim_elems_flat`]. Returns the channel for the caller to drain
 /// ([`WitnessFillerChannel::into_remaining`]).
-pub fn replay_batched_discharge<'a, 'c, T, Challenger_, H>(
-	mut channel: WitnessFillerChannel<'a, 'c, T, Challenger_, H>,
+pub fn replay_batched_discharge<'a, 'c, T, Challenger_, M>(
+	mut channel: WitnessFillerChannel<'a, 'c, T, Challenger_, M>,
 	constraint_system: &ConstraintSystem,
 	inout: InoutSegment,
 	claims: &[(Vec<B128>, B128)],
-) -> Result<WitnessFillerChannel<'a, 'c, T, Challenger_, H>, BatchError>
+) -> Result<WitnessFillerChannel<'a, 'c, T, Challenger_, M>, BatchError>
 where
 	T: BorrowMut<VerifierTranscript<Challenger_>>,
 	Challenger_: Challenger,
-	H: HashSuite,
+	M: MerkleGadget,
 {
 	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
 	channel.absorb_claim_elems(&claim_elems_flat(claims));
@@ -161,16 +161,16 @@ pub fn record_batched_basis_discharge(
 /// The grouped form of [`replay_batched_discharge`]: `bound` is the same canonical run of claim
 /// elements — concrete values now — and the transcript must hold a proof from
 /// `binius_prover::delegated_batch::prove_batched_basis_discharge` over the same lowered claims.
-pub fn replay_batched_basis_discharge<'a, 'c, T, Challenger_, H>(
-	mut channel: WitnessFillerChannel<'a, 'c, T, Challenger_, H>,
+pub fn replay_batched_basis_discharge<'a, 'c, T, Challenger_, M>(
+	mut channel: WitnessFillerChannel<'a, 'c, T, Challenger_, M>,
 	groups: &[(&ConstraintSystem, InoutSegment)],
 	bound: &[B128],
 	claims: &[BasisClaim<B128>],
-) -> Result<WitnessFillerChannel<'a, 'c, T, Challenger_, H>, BatchError>
+) -> Result<WitnessFillerChannel<'a, 'c, T, Challenger_, M>, BatchError>
 where
 	T: BorrowMut<VerifierTranscript<Challenger_>>,
 	Challenger_: Challenger,
-	H: HashSuite,
+	M: MerkleGadget,
 {
 	channel.absorb_claim_elems(bound);
 	let collapsed = verify_batched_basis_discharge(groups, claims, &mut channel)?;

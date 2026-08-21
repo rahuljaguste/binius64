@@ -24,7 +24,8 @@ use binius_prover::{
 	Prover, delegated_batch::prove_batched_discharge, protocols::shift::build_key_collection,
 };
 use binius_recursion::{
-	merkle_gadget::Blake3Merkle,AggregationRecorder, Recorded, WitnessFillerChannel};
+	AggregationRecorder, Recorded, WitnessFillerChannel, merkle_gadget::Blake3Merkle,
+};
 use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	Verifier,
@@ -138,7 +139,7 @@ fn replay_aggregate(proofs: &[Proved], recorded: &Recorded, filler: &mut Witness
 	for proved in proofs {
 		let mut transcript =
 			VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 			&mut transcript,
 			filler,
 			remaining,
@@ -441,11 +442,13 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 		AggregationRecorder, WitnessFillerChannel as Filler,
 		batch::{claim_elems_flat, record_batched_discharge, replay_batched_discharge},
 	};
-	use binius_verifier::delegated_batch::{
-		Error as CollapsedError, collapsed_claim_words, discharge_collapsed,
-		discharge_collapsed_all,
+	use binius_verifier::{
+		delegated_batch::{
+			Error as CollapsedError, collapsed_claim_words, discharge_collapsed,
+			discharge_collapsed_all,
+		},
+		delegated_claim::claim_words,
 	};
-	use binius_verifier::delegated_claim::claim_words;
 
 	let proofs: Vec<Proved> = (0..3u64)
 		.map(|i| {
@@ -495,7 +498,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 		for proved in &proofs {
 			let mut transcript =
 				VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-			let filler_channel = Filler::<_, StdChallenger, Blake3HashSuite>::new(
+			let filler_channel = Filler::<_, StdChallenger, Blake3Merkle>::new(
 				&mut transcript,
 				&mut filler,
 				remaining,
@@ -544,11 +547,8 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 		}
 
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), batch_proof.clone());
-		let filler_channel = Filler::<_, StdChallenger, Blake3HashSuite>::new(
-			&mut transcript,
-			&mut filler,
-			remaining,
-		);
+		let filler_channel =
+			Filler::<_, StdChallenger, Blake3Merkle>::new(&mut transcript, &mut filler, remaining);
 		match replay_batched_discharge(filler_channel, &inner_cs, InoutSegment::Public, &claims) {
 			Ok(channel) => {
 				let remaining = channel.into_remaining();
@@ -744,11 +744,12 @@ fn a_published_claim_missing_from_the_replay_is_loud() {
 
 	let mut filler = recorded.circuit.new_witness_filler();
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-	let filler_channel = binius_recursion::WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
-		&mut transcript,
-		&mut filler,
-		recorded.inputs.clone(),
-	);
+	let filler_channel =
+		binius_recursion::WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
+			&mut transcript,
+			&mut filler,
+			recorded.inputs.clone(),
+		);
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
@@ -767,9 +768,11 @@ fn a_published_claim_missing_from_the_replay_is_loud() {
 		published_wires,
 		"the unfilled remainder must be exactly the published claim's wires"
 	);
-	assert!(remaining.iter().all(|input| {
-		input.kind == "public_value_input" || input.kind == "public_value"
-	}));
+	assert!(
+		remaining
+			.iter()
+			.all(|input| { input.kind == "public_value_input" || input.kind == "public_value" })
+	);
 }
 
 #[test]
@@ -793,11 +796,12 @@ fn a_replay_filling_an_unpublished_claim_is_loud() {
 
 	let mut filler = recorded.circuit.new_witness_filler();
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-	let filler_channel = binius_recursion::WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
-		&mut transcript,
-		&mut filler,
-		recorded.inputs.clone(),
-	);
+	let filler_channel =
+		binius_recursion::WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
+			&mut transcript,
+			&mut filler,
+			recorded.inputs.clone(),
+		);
 	let mut channel = proved
 		.verifier
 		.iop_compiler()

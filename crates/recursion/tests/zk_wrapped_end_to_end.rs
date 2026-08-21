@@ -30,6 +30,7 @@ use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::zk_config::ZKProver;
 use binius_recursion::{
 	Binius64BuilderChannel, Recorded, WitnessFillerChannel, ZKWrappedBuilderChannel,
+	merkle_gadget::Blake3Merkle,
 };
 use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript};
@@ -84,8 +85,9 @@ struct ZkFixture {
 
 fn zk_fixture() -> ZkFixture {
 	let (circuit, wires) = inner_circuit();
-	let zk = ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
-		.unwrap();
+	let zk =
+		ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+			.unwrap();
 	let prover = ZKProver::<OptimalPackedB128, Blake3HashSuite>::setup(&zk).unwrap();
 	ZkFixture {
 		zk,
@@ -153,7 +155,7 @@ fn replay(
 	filler: &mut WitnessFiller,
 ) {
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof.to_vec());
-	let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+	let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 		&mut transcript,
 		filler,
 		recorded.inputs.clone(),

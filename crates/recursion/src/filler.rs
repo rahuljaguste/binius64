@@ -17,10 +17,10 @@ use binius_transcript::{VerifierTranscript, fiat_shamir::Challenger};
 use binius_utils::{DeserializeBytes, FixedSizeSerializeBytes};
 use digest::Output;
 
-use crate::{
-	merkle_blake3::{DIGEST_WORDS, digest_words},
-	shared::Input,
-};
+use crate::{merkle::DIGEST_WORDS, merkle_gadget::MerkleGadget, shared::Input};
+
+/// The digest type the gadget's native suite produces.
+type Digest<M> = Output<<<M as MerkleGadget>::Suite as HashSuite>::LeafHash>;
 
 /// A channel that runs the verifier for real while writing what it sees into a witness.
 ///
@@ -41,18 +41,18 @@ use crate::{
 /// The transcript is read directly rather than through a `VerifierMerkleTranscriptChannel`.
 /// That channel consumes the layer and branch digests internally, never handing them back.
 /// A circuit needs them on wires, so they are read here instead.
-pub struct WitnessFillerChannel<'a, 'c, T, Challenger_, H: HashSuite> {
+pub struct WitnessFillerChannel<'a, 'c, T, Challenger_, M: MerkleGadget> {
 	transcript: T,
 	/// Reproduces the layer depth and the native checks the builder's scheme also picks.
-	scheme: BinaryMerkleTreeScheme<B128, H>,
+	scheme: BinaryMerkleTreeScheme<B128, M::Suite>,
 	filler: &'a mut WitnessFiller<'c>,
 	wires: std::vec::IntoIter<Input>,
 	_challenger_marker: PhantomData<Challenger_>,
 }
 
-impl<'a, 'c, T, Challenger_, H> WitnessFillerChannel<'a, 'c, T, Challenger_, H>
+impl<'a, 'c, T, Challenger_, M> WitnessFillerChannel<'a, 'c, T, Challenger_, M>
 where
-	H: HashSuite,
+	M: MerkleGadget,
 {
 	/// Replays over a transcript, filling `wires` in the order the build recorded them.
 	pub fn new(transcript: T, filler: &'a mut WitnessFiller<'c>, wires: Vec<Input>) -> Self {
@@ -131,21 +131,21 @@ where
 	}
 
 	/// Writes one digest, in the packed byte order the hashing gadgets read.
-	fn fill_digest(&mut self, kind: &'static str, digest: &Output<H::LeafHash>) {
+	fn fill_digest(&mut self, kind: &'static str, digest: &Digest<M>) {
 		let bytes = digest.as_slice();
 		assert_eq!(bytes.len(), DIGEST_WORDS * Word::BYTES);
 		let bytes = bytes.try_into().expect("the length is checked above");
-		for word in digest_words(bytes) {
+		for word in M::digest_words(bytes) {
 			self.fill_word(kind, Word(word));
 		}
 	}
 }
 
-impl<T, Challenger_, H> IPVerifierChannel<B128> for WitnessFillerChannel<'_, '_, T, Challenger_, H>
+impl<T, Challenger_, M> IPVerifierChannel<B128> for WitnessFillerChannel<'_, '_, T, Challenger_, M>
 where
 	T: BorrowMut<VerifierTranscript<Challenger_>>,
 	Challenger_: Challenger,
-	H: HashSuite,
+	M: MerkleGadget,
 {
 	type Elem = B128;
 
@@ -182,19 +182,20 @@ where
 		value
 	}
 
-	fn assert_zero(&mut self, val: B128) -> Result<(), binius_ip::channel::Error> {
-		// The real check still runs, so a bad proof is caught here rather than surfacing as an
-		// unsatisfiable circuit.
-		self.transcript.borrow_mut().assert_zero(val)
+	fn assert_zero(&mut self, _val: B128) -> Result<(), binius_ip::channel::Error> {
+		// Deliberately not checked here.
+		// The build emitted a ZERO constraint for this, so a bad proof surfaces as an
+		// unsatisfied circuit rather than as an error out of a witness generator.
+		Ok(())
 	}
 }
 
-impl<T, Challenger_, H> WordIPVerifierChannel<B128>
-	for WitnessFillerChannel<'_, '_, T, Challenger_, H>
+impl<T, Challenger_, M> WordIPVerifierChannel<B128>
+	for WitnessFillerChannel<'_, '_, T, Challenger_, M>
 where
 	T: BorrowMut<VerifierTranscript<Challenger_>>,
 	Challenger_: Challenger,
-	H: HashSuite,
+	M: MerkleGadget,
 {
 	type Word = Word;
 
@@ -226,23 +227,23 @@ where
 	}
 }
 
-impl<T, Challenger_, H> MerkleIPVerifierChannel<B128>
-	for WitnessFillerChannel<'_, '_, T, Challenger_, H>
+impl<T, Challenger_, M> MerkleIPVerifierChannel<B128>
+	for WitnessFillerChannel<'_, '_, T, Challenger_, M>
 where
 	T: BorrowMut<VerifierTranscript<Challenger_>>,
 	Challenger_: Challenger,
-	H: HashSuite,
-	Output<H::LeafHash>: DeserializeBytes,
+	M: MerkleGadget,
+	Digest<M>: DeserializeBytes,
 	B128: FixedSizeSerializeBytes,
 {
-	type Commitment = TranscriptMerkleCommitment<Output<H::LeafHash>>;
+	type Commitment = TranscriptMerkleCommitment<Digest<M>>;
 
 	fn recv_merkle_commitment(
 		&mut self,
 		leaf_size: usize,
 		depth: usize,
 	) -> Result<Self::Commitment, merkle_channel::Error> {
-		let root: Output<H::LeafHash> = self.transcript.borrow_mut().message().read()?;
+		let root: Digest<M> = self.transcript.borrow_mut().message().read()?;
 		self.fill_digest("merkle_root", &root);
 		Ok(TranscriptMerkleCommitment {
 			commitment: binius_iop::merkle_tree::Commitment { root, depth },
@@ -250,10 +251,10 @@ where
 		})
 	}
 
-	/// Reads the same advice the native channel reads, and fills the wires the gadget checks.
+	/// Reads the same advice the native channel reads, and fills the wires the gadgets check.
 	///
-	/// The climb is not repeated natively: the circuit hashes each leaf and matches the layer.
-	/// A forged opening therefore surfaces as an unsatisfied constraint, not an error at this call.
+	/// Nothing is verified here: the circuit folds the layer to the root and climbs every opening.
+	/// A forged one therefore surfaces as an unsatisfied constraint, not an error at this call.
 	fn recv_openings(
 		&mut self,
 		commitment: &Self::Commitment,
@@ -272,19 +273,15 @@ where
 		// before any of it is written into wires.
 		let (layer, openings) = {
 			let mut advice = self.transcript.borrow_mut().decommitment();
-			let layer = advice.read_vec::<Output<H::LeafHash>>(1 << layer_depth)?;
+			let layer = advice.read_vec::<Digest<M>>(1 << layer_depth)?;
 			let mut openings = Vec::with_capacity(indices.len());
 			for _ in &indices {
 				let leaf = advice.read_scalar_slice::<B128>(commitment.leaf_size)?;
-				let branch = advice.read_vec::<Output<H::LeafHash>>(tree_depth - layer_depth)?;
+				let branch = advice.read_vec::<Digest<M>>(tree_depth - layer_depth)?;
 				openings.push((leaf, branch));
 			}
 			(layer, openings)
 		};
-
-		// The layer folds to the root over concrete digests, so that half stays a native check.
-		self.scheme
-			.verify_layer(&commitment.commitment.root, layer_depth, &layer)?;
 
 		// Filled in the order the build allocated: the shared layer, then a leaf and a branch per
 		// query.
@@ -314,10 +311,7 @@ where
 			.borrow_mut()
 			.decommitment()
 			.read_scalar_slice::<B128>(len)?;
-		// The rebuild runs over concrete values too, so this stays a native check.
-		self.scheme
-			.verify_vector(&commitment.commitment.root, &data, commitment.leaf_size)?;
-
+		// Not verified here either: the circuit rebuilds the tree over these values.
 		for &value in &data {
 			self.fill_elem("committed_vector", value);
 		}

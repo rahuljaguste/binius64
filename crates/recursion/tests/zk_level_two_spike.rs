@@ -22,10 +22,9 @@ use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire};
 use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{Prover, zk_config::ZKProver};
-use binius_recursion::merkle_gadget::Blake3Merkle;
 use binius_recursion::{
 	AggregationRecorder, Binius64BuilderChannel, Recorded, WitnessFillerChannel,
-	ZKWrappedBuilderChannel,
+	ZKWrappedBuilderChannel, merkle_gadget::Blake3Merkle,
 };
 use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript};
@@ -62,8 +61,9 @@ fn inner_circuit() -> (Circuit, Vec<[Wire; 3]>) {
 fn level_one_over_a_zk_leaf_can_be_proved() {
 	// --- level 0: a ZK leaf ---
 	let (circuit, wires) = inner_circuit();
-	let zk = ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
-		.unwrap();
+	let zk =
+		ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+			.unwrap();
 	let zk_prover = ZKProver::<OptimalPackedB128, Blake3HashSuite>::setup(&zk).unwrap();
 
 	let witness = {
@@ -97,7 +97,10 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 			ZKWrappedBuilderChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
 				.unwrap();
 		let inout = wrapped.observe_words(witness.inout());
-		let claim = zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		let claim = zk
+			.inner_iop_verifier()
+			.verify(&inout, &mut wrapped)
+			.unwrap();
 		// Discharged in recorded gates: level 1 is the sound-but-inner-proportional shape whose
 		// cost this spike measures.
 		wrapped.check_claim_in_gates(claim);
@@ -106,8 +109,7 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	}
 	let recorded: Recorded = recorder.build();
 	let stat = CircuitStat::collect(&recorded.circuit);
-	let constraints =
-		stat.n_and_constraints + stat.n_bmul_constraints + stat.n_zero_constraints;
+	let constraints = stat.n_and_constraints + stat.n_bmul_constraints + stat.n_zero_constraints;
 	println!(
 		"LEVEL 1 (verifies a ZK leaf): {} gates, {} AND, {} BMUL, {} ZERO (sum {}), {} inout",
 		stat.n_gates,
@@ -121,9 +123,8 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	// Fill it by replaying the same verification over the real transcript.
 	let mut filler = recorded.circuit.new_witness_filler();
 	{
-		let mut transcript =
-			VerifierTranscript::new(StdChallenger::default(), leaf_proof.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		let mut transcript = VerifierTranscript::new(StdChallenger::default(), leaf_proof.clone());
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 			&mut transcript,
 			&mut filler,
 			recorded.inputs.clone(),
@@ -133,7 +134,10 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 			ZKWrappedVerifierChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
 				.unwrap();
 		let inout = wrapped.observe_words(witness.inout());
-		let claim = zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		let claim = zk
+			.inner_iop_verifier()
+			.verify(&inout, &mut wrapped)
+			.unwrap();
 		// The native discharge, exactly as `ZKVerifier::verify` performs it: the claim and its
 		// inputs are public wires, so the equality is between values the replay already holds.
 		let public_value = |elem| {
@@ -162,9 +166,11 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	println!("LEVEL 1 witness populated");
 
 	// --- the question: can that circuit be proved? ---
-	let verifier_1 =
-		Verifier::<Blake3HashSuite>::setup(recorded.circuit.constraint_system().clone(), LOG_INV_RATE)
-			.unwrap();
+	let verifier_1 = Verifier::<Blake3HashSuite>::setup(
+		recorded.circuit.constraint_system().clone(),
+		LOG_INV_RATE,
+	)
+	.unwrap();
 	println!("LEVEL 1 verifier set up");
 	let prover_1 = Prover::<OptimalPackedB128, Blake3HashSuite>::setup(verifier_1.clone()).unwrap();
 	println!("LEVEL 1 prover set up");
@@ -176,7 +182,9 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 
 	let t_v1 = std::time::Instant::now();
 	let mut check = VerifierTranscript::new(StdChallenger::default(), proof_1.clone());
-	verifier_1.verify(level_1_witness.inout(), &mut check).unwrap();
+	verifier_1
+		.verify(level_1_witness.inout(), &mut check)
+		.unwrap();
 	check.finalize().unwrap();
 	let verify_1 = t_v1.elapsed();
 	println!(
@@ -237,14 +245,17 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	let mut filler_2 = recorded_2.circuit.new_witness_filler();
 	{
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof_1.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 			&mut transcript,
 			&mut filler_2,
 			recorded_2.inputs.clone(),
 		);
 		let mut channel = verifier_1.iop_compiler().create_channel(filler_channel);
 		let inout = channel.observe_words(level_1_witness.inout());
-		let claim = verifier_1.iop_verifier().verify(&inout, &mut channel).unwrap();
+		let claim = verifier_1
+			.iop_verifier()
+			.verify(&inout, &mut channel)
+			.unwrap();
 		let mut filler_channel = channel.finish().unwrap();
 		filler_channel.fill_published_claim(&claim.inputs, claim.claimed);
 		assert!(
@@ -275,7 +286,9 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	let proof_2 = transcript_2.finalize();
 	let t_v2 = std::time::Instant::now();
 	let mut check_2 = VerifierTranscript::new(StdChallenger::default(), proof_2.clone());
-	verifier_2.verify(level_2_witness.inout(), &mut check_2).unwrap();
+	verifier_2
+		.verify(level_2_witness.inout(), &mut check_2)
+		.unwrap();
 	check_2.finalize().unwrap();
 	let verify_2 = t_v2.elapsed();
 	println!("LEVEL 2 PROVED: {} proof bytes", proof_2.len());

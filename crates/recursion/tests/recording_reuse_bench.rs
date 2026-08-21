@@ -4,8 +4,8 @@
 //!
 //! The phase benchmark showed 94% of the aggregator's wall clock goes to `record` and `setup`, both
 //! of which depend on the circuit SHAPE rather than on any leaf's values. That is the same property
-//! `one_recording_serves_a_different_statement` pins for soundness — the recorded circuit verifies a
-//! *statement shape*, not one statement — and it means a production aggregator records once per
+//! `one_recording_serves_a_different_statement` pins for soundness — the recorded circuit verifies
+//! a *statement shape*, not one statement — and it means a production aggregator records once per
 //! batch template and reuses it for every batch thereafter.
 //!
 //! This measures the steady state that follows: one recording, one prover setup, then several
@@ -24,6 +24,7 @@ use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{Prover, zk_config::ZKProver};
 use binius_recursion::{
 	AggregationRecorder, Recorded, WitnessFillerChannel, ZKWrappedBuilderChannel,
+	merkle_gadget::Blake3Merkle,
 };
 use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript};
@@ -66,8 +67,9 @@ fn ms(d: std::time::Duration) -> f64 {
 fn one_recording_serves_many_batches() {
 	println!("\nRecording reuse — release profile\n");
 	let (circuit, wires) = inner_circuit();
-	let zk = ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
-		.unwrap();
+	let zk =
+		ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+			.unwrap();
 	let zk_prover = ZKProver::<OptimalPackedB128, Blake3HashSuite>::setup(&zk).unwrap();
 
 	// --- one-time: the template. Paid once per batch shape, not per batch. ---
@@ -81,7 +83,10 @@ fn one_recording_serves_many_batches() {
 			ZKWrappedBuilderChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
 				.unwrap();
 		let inout = wrapped.observe_words(&vec![Word::ZERO; N_INOUT]);
-		let claim = zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		let claim = zk
+			.inner_iop_verifier()
+			.verify(&inout, &mut wrapped)
+			.unwrap();
 		wrapped.check_claim_in_gates(claim);
 		drop(inout);
 		let _ = wrapped.finish().unwrap();
@@ -99,8 +104,7 @@ fn one_recording_serves_many_batches() {
 	let setup = t.elapsed();
 
 	let stat = CircuitStat::collect(&recorded.circuit);
-	let constraints =
-		stat.n_and_constraints + stat.n_bmul_constraints + stat.n_zero_constraints;
+	let constraints = stat.n_and_constraints + stat.n_bmul_constraints + stat.n_zero_constraints;
 	println!(
 		"ONE-TIME (per batch template): record {:.0} ms + setup {:.0} ms = {:.0} ms, {constraints} constraints",
 		ms(record),
@@ -138,7 +142,7 @@ fn one_recording_serves_many_batches() {
 		{
 			let mut transcript =
 				VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
-			let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+			let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 				&mut transcript,
 				&mut filler,
 				recorded.inputs.clone(),
@@ -151,7 +155,10 @@ fn one_recording_serves_many_batches() {
 			)
 			.unwrap();
 			let inout = wrapped.observe_words(leaf.witness.inout());
-			let claim = zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+			let claim = zk
+				.inner_iop_verifier()
+				.verify(&inout, &mut wrapped)
+				.unwrap();
 			// The native discharge, exactly as `ZKVerifier::verify` performs it.
 			let public_value = |elem| {
 				wrapped

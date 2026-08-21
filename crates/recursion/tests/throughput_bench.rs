@@ -23,6 +23,7 @@ use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{Prover, zk_config::ZKProver};
 use binius_recursion::{
 	AggregationRecorder, Recorded, WitnessFillerChannel, ZKWrappedBuilderChannel,
+	merkle_gadget::Blake3Merkle,
 };
 use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript};
@@ -63,8 +64,9 @@ fn ms(d: std::time::Duration) -> f64 {
 fn bench_k(k: usize) {
 	println!("\n=== k = {k} ===");
 	let (circuit, wires) = inner_circuit();
-	let zk = ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
-		.unwrap();
+	let zk =
+		ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+			.unwrap();
 	let zk_prover = ZKProver::<OptimalPackedB128, Blake3HashSuite>::setup(&zk).unwrap();
 
 	// --- client side: prove + ZK-wrap one transaction ---
@@ -94,7 +96,11 @@ fn bench_k(k: usize) {
 		});
 	}
 	let client = t.elapsed();
-	println!("  client   prove+ZK-wrap {k} leaf(s): {:>9.0} ms  ({:.0} ms/leaf)", ms(client), ms(client) / k as f64);
+	println!(
+		"  client   prove+ZK-wrap {k} leaf(s): {:>9.0} ms  ({:.0} ms/leaf)",
+		ms(client),
+		ms(client) / k as f64
+	);
 
 	// --- aggregator phase 1: record ---
 	let t = Instant::now();
@@ -106,7 +112,10 @@ fn bench_k(k: usize) {
 			ZKWrappedBuilderChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
 				.unwrap();
 		let inout = wrapped.observe_words(leaf.witness.inout());
-		let claim = zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		let claim = zk
+			.inner_iop_verifier()
+			.verify(&inout, &mut wrapped)
+			.unwrap();
 		wrapped.check_claim_in_gates(claim);
 		drop(inout);
 		let _ = wrapped.finish().unwrap();
@@ -115,8 +124,7 @@ fn bench_k(k: usize) {
 	let record = t.elapsed();
 
 	let stat = CircuitStat::collect(&recorded.circuit);
-	let constraints =
-		stat.n_and_constraints + stat.n_bmul_constraints + stat.n_zero_constraints;
+	let constraints = stat.n_and_constraints + stat.n_bmul_constraints + stat.n_zero_constraints;
 	println!("  record   {:>9.0} ms   -> {constraints} constraints", ms(record));
 
 	// --- aggregator phase 2: replay (fill the witness from the real transcripts) ---
@@ -125,7 +133,7 @@ fn bench_k(k: usize) {
 	let mut remaining = recorded.inputs.clone();
 	for leaf in &leaves {
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 			&mut transcript,
 			&mut filler,
 			remaining,
@@ -135,7 +143,10 @@ fn bench_k(k: usize) {
 			ZKWrappedVerifierChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
 				.unwrap();
 		let inout = wrapped.observe_words(leaf.witness.inout());
-		let claim = zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		let claim = zk
+			.inner_iop_verifier()
+			.verify(&inout, &mut wrapped)
+			.unwrap();
 		// The native discharge, exactly as `ZKVerifier::verify` performs it: the claim and its
 		// inputs are public wires, so the equality is between values the replay already holds.
 		let public_value = |elem| {

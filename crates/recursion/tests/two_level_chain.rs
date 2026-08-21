@@ -31,12 +31,12 @@ use binius_prover::{
 	protocols::shift::build_key_collection,
 };
 use binius_recursion::{
-	merkle_gadget::Blake3Merkle,
 	AggregationRecorder, Recorded, WitnessFillerChannel,
 	batch::{
 		claim_elems_flat, record_batched_basis_discharge, record_batched_discharge,
 		replay_batched_basis_discharge, replay_batched_discharge,
 	},
+	merkle_gadget::Blake3Merkle,
 };
 use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
@@ -108,7 +108,8 @@ fn prove_crc64_message(message: [u64; N_INPUT_WORDS]) -> Proved {
 	circuit.populate_wire_witness(&mut filler).unwrap();
 	let witness = filler.into_value_vec();
 	let verifier =
-		Verifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE).unwrap();
+		Verifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
+			.unwrap();
 	prove_witness(&verifier, witness)
 }
 
@@ -118,9 +119,16 @@ fn record_level_1(leaf: &Proved) -> Recorded {
 	let recorder = AggregationRecorder::with_collected_public_values();
 	let mut claim_wires = Vec::new();
 	{
-		let mut channel = leaf.verifier.iop_compiler().create_channel(recorder.channel());
+		let mut channel = leaf
+			.verifier
+			.iop_compiler()
+			.create_channel(recorder.channel());
 		let inout = channel.observe_words(leaf.witness.inout());
-		let claim = leaf.verifier.iop_verifier().verify(&inout, &mut channel).unwrap();
+		let claim = leaf
+			.verifier
+			.iop_verifier()
+			.verify(&inout, &mut channel)
+			.unwrap();
 		claim_wires.push(binius_recursion::DelegatedClaimWires::from(claim));
 		let _ = channel.finish().unwrap();
 	}
@@ -146,14 +154,18 @@ fn fill_level_1(recorded: &Recorded, leaf: &Proved) -> ValueVec {
 	let mut claims: Vec<(Vec<B128>, B128)> = Vec::new();
 	{
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 			&mut transcript,
 			&mut filler,
 			remaining,
 		);
 		let mut channel = leaf.verifier.iop_compiler().create_channel(filler_channel);
 		let inout = channel.observe_words(leaf.witness.inout());
-		let claim = leaf.verifier.iop_verifier().verify(&inout, &mut channel).unwrap();
+		let claim = leaf
+			.verifier
+			.iop_verifier()
+			.verify(&inout, &mut channel)
+			.unwrap();
 		claims.push((claim.inputs, claim.claimed));
 		remaining = channel.finish().unwrap().into_remaining();
 	}
@@ -181,7 +193,7 @@ fn fill_level_1(recorded: &Recorded, leaf: &Proved) -> ValueVec {
 	);
 	let batch_proof = prover_transcript.finalize();
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), batch_proof);
-	let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+	let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 		&mut transcript,
 		&mut filler,
 		remaining,
@@ -214,9 +226,11 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 	let chain_child: [(&ConstraintSystem, InoutSegment); 1] = [(&leaf_cs, InoutSegment::Public)];
 
 	let recorded_1 = record_level_1(&leaf_a);
-	let verifier_1 =
-		Verifier::<Blake3HashSuite>::setup(recorded_1.circuit.constraint_system().clone(), LOG_INV_RATE)
-			.unwrap();
+	let verifier_1 = Verifier::<Blake3HashSuite>::setup(
+		recorded_1.circuit.constraint_system().clone(),
+		LOG_INV_RATE,
+	)
+	.unwrap();
 	let level_1_statement = recorded_1.circuit.constraint_system().n_inout;
 	assert_eq!(
 		level_1_statement,
@@ -262,7 +276,10 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		let statement = channel.observe_words(child.witness.inout());
 		// The fresh claim: the wiring claim the child verification hands back.
 		let fresh = binius_recursion::DelegatedClaimWires::from(
-			verifier_1.iop_verifier().verify(&statement, &mut channel).unwrap(),
+			verifier_1
+				.iop_verifier()
+				.verify(&statement, &mut channel)
+				.unwrap(),
 		);
 		let mut inner = channel.finish().unwrap();
 		let mut fresh_elems = fresh.inputs.clone();
@@ -302,14 +319,17 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		for child in children {
 			let mut transcript =
 				VerifierTranscript::new(StdChallenger::default(), child.proof.clone());
-			let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+			let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 				&mut transcript,
 				&mut filler,
 				remaining,
 			);
 			let mut channel = verifier_1.iop_compiler().create_channel(filler_channel);
 			let statement = channel.observe_words(child.witness.inout());
-			let fresh = verifier_1.iop_verifier().verify(&statement, &mut channel).unwrap();
+			let fresh = verifier_1
+				.iop_verifier()
+				.verify(&statement, &mut channel)
+				.unwrap();
 			let inner = channel.finish().unwrap();
 			let mut fresh_elems = fresh.inputs.clone();
 			fresh_elems.push(fresh.claimed);
@@ -326,7 +346,10 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		}
 
 		let bound = bound_of(&child_claims);
-		let lowered = child_claims.iter().flat_map(|child| lower(child)).collect::<Vec<_>>();
+		let lowered = child_claims
+			.iter()
+			.flat_map(|child| lower(child))
+			.collect::<Vec<_>>();
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		prover_transcript.observe().write_scalar_slice(&bound);
 		prove_batched_basis_discharge(
@@ -340,13 +363,12 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		let batch_proof = prover_transcript.finalize();
 
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), batch_proof);
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 			&mut transcript,
 			&mut filler,
 			remaining,
 		);
-		let channel =
-			replay_batched_basis_discharge(filler_channel, &groups, &bound, &lowered)?;
+		let channel = replay_batched_basis_discharge(filler_channel, &groups, &bound, &lowered)?;
 		let remaining = channel.into_remaining();
 		assert!(remaining.is_empty(), "{} wires unfilled", remaining.len());
 		Ok(filler)
@@ -372,20 +394,28 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 	// recording rather than remembered constants.
 	let uncollapsed_1 = {
 		let builder_channel = binius_recursion::Binius64BuilderChannel::<Blake3Merkle>::new();
-		let mut channel = leaf_a.verifier.iop_compiler().create_channel(builder_channel);
+		let mut channel = leaf_a
+			.verifier
+			.iop_compiler()
+			.create_channel(builder_channel);
 		let inout = channel.observe_words(leaf_a.witness.inout());
-		let claim = leaf_a.verifier.iop_verifier().verify(&inout, &mut channel).unwrap();
+		let claim = leaf_a
+			.verifier
+			.iop_verifier()
+			.verify(&inout, &mut channel)
+			.unwrap();
 		let mut inner = channel.finish().unwrap();
 		inner.publish_claim(&claim.inputs, &claim.claimed);
 		drop(claim);
 		inner.build()
 	};
 	let uncollapsed_1_statement = uncollapsed_1.circuit.constraint_system().n_inout;
-	let uncollapsed_2_statement = 2 * (uncollapsed_1_statement
-		+ binius_verifier::delegated_claim::claim_words(
-			uncollapsed_1.circuit.constraint_system(),
-			InoutSegment::Public,
-		));
+	let uncollapsed_2_statement = 2
+		* (uncollapsed_1_statement
+			+ binius_verifier::delegated_claim::claim_words(
+				uncollapsed_1.circuit.constraint_system(),
+				InoutSegment::Public,
+			));
 	println!(
 		"TWO-LEVEL k=2: collapsed statement {} words vs uncollapsed {} ({} per child vs {}); \
 		 chain claim {} words",
@@ -406,10 +436,7 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 	let mut tampered = collapsed_elems.clone();
 	let last = tampered.len() - 1;
 	tampered[last] += B128::ONE;
-	assert!(matches!(
-		discharge_collapsed(&groups, &tampered),
-		Err(BatchError::CollapsedMismatch)
-	));
+	assert!(matches!(discharge_collapsed(&groups, &tampered), Err(BatchError::CollapsedMismatch)));
 
 	// --- corrupting a FRESH claim: the circuit itself refuses ---
 	let claim_value_wires: Vec<_> = recorded_2
@@ -430,10 +457,10 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 	// A first version of this test tried a third path: flip the collapsed value wire in a level-1
 	// witness and prove it, on the premise that the delegated value is free. The circuit refuted
 	// the premise — the published value is pinned (`public_value` equality) to the in-circuit
-	// batch fold's own terminal — which is worth keeping on the record: a lying level-1 prover cannot
-	// just write a different value. The residual freedom is the transcript streams themselves,
-	// every one of which is folded into a published claim that some level's batch or the root's
-	// discharge checks.
+	// batch fold's own terminal — which is worth keeping on the record: a lying level-1 prover
+	// cannot just write a different value. The residual freedom is the transcript streams
+	// themselves, every one of which is folded into a published claim that some level's batch or
+	// the root's discharge checks.
 	//
 	// (1) At the protocol level: a batch handed a tampered inherited claim rejects it — the sums
 	// the prover can prove are fixed by the bases, and the value gate fails.
@@ -453,14 +480,17 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 			let mut transcript =
 				VerifierTranscript::new(StdChallenger::default(), child_a.proof.clone());
 			let mut sink = recorded_2.circuit.new_witness_filler();
-			let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+			let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 				&mut transcript,
 				&mut sink,
 				recorded_2.inputs.clone(),
 			);
 			let mut channel = verifier_1.iop_compiler().create_channel(filler_channel);
 			let inout = channel.observe_words(child_a.witness.inout());
-			let fresh = verifier_1.iop_verifier().verify(&inout, &mut channel).unwrap();
+			let fresh = verifier_1
+				.iop_verifier()
+				.verify(&inout, &mut channel)
+				.unwrap();
 			let _ = channel.finish().unwrap();
 			let mut elems = fresh.inputs.clone();
 			elems.push(fresh.claimed);

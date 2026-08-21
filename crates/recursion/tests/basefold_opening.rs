@@ -46,7 +46,7 @@ use binius_compute::GlobalAllocator;
 use binius_core::word::Word;
 use binius_field::{BinaryField128bGhash as B128, PackedBinaryGhash1x128b};
 use binius_frontend::{CircuitStat, MAX_ASSERTION_FAILURES, PopulateError, Wire};
-use binius_hash::{StdDigest, Blake3HashSuite};
+use binius_hash::{StdDigest, StdHashSuite};
 use binius_iop::{
 	basefold::verify_mlecheck_basefold, channel::OracleSpec, fri::FRIParams,
 	merkle_channel::MerkleIPVerifierChannel, merkle_tree::BinaryMerkleTreeScheme,
@@ -67,7 +67,8 @@ use binius_math::{
 	test_utils::{random_field_buffer, random_scalars},
 };
 use binius_recursion::{
-	merkle_gadget::Sha256Merkle,Binius64BuilderChannel, Recorded, WitnessFillerChannel};
+	Binius64BuilderChannel, Recorded, WitnessFillerChannel, merkle_gadget::Sha256Merkle,
+};
 use binius_transcript::{ProverTranscript, VerifierTranscript, fiat_shamir::HasherChallenger};
 use binius_utils::rayon::prelude::*;
 use rand::{SeedableRng, rngs::StdRng};
@@ -141,7 +142,7 @@ impl Shape {
 	/// Derives the fold parameters and the encoding transform, neither of which needs a witness.
 	fn setup(&self) -> Setup {
 		// Only the scheme's digest and node-cost model are consulted, so no tree is built.
-		let scheme = BinaryMerkleTreeScheme::<B128, Blake3HashSuite>::new();
+		let scheme = BinaryMerkleTreeScheme::<B128, StdHashSuite>::new();
 
 		// The domain must span the interleaved codeword.
 		// One extra variable for the mask that buys zero-knowledge, plus the rate.
@@ -193,7 +194,7 @@ fn prove(shape: &Shape, setup: &Setup, seed: u64) -> Opening {
 
 	// A masked encoding interleaves the polynomial with a random mask of the same size.
 	// That is what stops the opened cosets leaking the polynomial.
-	let merkle_prover = BinaryMerkleTreeProver::<B128, Blake3HashSuite>::new();
+	let merkle_prover = BinaryMerkleTreeProver::<B128, StdHashSuite>::new();
 	let MaskedCodeword { codeword, mask } = fri::encode_masked(
 		&setup.fri_params,
 		0,
@@ -205,7 +206,7 @@ fn prove(shape: &Shape, setup: &Setup, seed: u64) -> Opening {
 
 	let mut transcript = ProverTranscript::new(StdChallenger::default());
 	let mut channel =
-		ProverMerkleTranscriptChannel::<_, StdChallenger, B128, Blake3HashSuite>::with_merkle_prover(
+		ProverMerkleTranscriptChannel::<_, StdChallenger, B128, StdHashSuite>::with_merkle_prover(
 			&mut transcript,
 			merkle_prover,
 		);
@@ -333,7 +334,7 @@ impl VerifierCircuit {
 		}
 
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof.to_vec());
-		let mut channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		let mut channel = WitnessFillerChannel::<_, StdChallenger, Sha256Merkle>::new(
 			&mut transcript,
 			&mut w,
 			self.recorded.inputs.clone(),
