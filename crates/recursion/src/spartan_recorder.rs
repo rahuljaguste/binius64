@@ -235,12 +235,14 @@ mod tests {
 
 		drop(rec);
 		let stat = CircuitStat::collect(
-			&Rc::try_unwrap(shared)
-				.ok()
-				.expect("the recorder was dropped")
-				.builder()
-				.clone()
-				.build(),
+			&{
+				// `build()` now consumes the builder and demands sole ownership, so the `Shared`
+				// holding the original must be released before the clone is built.
+				let shared = Rc::try_unwrap(shared).ok().expect("the recorder was dropped");
+				let owned = shared.builder().clone();
+				drop(shared);
+				owned.build()
+			},
 		);
 		println!(
 			"recorded {} gates, {} AND, {} BMUL",
@@ -286,12 +288,14 @@ mod tests {
 
 		drop(rec);
 		let stat = CircuitStat::collect(
-			&Rc::try_unwrap(shared)
-				.ok()
-				.expect("the recorder was dropped")
-				.builder()
-				.clone()
-				.build(),
+			&{
+				// `build()` now consumes the builder and demands sole ownership, so the `Shared`
+				// holding the original must be released before the clone is built.
+				let shared = Rc::try_unwrap(shared).ok().expect("the recorder was dropped");
+				let owned = shared.builder().clone();
+				drop(shared);
+				owned.build()
+			},
 		);
 		assert_eq!(
 			stat.n_bmul_constraints, 0,
@@ -448,6 +452,8 @@ mod differential_tests {
 		// borrow into `shared`, so take an owned handle first, then release `shared` — leaving the
 		// clone as the only one.
 		let owned = builder.clone();
+		// The recorder holds its own `Rc<Shared>`, so releasing `shared` alone is not enough.
+		drop(rec);
 		drop(shared);
 		let circuit = owned.build();
 		let stat = CircuitStat::collect(&circuit);
@@ -599,6 +605,8 @@ mod differential_tests {
 		// borrow into `shared`, so take an owned handle first, then release `shared` — leaving the
 		// clone as the only one.
 		let owned = builder.clone();
+		// The recorder holds its own `Rc<Shared>`, so releasing `shared` alone is not enough.
+		drop(rec);
 		drop(shared);
 		let circuit = owned.build();
 		let stat = CircuitStat::collect(&circuit);
@@ -670,6 +678,7 @@ mod differential_tests {
 		let w = builder.add_witness();
 		builder.assert_zero("post_drop", builder.band(w, builder.add_constant_64(0)));
 		let owned = builder.clone();
+		// `rec` was already dropped above — that is what this test is about.
 		drop(shared);
 		let circuit = owned.build();
 		let mut filler = circuit.new_witness_filler();

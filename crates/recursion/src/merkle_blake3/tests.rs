@@ -914,10 +914,12 @@ fn verify_opening_rejects_a_wrong_index() {
 ///
 /// The module docs derive the layer-depth trade-off from that total, so a change here means the
 /// trade-off needs re-deriving.
-const LEVEL_AND: usize = 332;
+// Equal to NODE_AND since upstream #2142: a node in a climb used to cost 4 AND less than a lone
+// one, a frontend folding artifact that the new compression's shape removed.
+const LEVEL_AND: usize = 192;
 
 /// AND constraints one inner node costs on its own core.
-const NODE_AND: usize = 336;
+const NODE_AND: usize = 192;
 
 /// AND constraints one inner node costs when it shares a core with a second node.
 const PAIRED_NODE_AND: usize = 168;
@@ -985,7 +987,7 @@ fn verify_opening_follows_the_documented_cost_model() {
 }
 
 #[test]
-fn two_lane_packing_nearly_halves_a_node() {
+fn two_lane_packing_still_saves_an_eighth_per_node() {
 	// Invariant: two inner nodes sharing one compression core cost about what one node costs on
 	// its own, since a gate costs one constraint whatever its operand width.
 	//
@@ -1014,7 +1016,7 @@ fn two_lane_packing_nearly_halves_a_node() {
 }
 
 #[test]
-fn two_lane_packing_nearly_halves_a_single_block_leaf() {
+fn two_lane_packing_still_saves_a_fifth_per_leaf() {
 	// Invariant: two narrow leaves hashed in separate lanes cost about what one costs alone.
 	//
 	// Fixture state: one element is 16 bytes, so a one-element leaf is a single block.
@@ -1042,8 +1044,16 @@ fn two_lane_packing_nearly_halves_a_single_block_leaf() {
 	let (paired, _) = leaf_cost(2);
 	println!("leaf_digest: AND={single}, leaf_digest_2x: AND={paired}");
 
-	// The one-eighth margin covers merging the two lanes and splitting them apart again.
-	assert!(paired < single + single / 8, "two paired leaves must cost about one lone leaf");
+	// Upstream #2142 splits ONE compression's rounds across both 32-bit lanes, so a lone leaf
+	// already uses the hardware this pairing was invented to reclaim. Pairing still wins, but by a
+	// fifth rather than by half: measured 160 lone against 252 for two, i.e. 126 each. Asserting
+	// the old "about one lone leaf" would now be false, so assert what is true and leave the
+	// margin visible.
+	assert!(paired < 2 * single, "pairing must still beat two lone leaves");
+	assert!(
+		paired / 2 < single - single / 8,
+		"pairing must save at least an eighth per leaf"
+	);
 }
 
 #[test]
