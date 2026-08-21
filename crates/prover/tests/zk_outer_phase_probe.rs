@@ -38,6 +38,8 @@
 //! gadget costs in tests: a change here is a change to the wrapper's cost structure, and should
 //! arrive as a decision rather than drift.
 
+use std::collections::BTreeMap;
+
 use binius_core::{
 	constraint_system::{ConstraintSystem, InoutSegment},
 	word::Word,
@@ -401,8 +403,46 @@ fn phase_timeline() {
 	// bookkeeping arithmetic.
 	let outside = final_mul - 2 * TRANSPOSE_BLOCK_MUL;
 	println!("TIMELINE outside blocks: {outside} mul");
+
+	// Which event kinds that total is made of. An exact pin is a good tripwire and a poor
+	// explanation: when it moves, this is the difference between "765 != 735" and knowing which
+	// part of the verifier moved. Reconstructing it by hand once was enough.
+	let mut by_kind: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+	let mut prev_mul = 0usize;
+	for &(kind, m, _, _) in log.iter() {
+		let dm = m - prev_mul;
+		prev_mul = m;
+		if dm > 10_000 {
+			continue; // one of the two transposes, already accounted for above
+		}
+		let entry = by_kind.entry(kind).or_default();
+		entry.0 += dm;
+		entry.1 += 1;
+	}
+	let mut rows: Vec<_> = by_kind.into_iter().collect();
+	rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+	println!("TIMELINE outside-mul by event kind:");
+	for (kind, (mul, n)) in &rows {
+		println!("  {kind:>20}: {mul:>6} mul over {n:>4} events");
+	}
 	assert_eq!(
-		outside, 735,
+		rows.iter().map(|(_, (mul, _))| mul).sum::<usize>(),
+		outside,
+		"the by-kind attribution must account for every mul outside the transposes"
+	);
+
+	// The pin. It moved 735 -> 765 across the upstream merge, and the breakdown says where:
+	//
+	//     recv 378 over 439 events | assert 259 over 6 | relation 127 over 1
+	//     recv_public_claim 1 over 1 | recv_oracle 0 | sample 0
+	//
+	// One of those thirty is this probe's own channel: `compute_public_value` used to answer from
+	// a `hint_varsize`, which costs no mul, and the port replaced it with `recv_public_claim`,
+	// which takes an inout element like the real Iron Spartan channel does. The rest is upstream's
+	// reshaped reduction, spread thin across `recv` and `assert` — which is the point of the
+	// assertion: thin and explicable, not a new block.
+	assert_eq!(
+		outside, 765,
 		"mul constraints outside the two transposes should stay small and deliberate"
 	);
 }
