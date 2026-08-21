@@ -59,9 +59,14 @@ impl Recorded {
 		let shared = Rc::try_unwrap(shared).unwrap_or_else(|_| {
 			panic!("a channel, SymbolicElem or SymbolicWord is still holding the builder")
 		});
+		// `build()` consumes the builder and demands sole ownership, so take an owned handle and
+		// release the `Shared` that holds the original before building it.
+		let inputs = shared.inputs();
+		let owned = shared.builder().clone();
+		drop(shared);
 		Self {
-			inputs: shared.inputs(),
-			circuit: shared.builder().clone().build(),
+			inputs,
+			circuit: owned.build(),
 		}
 	}
 }
