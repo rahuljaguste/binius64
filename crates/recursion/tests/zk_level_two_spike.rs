@@ -96,10 +96,12 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 			ZKWrappedBuilderChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
 				.unwrap();
 		let inout = wrapped.observe_words(witness.inout());
-		zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		let claim = zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		// Discharged in recorded gates: level 1 is the sound-but-inner-proportional shape whose
+		// cost this spike measures.
+		wrapped.check_claim_in_gates(claim);
 		drop(inout);
-		let mut channel = wrapped.finish().unwrap();
-		channel.discard_delegated_claims();
+		let _ = wrapped.finish().unwrap();
 	}
 	let recorded: Recorded = recorder.build();
 	let stat = CircuitStat::collect(&recorded.circuit);
@@ -130,9 +132,22 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 			ZKWrappedVerifierChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
 				.unwrap();
 		let inout = wrapped.observe_words(witness.inout());
-		zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
-		let mut filler_channel = wrapped.finish().unwrap();
-		filler_channel.take_delegated_claims();
+		let claim = zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		// The native discharge, exactly as `ZKVerifier::verify` performs it: the claim and its
+		// inputs are public wires, so the equality is between values the replay already holds.
+		let public_value = |elem| {
+			wrapped
+				.public_value(elem)
+				.expect("a public claim and its inputs are public wires")
+		};
+		binius_verifier::protocols::shift::WiringEvalClaim {
+			inputs: claim.inputs.iter().map(public_value).collect(),
+			claimed: public_value(&claim.claimed),
+			eval_fn: claim.eval_fn,
+		}
+		.check_native()
+		.unwrap();
+		let filler_channel = wrapped.finish().unwrap();
 		assert!(
 			filler_channel.into_remaining().is_empty(),
 			"the replay must consume exactly what the recording laid down"
@@ -178,14 +193,19 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	// which is linear in that system's 9.8M constraints at roughly 7.7 BMUL each: some 76M BMUL
 	// for the monster alone. Delegation is what makes a second level possible at all, which is the
 	// property this half of the spike is really testing.
-	let builder_channel = Binius64BuilderChannel::with_delegated_public_values();
+	let builder_channel = Binius64BuilderChannel::new();
 	let mut channel_2 = verifier_1.iop_compiler().create_channel(builder_channel);
 	let inout_2 = channel_2.observe_words(level_1_witness.inout());
-	verifier_1
+	let claim_2 = verifier_1
 		.iop_verifier()
 		.verify(&inout_2, &mut channel_2)
 		.expect("the symbolic run records rather than checks");
-	let recorded_2: Recorded = channel_2.finish().unwrap().build();
+	let recorded_2: Recorded = {
+		let mut inner = channel_2.finish().unwrap();
+		inner.publish_claim(&claim_2.inputs, &claim_2.claimed);
+		drop(claim_2);
+		inner.build()
+	};
 
 	let stat_2 = CircuitStat::collect(&recorded_2.circuit);
 	let constraints_2 =
@@ -216,15 +236,16 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	let mut filler_2 = recorded_2.circuit.new_witness_filler();
 	{
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof_1.clone());
-		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
 			&mut transcript,
 			&mut filler_2,
 			recorded_2.inputs.clone(),
 		);
 		let mut channel = verifier_1.iop_compiler().create_channel(filler_channel);
 		let inout = channel.observe_words(level_1_witness.inout());
-		verifier_1.iop_verifier().verify(&inout, &mut channel).unwrap();
-		let filler_channel = channel.finish().unwrap();
+		let claim = verifier_1.iop_verifier().verify(&inout, &mut channel).unwrap();
+		let mut filler_channel = channel.finish().unwrap();
+		filler_channel.fill_published_claim(&claim.inputs, claim.claimed);
 		assert!(
 			filler_channel.into_remaining().is_empty(),
 			"the level-2 replay must consume exactly what the level-2 recording laid down"

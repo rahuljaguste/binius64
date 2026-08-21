@@ -245,6 +245,7 @@ mod tests {
 				.ok()
 				.expect("the recorder was dropped")
 				.builder()
+				.clone()
 				.build(),
 		);
 		println!(
@@ -295,6 +296,7 @@ mod tests {
 				.ok()
 				.expect("the recorder was dropped")
 				.builder()
+				.clone()
 				.build(),
 		);
 		assert_eq!(
@@ -448,7 +450,7 @@ mod differential_tests {
 			})
 			.collect();
 		let inputs = shared.inputs();
-		let circuit = builder.build();
+		let circuit = builder.clone().build();
 		let stat = CircuitStat::collect(&circuit);
 		Recording {
 			circuit,
@@ -594,7 +596,7 @@ mod differential_tests {
 			})
 			.collect();
 		let inputs = shared.inputs();
-		let circuit = builder.build();
+		let circuit = builder.clone().build();
 		let stat = CircuitStat::collect(&circuit);
 		println!(
 			"square_transpose via recorder: {} gates, {} AND, {} BMUL (SymbolicElem path: 192*4 AND, 0 BMUL)",
@@ -663,7 +665,7 @@ mod differential_tests {
 		let builder = shared.builder();
 		let w = builder.add_witness();
 		builder.assert_zero("post_drop", builder.band(w, builder.add_constant_64(0)));
-		let circuit = builder.build();
+		let circuit = builder.clone().build();
 		let mut filler = circuit.new_witness_filler();
 		filler[w] = binius_core::word::Word(3);
 		circuit

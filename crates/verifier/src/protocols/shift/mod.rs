@@ -12,10 +12,17 @@ pub const SHIFT_VARIANT_COUNT: usize = 1 << LOG_SHIFT_VARIANT_COUNT;
 
 /// The number of variables the shift reduction's sumcheck binds outside the word index.
 ///
-/// The claim sums over five axes: the shift variant, the shift amount, the bit position within a
-/// word, the bit index the shift indicators read, and the word index. This counts the first four;
-/// the word index is sized by the constraint system.
-pub const SHIFT_LOG_VARS: usize = Word::LOG_BITS * 3 + LOG_SHIFT_VARIANT_COUNT;
+/// A shifted value index names two shifts applied in sequence, so the claim sums over two shift
+/// slots — a variant and an amount each — and three bit indices: the witness bit the inner shift
+/// reads, the intermediate-word bit the two indicators meet at, and the output bit the oblong
+/// weights attach to. This counts all of those; the word index is sized by the constraint system.
+pub const SHIFT_LOG_VARS: usize = Word::LOG_BITS * 3 + 2 * LOG_SHIFT_COUNT;
+
+/// The number of index bits one shift slot occupies: the variant above the amount.
+///
+/// A reduction axis over one slot is this many variables wide, which is what
+/// [`Shift::index`](binius_core::constraint_system::Shift::index) addresses.
+pub const LOG_SHIFT_COUNT: usize = LOG_SHIFT_VARIANT_COUNT + Word::LOG_BITS;
 
 /// The number of `(variant, amount)` spellings one shift slot can take.
 ///
@@ -24,7 +31,7 @@ pub const SHIFT_LOG_VARS: usize = Word::LOG_BITS * 3 + LOG_SHIFT_VARIANT_COUNT;
 ///
 /// A term carries two slots, so the sequences it could name number the square of this.
 /// The weight factorizes across the slots, so two tables of this size replace one of that square.
-pub const SHIFT_COUNT: usize = SHIFT_VARIANT_COUNT * Word::BITS;
+pub const SHIFT_COUNT: usize = 1 << LOG_SHIFT_COUNT;
 
 pub const ZERO_ARITY: usize = 1;
 pub const BITAND_ARITY: usize = 3;
@@ -41,7 +48,8 @@ mod verify;
 pub use error::Error;
 pub use shift_ind::evaluate_shift_inds;
 pub use verify::{
-	MonsterEvalLayout, MonsterOperandScalars, OperatorData, VerifyOutput, check_eval,
-	evaluate_monster, evaluate_monster_basis, evaluate_monster_basis_in, evaluate_words_mle,
+	MonsterEvalLayout, MonsterOperandScalars, OperatorData, VerifyOutput, WiringEvalClaim,
+	WiringEvalFn, check_eval, evaluate_monster, evaluate_monster_basis, evaluate_monster_basis_in,
+	evaluate_words_mle,
 	verify,
 };

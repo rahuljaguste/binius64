@@ -163,7 +163,7 @@ mod tests {
 	fn iota<E: Field + ExtensionField<BinaryField1b>>(j: usize, m: usize) -> E {
 		(0..m)
 			.filter(|t| (j >> t) & 1 == 1)
-			.map(<E as ExtensionField<BinaryField1b>>::basis)
+			.map(E::basis)
 			.fold(E::ZERO, |acc, b| acc + b)
 	}
 
@@ -466,12 +466,13 @@ mod tests {
 			.create_channel_from_transcript::<StdHashSuite, Chal, _, _>(
 				&mut prover_transcript,
 				prover_channel_rng,
+				GlobalAllocator,
 			);
 
 		let alloc = GlobalAllocator;
 		let prover_proof =
 			prove::<F, BP, _, _>(prover_tables(&tables), &mut prover_channel, &alloc);
-		prover_channel.finish(&alloc);
+		prover_channel.finish();
 
 		// Verify: receive the pushforwards, run the reduction, open them through the real FRI
 		// check.

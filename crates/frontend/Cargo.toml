@@ -8,12 +8,12 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+binius-compute = { path = "../compute" }
 binius-core = { path = "../core" }
 binius-field = { path = "../field" }
 binius-utils = { path = "../utils" }
 cranelift-entity = { workspace = true }
 itertools.workspace = true
-rand.workspace = true
 petgraph.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -25,3 +25,4 @@ rustc-hash.workspace = true
 rand = { workspace = true, features = ["thread_rng"] }
 proptest = { workspace = true }
 insta = { workspace = true }
+trybuild = { workspace = true }

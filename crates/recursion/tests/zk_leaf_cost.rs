@@ -15,7 +15,7 @@
 //!    against.
 
 use binius_core::{constraint_system::ConstraintSystem, word::Word};
-use binius_field::{BinaryField128bGhash as B128, Field, util::FieldFn};
+use binius_field::{BinaryField128bGhash as B128, Field};
 use binius_frontend::{CircuitBuilder, CircuitStat, Wire};
 use binius_hash::Blake3HashSuite;
 use binius_iop::{
@@ -98,8 +98,7 @@ struct Counts {
 	samples: usize,
 	sample_bits_calls: usize,
 	asserts: usize,
-	cpv_calls: usize,
-	cpv_input_elems: usize,
+	claim_recvs: usize,
 	subset_sum_calls: usize,
 	subset_sum_elems: usize,
 	select_calls: usize,
@@ -146,11 +145,11 @@ impl IPVerifierChannel<B128> for CountingChannel {
 		Ok(())
 	}
 
-	fn compute_public_value(&mut self, inputs: &[B128], _f: impl FieldFn<B128>) -> B128 {
-		self.c.cpv_calls += 1;
-		self.c.cpv_input_elems += inputs.len();
-		// The result is never checked (assert_zero is a no-op), so skip the native evaluation.
-		B128::ZERO
+	fn recv_public_claim(&mut self) -> Result<B128, binius_ip::channel::Error> {
+		// Counted apart from `recv_one`: a claim is one element the receiver must check, and the
+		// cost models below attribute it separately.
+		self.c.claim_recvs += 1;
+		Ok(B128::ZERO)
 	}
 }
 
@@ -223,7 +222,8 @@ fn trace_plain(verifier: &Verifier<Blake3HashSuite>) -> Counts {
 	let counting = CountingChannel::default();
 	let mut ch = verifier.iop_compiler().create_channel(counting);
 	let inout = ch.observe_words(&vec![Word::ZERO; verifier.constraint_system().n_inout]);
-	verifier.iop_verifier().verify(&inout, &mut ch).unwrap();
+	// A counting run proves nothing, so the wiring claim is dropped on purpose.
+	let _ = verifier.iop_verifier().verify(&inout, &mut ch).unwrap();
 	ch.finish().unwrap().c
 }
 
@@ -249,7 +249,7 @@ fn trace_zk(zk: &ZKVerifier<Blake3HashSuite>) -> Counts {
 	)
 	.unwrap();
 
-	zk.inner_iop_verifier().verify(&inout, &mut ch).unwrap();
+	let _ = zk.inner_iop_verifier().verify(&inout, &mut ch).unwrap();
 
 	let outer_public = vec![B128::ZERO; 1 << outer.constraint_system().log_public()];
 	outer
@@ -297,9 +297,8 @@ fn dump_counts(label: &str, c: &Counts) {
 		c.recv_elems, c.observe_elems, c.observe_words, c.samples, c.sample_bits_calls, c.asserts,
 	);
 	println!(
-		"    compute_public_value: calls={} input_elems={}  subset_sum: calls={} elems={}  select: calls={} elems={}",
-		c.cpv_calls,
-		c.cpv_input_elems,
+		"    claim_recvs={}  subset_sum: calls={} elems={}  select: calls={} elems={}",
+		c.claim_recvs,
 		c.subset_sum_calls,
 		c.subset_sum_elems,
 		c.select_calls,
@@ -453,8 +452,8 @@ fn zk_leaf_cost_rate_sensitivity() {
 /// - the wrapper's one extra `recv_one` per inner oracle relation is absent (~1 element).
 ///
 /// The outer public vector enters as constants. Its only consumer is the public wiring eval,
-/// which goes through `compute_public_value` — delegated under the `Collect` policy — so
-/// constants are cost-exact for it.
+/// which the Spartan verifier now evaluates inline over channel elements; constant public
+/// entries fold, so the recorded cost of that eval is its challenge-tensor arithmetic alone.
 #[test]
 fn zk_leaf_cost_zk_recorded() {
 	for (name, cs) in [
@@ -462,7 +461,7 @@ fn zk_leaf_cost_zk_recorded() {
 		("sha256x64", sha256_chain_cs(64)),
 	] {
 		let zk = ZKVerifier::<Blake3HashSuite>::setup(cs.clone(), LOG_INV_RATE).unwrap();
-		let builder_channel = Binius64BuilderChannel::with_collected_public_values();
+		let builder_channel = Binius64BuilderChannel::new();
 		let mut ch = zk.basefold_compiler().create_channel(builder_channel);
 
 		let inout = ch.observe_words(&vec![Word::ZERO; cs.n_inout]);
@@ -477,7 +476,9 @@ fn zk_leaf_cost_zk_recorded() {
 		)
 		.unwrap();
 
-		zk.inner_iop_verifier().verify(&inout, &mut ch).unwrap();
+		// This records to measure, not to prove: the wiring claim goes nowhere on purpose, and
+		// nothing is left unproven because nothing is being proved.
+		let _ = zk.inner_iop_verifier().verify(&inout, &mut ch).unwrap();
 
 		let outer_public = vec![
 			binius_recursion::SymbolicElem::from(B128::ZERO);
@@ -487,10 +488,7 @@ fn zk_leaf_cost_zk_recorded() {
 			.verify(precommit_oracle, &outer_public, &mut ch)
 			.unwrap();
 
-		// This records to measure, not to prove: the claims go nowhere on purpose, and nothing is
-		// left unproven because nothing is being proved.
-		let mut builder_channel = ch.finish().unwrap();
-		builder_channel.discard_delegated_claims();
+		let builder_channel = ch.finish().unwrap();
 		let recorded = builder_channel.build();
 		let stat = CircuitStat::collect(&recorded.circuit);
 		println!(
@@ -517,11 +515,16 @@ fn zk_leaf_cost_plain_recorded_baseline() {
 		("sha256x256", sha256_chain_cs(256)),
 	] {
 		let verifier = Verifier::<Blake3HashSuite>::setup(cs.clone(), LOG_INV_RATE).unwrap();
-		let builder_channel = Binius64BuilderChannel::with_delegated_public_values();
+		let builder_channel = Binius64BuilderChannel::new();
 		let mut ch = verifier.iop_compiler().create_channel(builder_channel);
 		let inout = ch.observe_words(&vec![Word::ZERO; cs.n_inout]);
-		verifier.iop_verifier().verify(&inout, &mut ch).unwrap();
-		let recorded = ch.finish().unwrap().build();
+		let claim = verifier.iop_verifier().verify(&inout, &mut ch).unwrap();
+		let recorded = {
+			let mut inner = ch.finish().unwrap();
+			inner.publish_claim(&claim.inputs, &claim.claimed);
+			drop(claim);
+			inner.build()
+		};
 		let stat = CircuitStat::collect(&recorded.circuit);
 		println!(
 			"RECORDED {name} plain/delegated: gates={} AND={} BMUL={} ZERO={} inputs={}",

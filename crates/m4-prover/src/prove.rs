@@ -1,13 +1,15 @@
 // Copyright 2025 Irreducible Inc.
 // Copyright 2026 The Binius Developers
 
+use std::{marker::PhantomData, ops::Deref};
+
 use binius_compute::{Allocator, BufferPool, VecLike};
 use binius_core::{
 	constraint_system::{ConstraintSystem, InoutSegment, ValueTable},
 	word::Word,
 };
 use binius_field::{AESTowerField8b as B8, Field, PackedField};
-use binius_hash::StdHashSuite;
+use binius_hash::binary_merkle_tree::HashSuite;
 use binius_iop_prover::{basefold::compiler::BaseFoldProverCompiler, channel::IOPProverChannel};
 use binius_ip_prover::sumcheck::{
 	MleToSumCheckEvaluator,
@@ -33,6 +35,7 @@ use binius_prover::{
 	ring_switch::{self, RingSwitchOutput},
 };
 use binius_transcript::{ProverTranscript, fiat_shamir::Challenger};
+use binius_utils::SerializeBytes;
 use binius_verifier::{
 	config::B128,
 	protocols::{
@@ -41,6 +44,7 @@ use binius_verifier::{
 		zero,
 	},
 };
+use digest::Output;
 
 use crate::{
 	shift::prove as prove_shift,
@@ -49,7 +53,7 @@ use crate::{
 };
 
 /// The multithreaded additive NTT used to encode the committed codeword.
-type ProverNtt = NeighborsLastMultiThread<GaoMateerPreExpanded<B128>>;
+pub(crate) type ProverNtt = NeighborsLastMultiThread<GaoMateerPreExpanded<B128>>;
 
 /// IOP prover for the M4 constraint reduction of a particular constraint system.
 ///
@@ -108,18 +112,23 @@ impl IOPProver {
 	///
 	/// This is the core proving logic, independent of the specific IOP compilation strategy. For
 	/// most users, [`Prover::prove_chip`] is the simpler interface.
-	pub fn prove_chip<P, Channel, A>(&self, table: &ValueTable, channel: &mut Channel, alloc: &A)
-	where
+	pub fn prove_chip<P, Channel, A, Data>(
+		&self,
+		table: &ValueTable<Data>,
+		channel: &mut Channel,
+		alloc: &A,
+	) where
 		P: PackedField<Scalar = B128>,
 		Channel: IOPProverChannel<P, A>,
 		A: Allocator,
+		Data: Deref<Target = [Word]>,
 	{
 		let cs = &self.cs;
 
 		// Pack the 2-D table into one multilinear and commit it as the trace oracle.
 		let trace_packed = {
 			let _scope = tracing::debug_span!("Prepare trace").entered();
-			pack_table::<P, _>(table, alloc)
+			pack_table::<P, _, _>(table, alloc)
 		};
 		let trace_oracle = {
 			let _scope = tracing::debug_span!("Commit trace").entered();
@@ -320,13 +329,17 @@ impl IOPProver {
 		// The segment selector `r_segment` is the last coordinate, choosing public or hidden
 		// words. The hidden-only trace drops it.
 		// The word index `r_y` is everything in between.
-		let challenges = &witness_claim.challenges;
+		let challenges = &witness_claim.sumcheck.challenges;
 		let r_j = &challenges[..Word::LOG_BITS];
 		let r_y = &challenges[Word::LOG_BITS..challenges.len() - 1];
 
 		// Prove the public segment's evaluation claim, which the verifier's public-input check
 		// consumes.
 		ring_switch::prove_public_eval::<_, P, _>(alloc, &public_words, r_j, r_y, channel);
+
+		// The wiring evaluation the verifier closes the shift check with, sent where it reads it:
+		// after the public segment's claim.
+		channel.send_public_claim(witness_claim.wiring_eval);
 
 		let RingSwitchOutput {
 			rs_eq_ind,
@@ -352,9 +365,10 @@ impl IOPProver {
 ///
 /// One-time setup builds the shift keys and the BaseFold prover, reusing the verifier's parameters.
 /// A later proving call commits a witness table and proves it satisfies every AND constraint.
-pub struct Prover<P>
+pub struct Prover<P, H>
 where
 	P: PackedField<Scalar = B128>,
+	H: HashSuite,
 {
 	iop_prover: IOPProver,
 	/// The precomputed BaseFold prover, holding the NTT and the FRI parameters.
@@ -362,17 +376,22 @@ where
 	/// The pool that recycles this prover's working buffers. It lives for the prover's lifetime,
 	/// so blocks freed by one `prove` call are reused by the next.
 	pool: BufferPool,
+	/// The prover creates its Merkle transcript channels with the hash suite `H`, matching the
+	/// verifier it was built from.
+	_hash_marker: PhantomData<H>,
 }
 
-impl<P> Prover<P>
+impl<P, H> Prover<P, H>
 where
 	P: PackedField<Scalar = B128>,
+	H: HashSuite,
+	Output<H::LeafHash>: SerializeBytes,
 {
 	/// Builds the prover from a verifier, inheriting its constraint system and FRI parameters.
 	///
 	/// The prover encodes the codeword with the multithreaded NTT, spread across the cores.
 	/// Reusing the verifier's compiler keeps both sides on one set of FRI parameters.
-	pub fn setup(verifier: &Verifier) -> Self {
+	pub fn setup(verifier: &Verifier<H>) -> Self {
 		// Reuse the verifier's evaluation domain so both sides agree on the code: its compiler
 		// fixed that domain as the Gao-Mateer basis of this dimension.
 		let domain_context =
@@ -396,6 +415,7 @@ where
 			iop_prover,
 			basefold_compiler,
 			pool: BufferPool::new(),
+			_hash_marker: PhantomData,
 		}
 	}
 
@@ -408,27 +428,25 @@ where
 	///
 	/// Creates the IOP channel from the transcript, delegates to [`IOPProver::prove_chip`], then
 	/// finishes the channel with the combined FRI opening.
-	pub fn prove_chip<Challenger_>(
+	pub fn prove_chip<Challenger_, Data>(
 		&self,
-		table: &ValueTable,
+		table: &ValueTable<Data>,
 		transcript: &mut ProverTranscript<Challenger_>,
 	) where
 		Challenger_: Challenger,
+		Data: Deref<Target = [Word]>,
 	{
+		// Working buffers for this proof are drawn from the prover's pool, recycling blocks freed
+		// by earlier proofs. The channel commits its Merkle trees out of the same pool.
+		let alloc = &self.pool;
 		let mut channel = self
 			.basefold_compiler
-			.create_channel_without_zk_from_transcript::<StdHashSuite, Challenger_, _, _>(
-				transcript,
-			);
-
-		// Working buffers for this proof are drawn from the prover's pool, recycling blocks freed
-		// by earlier proofs.
-		let alloc = &self.pool;
+			.create_channel_without_zk_from_transcript::<H, Challenger_, _, _>(transcript, alloc);
 		self.iop_prover
-			.prove_chip::<P, _, _>(table, &mut channel, &alloc);
+			.prove_chip::<P, _, _, _>(table, &mut channel, &alloc);
 
 		let _scope = tracing::debug_span!("PCS opening").entered();
-		channel.finish(&alloc);
+		channel.finish();
 	}
 }
 
@@ -676,8 +694,10 @@ mod tests {
 	use std::array;
 
 	use assert_matches::assert_matches;
+	use binius_compute::GlobalAllocator;
 	use binius_field::PackedBinaryGhash1x128b;
 	use binius_frontend::CircuitBuilder;
+	use binius_hash::StdHashSuite;
 	use binius_iop::{
 		basefold::{Error as BaseFoldError, VerificationError as BaseFoldVerificationError},
 		channel::Error as IOPChannelError,
@@ -747,7 +767,7 @@ mod tests {
 
 		let log_instances = 6;
 		let table = circuit
-			.populate_batch(log_instances, |i, w| {
+			.populate_batch(&GlobalAllocator, log_instances, |i, w| {
 				let mut rng = StdRng::seed_from_u64(i as u64);
 				for &wire in &inputs {
 					w[wire] = Word(rng.next_u64());
@@ -755,8 +775,8 @@ mod tests {
 			})
 			.unwrap();
 
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<P>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<P, StdHashSuite>::setup(&verifier);
 
 		// One prover, two proofs of the same table: the second reuses the first's freed blocks.
 		let prove_once = || {
@@ -798,10 +818,9 @@ mod tests {
 		//
 		// Gate fusion is off: it inlines a linear definition into the gate that consumes it, which
 		// would leave no linear constraint to lower.
-		let builder = CircuitBuilder::with_opts(Options {
-			enable_gate_fusion: false,
-			..Options::default()
-		});
+		let mut opts = Options::default();
+		opts.enable_gate_fusion = false;
+		let builder = CircuitBuilder::with_opts(opts);
 		let inputs: [Wire; 4] = array::from_fn(|_| builder.add_inout());
 		let x = builder.bxor(inputs[0], inputs[1]);
 		let y = builder.bxor(x, inputs[2]);
@@ -821,7 +840,7 @@ mod tests {
 
 		let log_instances = 6;
 		let table = circuit
-			.populate_batch(log_instances, |i, w| {
+			.populate_batch(&GlobalAllocator, log_instances, |i, w| {
 				let mut rng = StdRng::seed_from_u64(i as u64);
 				for &wire in &inputs {
 					w[wire] = Word(rng.next_u64());
@@ -829,8 +848,8 @@ mod tests {
 			})
 			.unwrap();
 
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<P>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<P, StdHashSuite>::setup(&verifier);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		prover.prove_chip(&table, &mut prover_transcript);
@@ -857,10 +876,9 @@ mod tests {
 		use binius_frontend::{Options, Wire};
 
 		// Gate fusion off, so the `bxor` survives as a linear constraint to lower.
-		let builder = CircuitBuilder::with_opts(Options {
-			enable_gate_fusion: false,
-			..Options::default()
-		});
+		let mut opts = Options::default();
+		opts.enable_gate_fusion = false;
+		let builder = CircuitBuilder::with_opts(opts);
 		let inputs: [Wire; 3] = array::from_fn(|_| builder.add_inout());
 		builder.mark_inout(builder.bxor(inputs[0], inputs[1]));
 		let circuit = builder.build();
@@ -878,7 +896,7 @@ mod tests {
 
 		let log_instances = 6;
 		let table = circuit
-			.populate_batch(log_instances, |i, w| {
+			.populate_batch(&GlobalAllocator, log_instances, |i, w| {
 				let mut rng = StdRng::seed_from_u64(i as u64);
 				for &wire in &inputs {
 					w[wire] = Word(rng.next_u64());
@@ -886,8 +904,8 @@ mod tests {
 			})
 			.unwrap();
 
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<P>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<P, StdHashSuite>::setup(&verifier);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		prover.prove_chip(&table, &mut prover_transcript);
@@ -908,8 +926,8 @@ mod tests {
 
 		// Setup once: the verifier fixes the shape and FRI parameters.
 		// The prover inherits them.
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<P>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<P, StdHashSuite>::setup(&verifier);
 
 		// Prover: commit, reduce, and open on a fresh transcript.
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
@@ -959,7 +977,7 @@ mod tests {
 		// two product words.
 		let log_instances = 6;
 		let table = circuit
-			.populate_batch(log_instances, |i, w| {
+			.populate_batch(&GlobalAllocator, log_instances, |i, w| {
 				let mut rng = StdRng::seed_from_u64(i as u64);
 				w[x] = Word(rng.next_u64());
 				w[y] = Word(rng.next_u64());
@@ -967,8 +985,8 @@ mod tests {
 			.unwrap();
 
 		// Setup once: the verifier fixes the shape and FRI parameters, the prover inherits them.
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<P>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<P, StdHashSuite>::setup(&verifier);
 
 		// Prover: commit both oracles, reduce, and open on a fresh transcript.
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
@@ -1015,7 +1033,7 @@ mod tests {
 		// data.
 		let log_instances = 6;
 		let table = circuit
-			.populate_batch(log_instances, |i, w| {
+			.populate_batch(&GlobalAllocator, log_instances, |i, w| {
 				let mut rng = StdRng::seed_from_u64(i as u64);
 				let input_word = rng.next_u64();
 				let secret_word = rng.next_u64();
@@ -1032,8 +1050,8 @@ mod tests {
 			"the table commits the inout values with the private ones"
 		);
 
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<P>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<P, StdHashSuite>::setup(&verifier);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		prover.prove_chip(&table, &mut prover_transcript);
@@ -1079,7 +1097,7 @@ mod tests {
 		// Fill each instance's inputs from a per-instance seed; the compression derives the rest.
 		let log_instances = 6;
 		let table = circuit
-			.populate_batch(log_instances, |i, w| {
+			.populate_batch(&GlobalAllocator, log_instances, |i, w| {
 				let mut rng = StdRng::seed_from_u64(i as u64);
 				// A 32-bit value per chaining-value word.
 				for wire in cv {
@@ -1098,8 +1116,8 @@ mod tests {
 			})
 			.unwrap();
 
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<P>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<P, StdHashSuite>::setup(&verifier);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		prover.prove_chip(&table, &mut prover_transcript);
@@ -1154,7 +1172,7 @@ mod tests {
 
 		let log_instances = 6;
 		let table = circuit
-			.populate_batch(log_instances, |i, w| {
+			.populate_batch(&GlobalAllocator, log_instances, |i, w| {
 				let mut rng = StdRng::seed_from_u64(i as u64);
 				for &wire in &inputs {
 					w[wire] = Word(rng.next_u64());
@@ -1163,8 +1181,8 @@ mod tests {
 			.unwrap();
 
 		// Prove with the wide packing; the verifier is packing-agnostic.
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<WideP>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<WideP, StdHashSuite>::setup(&verifier);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		prover.prove_chip(&table, &mut prover_transcript);
@@ -1209,7 +1227,7 @@ mod tests {
 		// product words.
 		let log_instances = 6;
 		let table = circuit
-			.populate_batch(log_instances, |i, w| {
+			.populate_batch(&GlobalAllocator, log_instances, |i, w| {
 				let mut rng = StdRng::seed_from_u64(i as u64);
 				w[x_lo] = Word(rng.next_u64());
 				w[x_hi] = Word(rng.next_u64());
@@ -1217,8 +1235,8 @@ mod tests {
 			.unwrap();
 
 		// Setup once: the verifier fixes the shape and FRI parameters, the prover inherits them.
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<P>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<P, StdHashSuite>::setup(&verifier);
 
 		// Prover: commit the trace, reduce, and open on a fresh transcript.
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
@@ -1283,7 +1301,7 @@ mod tests {
 
 		let log_instances = 6;
 		let table = circuit
-			.populate_batch(log_instances, |i, w| {
+			.populate_batch(&GlobalAllocator, log_instances, |i, w| {
 				let mut rng = StdRng::seed_from_u64(i as u64);
 				for &wire in &inputs {
 					w[wire] = Word(rng.next_u64());
@@ -1292,8 +1310,8 @@ mod tests {
 			.unwrap();
 
 		// Prove with the wide packing; the verifier is packing-agnostic.
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<WideP>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<WideP, StdHashSuite>::setup(&verifier);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		prover.prove_chip(&table, &mut prover_transcript);
@@ -1351,7 +1369,7 @@ mod tests {
 
 		let log_instances = 6;
 		let table = circuit
-			.populate_batch(log_instances, |i, w| {
+			.populate_batch(&GlobalAllocator, log_instances, |i, w| {
 				let mut rng = StdRng::seed_from_u64(i as u64);
 				for &wire in &inputs {
 					w[wire] = Word(rng.next_u64());
@@ -1359,8 +1377,8 @@ mod tests {
 			})
 			.unwrap();
 
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<P>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<P, StdHashSuite>::setup(&verifier);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		prover.prove_chip(&table, &mut prover_transcript);
@@ -1380,8 +1398,8 @@ mod tests {
 		let log_instances = 6;
 		let (cs, table) = setup_batch(log_instances, 1);
 
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<P>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<P, StdHashSuite>::setup(&verifier);
 
 		// Produce a faithful proof, then collect its bytes.
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
@@ -1422,15 +1440,15 @@ mod tests {
 
 		let log_instances = 6;
 		let table = circuit
-			.populate_batch(log_instances, |i, w| {
+			.populate_batch(&GlobalAllocator, log_instances, |i, w| {
 				let mut rng = StdRng::seed_from_u64(i as u64 + 1);
 				w[x] = Word(rng.next_u64());
 				w[y] = Word(rng.next_u64());
 			})
 			.unwrap();
 
-		let verifier = Verifier::setup(&cs, log_instances, 1);
-		let prover = Prover::<P>::setup(&verifier);
+		let verifier = Verifier::<StdHashSuite>::setup(&cs, log_instances, 1);
+		let prover = Prover::<P, StdHashSuite>::setup(&verifier);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		prover.prove_chip(&table, &mut prover_transcript);

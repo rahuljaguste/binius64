@@ -18,28 +18,29 @@
 //! operations in the same order, and one cursor pairs what the second saw with the wires the first
 //! allocated.
 //!
-//! # Status: complete, and not yet reviewed
+//! The statement a verifier reads comes back as wires.
+//! [`bind_public`](Binius64BuilderChannel::bind_public) ties chosen ones to public inputs.
+//! That is what lets whoever checks an outer proof see which statement was verified.
 //!
-//! Every value the verifier derives is now derived in circuit. The Fiat-Shamir state was the last
-//! gadget left out, and [`challenger`] supplies it: `sample` and `sample_bits` return its output
-//! rather than free wires, so a challenge is tied to the transcript that produced it and a prover
-//! can no longer pick its own.
+//! # Status: nothing the channel hands out is free
 //!
-//! What is constrained is the verifier's arithmetic — the sumcheck folding, the eq-indicator and
-//! Lagrange evaluations, the monster multilinear, every `assert_zero` along the way, both field
-//! gadgets that used to be bare hints — and now the transcript binding as well.
+//! Every value a verifier reads here is derived in-circuit, or bound to something that is:
 //!
-//! The Merkle commitments are constrained by [`merkle`].
+//! - the verifier's arithmetic, down to every `assert_zero` along the way
+//! - the two field gadgets that used to be bare hints
+//! - the Merkle commitments, by [`merkle`]
+//! - the Fiat-Shamir state, by [`challenger`]
+//!
 //! An opened leaf is hashed and climbed to a decommitted layer the root fixes.
 //! A committed vector has its tree rebuilt over it.
 //! Both keep their values as circuit inputs, since those values are proof data.
 //!
-//! **This has not had an independent soundness review.** The end-to-end test is real evidence, not
-//! a proof: the circuit derives its own challenges and then checks relations that hold only for the
-//! challenges the native transcript produced, so a divergence in the absorbed byte stream would
-//! leave it unsatisfiable. That covers the honest path. It does not establish that no *dishonest*
-//! witness satisfies the circuit, which is the property that matters and which wants a reader who
-//! can reason about the binding independently.
+//! Every byte the native challenger observes is absorbed here too.
+//! A challenge is therefore derived from the transcript rather than supplied.
+//! A query index is derived the same way, and masked to the width it was asked for.
+//!
+//! What a replay still fills is the proof itself, and the statement being verified.
+//! Both are given rather than derived, which is why they are the inputs that remain.
 
 pub mod batch;
 pub mod challenger;

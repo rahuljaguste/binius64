@@ -14,42 +14,21 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use binius_core::word::Word;
-use binius_field::{BinaryField, util::FieldFn};
+use binius_field::BinaryField;
 use binius_iop::{
 	basefold::channel::{BaseFoldOracle, BaseFoldVerifierChannel},
 	channel::{IOPVerifierChannel, OracleSpec, TransparentEvalFn},
 	merkle_channel::MerkleIPVerifierChannel,
 };
-use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, subset_sum_word};
+use binius_ip::channel::{
+	IPVerifierChannel, WordIPVerifierChannel, pack_words_concrete, select_word, subset_sum_word,
+};
 use binius_spartan_frontend::{
-	circuit_builder::{CircuitBuilder, InstanceGenerator, WireAllocator},
+	circuit_builder::{InstanceGenerator, WireAllocator},
 	constraint_system::{WireKind, WitnessLayout},
 };
 
-use crate::{
-	Error, IOPVerifier,
-	wrapper::{
-		circuit_elem::CircuitElem,
-		word::{WrapperWord, statement_word_value},
-	},
-};
-
-/// What [`ZKWrappedVerifierChannel::compute_public_value`] does beyond computing.
-///
-/// The two-knob shape of a wrapped replay: the Merkle channel's own policy pairs with the OUTER
-/// recording's `compute_public_value` sites, and this mode pairs with the INNER ones. The inner
-/// sites never touch the Merkle channel's policy-gated path, so the two cannot conflate.
-///
-/// [`ZKWrappedVerifierChannel::compute_public_value`]: IPVerifierChannel::compute_public_value
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PublicValueMode {
-	/// Compute the value and slot it; nothing else. Pairs with a recording that evaluated the
-	/// value in gates.
-	Compute,
-	/// Compute, slot, and hand the value to the Merkle channel's `collect_public_value` hook.
-	/// Pairs with a recording that collected the value as a claim on free wires.
-	Collect,
-}
+use crate::{Error, IOPVerifier, wrapper::circuit_elem::CircuitElem};
 
 /// A verifier channel that wraps a [`BaseFoldVerifierChannel`] and an [`IOPVerifier`].
 ///
@@ -84,8 +63,6 @@ where
 	/// Number of outer oracles still to be received on `inner_channel` after inner verification
 	/// completes (i.e. the outer verifier's non-precommit oracles — private and mask).
 	n_outer_suffix_oracles: usize,
-	/// See [`PublicValueMode`].
-	public_values: PublicValueMode,
 }
 
 impl<'a, F, Channel> ZKWrappedVerifierChannel<'a, F, Channel>
@@ -147,25 +124,7 @@ where
 			inout_alloc: WireAllocator::new(WireKind::InOut),
 			precommit_alloc: WireAllocator::new(WireKind::Precommit),
 			n_outer_suffix_oracles: suffix_len,
-			public_values: PublicValueMode::Compute,
 		})
-	}
-
-	/// As [`Self::new`], additionally handing every computed public value to the Merkle
-	/// channel's [`collect_public_value`] hook — the replay mode pairing with a recording that
-	/// collected its inner `compute_public_value` results as claims on free wires. The hook is a
-	/// no-op on every channel but a collecting witness filler, which fills those wires and keeps
-	/// the concrete claim for the batched-discharge prover.
-	///
-	/// [`collect_public_value`]: binius_iop::merkle_channel::MerkleIPVerifierChannel::collect_public_value
-	pub fn with_collected_public_values(
-		inner_channel: BaseFoldVerifierChannel<'a, F, Channel>,
-		outer_verifier: &'a IOPVerifier<F>,
-		outer_layout: Arc<WitnessLayout<F>>,
-	) -> Result<Self, Error> {
-		let mut channel = Self::new(inner_channel, outer_verifier, outer_layout)?;
-		channel.public_values = PublicValueMode::Collect;
-		Ok(channel)
 	}
 
 	/// Allocates the next inout wire, writing `value` into the public segment, and wraps it as an
@@ -175,6 +134,18 @@ where
 		let wire = self.inout_alloc.alloc();
 		let public_wire = self.instance_gen.borrow_mut().write_inout(wire, value);
 		CircuitElem::wire(&self.instance_gen, public_wire)
+	}
+
+	/// The value of an element, when the verifier holds it.
+	///
+	/// A constant, an inout wire, or anything derived from those alone has a value here; an element
+	/// that reads a precommit wire has none. This is what lets a check over public values run
+	/// outside the wrapper circuit — the verifier evaluates it directly instead of constraining it.
+	pub const fn public_value(&self, elem: &CircuitElem<F, InstanceGenerator<F>>) -> Option<F> {
+		match elem {
+			CircuitElem::Constant(val) => Some(*val),
+			CircuitElem::Wire { wire, .. } => wire.value(),
+		}
 	}
 
 	/// Allocates the next precommit wire (value-less to the verifier) as an element.
@@ -234,6 +205,13 @@ where
 		Ok(inout - key)
 	}
 
+	fn recv_public_claim(&mut self) -> Result<Self::Elem, binius_ip::channel::Error> {
+		// Mirror `IronSpartanBuilderChannel::recv_public_claim`: the value arrives unencrypted, so
+		// it enters as one inout wire carrying it, with no precommit key to subtract.
+		let val = self.inner_channel.recv_one()?;
+		Ok(self.alloc_inout_elem(val))
+	}
+
 	fn sample(&mut self) -> Self::Elem {
 		let val = self.inner_channel.sample();
 		self.alloc_inout_elem(val)
@@ -260,51 +238,6 @@ where
 			CircuitElem::Wire { .. } => Ok(()),
 		}
 	}
-
-	fn compute_public_value(&mut self, inputs: &[Self::Elem], f: impl FieldFn<F>) -> Self::Elem {
-		// The function's result enters as a single derived public wire (matching the symbolic
-		// builder's `hint_varsize`), whose value the verifier computes natively from the
-		// public-derived inputs. See `IronSpartanBuilderChannel::compute_public_value`.
-		//
-		// Two `compute_public_value` sites funnel through one witness-filling channel on a
-		// replay — this one (the inner monster and its kin) and the outer verifier's own (the
-		// wiring evaluation, reaching the filler directly) — and their recordings may run under
-		// different policies. So this site never touches the filler's policy-gated path: the
-		// value is computed here, and only a channel constructed with
-		// [`Self::with_collected_public_values`] hands it onward, through the Merkle channel's
-		// dedicated `collect_public_value` hook (a no-op everywhere but a collecting filler).
-		let (out_wire, collect) = {
-			let mut instance_gen = self.instance_gen.borrow_mut();
-			let input_wires: Vec<_> = inputs
-				.iter()
-				.map(|elem| elem.to_wire(&mut instance_gen))
-				.collect();
-			let out_wire =
-				instance_gen.hint_varsize(&input_wires, 1, move |vals| vec![f.call_native(vals)])
-					[0];
-			let collect = if self.public_values == PublicValueMode::Collect {
-				// The value the generator just computed and slotted; `None` on the private
-				// branch, where the sibling recordings allocate no wires and collect no claim.
-				out_wire.value().map(|value| {
-					let input_values: Vec<F> = input_wires
-						.iter()
-						.map(|wire| {
-							wire.value()
-								.expect("a public hint output implies public inputs")
-						})
-						.collect();
-					(input_values, value)
-				})
-			} else {
-				None
-			};
-			(out_wire, collect)
-		};
-		if let Some((input_values, value)) = collect {
-			self.inner_channel.collect_public_value(&input_values, value);
-		}
-		CircuitElem::wire(&self.instance_gen, out_wire)
-	}
 }
 
 impl<F, Channel> WordIPVerifierChannel<F> for ZKWrappedVerifierChannel<'_, F, Channel>
@@ -312,54 +245,34 @@ where
 	F: BinaryField,
 	Channel: MerkleIPVerifierChannel<F, Elem = F, Word = Word>,
 {
-	type Word = WrapperWord<F, InstanceGenerator<F>>;
+	type Word = Word;
 
-	/// Absorbs the statement, then places it in the outer public segment.
-	///
-	/// Two things happen because the statement plays two roles. The inner channel holds the
-	/// Fiat-Shamir state the inner prover mirrors, so the words go there concretely. And the outer
-	/// constraint system carries the statement on inout wires — it is per-instance data, so the
-	/// recorded circuit cannot embed it — which means the values must be written into the public
-	/// segment here, in the order
-	/// [`IronSpartanBuilderChannel`](super::builder_channel::IronSpartanBuilderChannel) allocated
-	/// them.
-	fn observe_words(&mut self, words: &[Word]) -> Vec<Self::Word> {
-		let absorbed = self.inner_channel.observe_words(words);
-		absorbed
+	fn observe_words(&mut self, words: &[Word]) -> Vec<Word> {
+		// The inner channel holds the Fiat-Shamir state the inner prover mirrors, so the words go
+		// there. The outer verifier recomputes what depends on them from the public segment.
+		self.inner_channel.observe_words(words)
+	}
+
+	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Word) -> Self::Elem {
+		subset_sum_word(elems, *word)
+	}
+
+	fn select(&mut self, elems: &[Self::Elem], word: &Word) -> Self::Elem {
+		select_word(elems, *word)
+	}
+
+	fn sample_bits(&mut self, bits: usize) -> Word {
+		self.inner_channel.sample_bits(bits)
+	}
+
+	fn pack_words(&mut self, words: &[Word]) -> Vec<Self::Elem> {
+		// The symbolic phase allocated an inout wire per packed element, since the statement is not
+		// the circuit's to fix. Fill them here: the words are concrete, so the verifier packs them
+		// itself and writes the result into the public segment.
+		pack_words_concrete::<F, F>(words)
 			.into_iter()
-			.map(|word| WrapperWord::Symbolic(self.alloc_inout_elem(statement_word_value(word))))
+			.map(|value| self.alloc_inout_elem(value))
 			.collect()
-	}
-
-	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
-		subset_sum_word(elems, concrete(word))
-	}
-
-	fn select(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
-		select_word(elems, concrete(word))
-	}
-
-	fn sample_bits(&mut self, bits: usize) -> Self::Word {
-		WrapperWord::Concrete(self.inner_channel.sample_bits(bits))
-	}
-
-	fn pack_words(&mut self, words: &[Self::Word]) -> Vec<Self::Elem> {
-		super::word::pack_words(words)
-	}
-}
-
-/// The concrete value of a word the protocol fixes, for the operations that index by it.
-fn concrete<
-	F: binius_field::Field,
-	B: binius_spartan_frontend::circuit_builder::CircuitBuilder<Field = F>,
->(
-	word: &WrapperWord<F, B>,
-) -> Word {
-	match word {
-		WrapperWord::Concrete(word) => *word,
-		WrapperWord::Symbolic(_) => {
-			panic!("indexing by a word requires one the protocol fixes, not the statement")
-		}
 	}
 }
 

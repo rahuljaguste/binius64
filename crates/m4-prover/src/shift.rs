@@ -7,15 +7,16 @@ use std::iter;
 use binius_compute::Allocator;
 use binius_core::word::Word;
 use binius_field::{BinaryField, PackedField};
-use binius_ip::sumcheck::SumcheckOutput;
 use binius_ip_prover::channel::IPProverChannel;
-use binius_math::{BinarySubspace, multilinear::eq::eq_ind_partial_eval};
+use binius_math::{
+	BinarySubspace, multilinear::eq::eq_ind_partial_eval, univariate::lagrange_evals,
+};
 use binius_prover::{
 	fold_word::fold_words,
 	protocols::shift::{
-		KeyCollection, KeySegment, OperatorClaims, Phase3Output, PreparedOperatorClaims,
-		ShiftIndSumcheck,
-		monster::{build_h, build_monster_segments},
+		KeyCollection, KeySegment, OperatorClaims, PreparedOperatorClaims, ShiftChallengePoint,
+		ShiftIndOutput, ShiftIndSumcheck, ShiftOutput,
+		monster::build_monster_segments,
 		phase_1::{Phase1Output, SparseShiftRows, build_g, run_phase_1_sumcheck},
 		phase_2::run_sumcheck,
 	},
@@ -49,7 +50,8 @@ use crate::witness::{FoldedWitness, FoldedWord};
 /// - `alloc`: the allocator backing the reduction's intermediate buffers.
 ///
 /// # Returns
-/// The `SumcheckOutput` with the final challenges and the reduced witness evaluation.
+/// The final challenges with the reduced witness evaluation, and the wiring multilinear's
+/// evaluation for the caller to send.
 pub fn prove<F, P, Channel, A>(
 	key_collection: &KeyCollection,
 	public_words: &[Word],
@@ -58,7 +60,7 @@ pub fn prove<F, P, Channel, A>(
 	domain_subspace: &BinarySubspace<F>,
 	channel: &mut Channel,
 	alloc: &A,
-) -> SumcheckOutput<F>
+) -> ShiftOutput<F>
 where
 	F: BinaryField,
 	P: PackedField<Scalar = F>,
@@ -81,31 +83,50 @@ where
 		(&public, &key_collection.public.dense_shift_enc),
 		(&hidden, &key_collection.hidden.dense_shift_enc),
 	]);
-	let h = build_h::<F, F, _>(alloc, domain_subspace, prepared.bitand.r_zhat_prime);
+	// The oblong weights, which phase 1 pushes through both shift slots and phase 3 runs its rounds
+	// over directly.
+	let oblong_weights = lagrange_evals(domain_subspace, prepared.bitand.r_zhat_prime);
 	let Phase1Output {
 		r_j,
-		r_s,
-		r_v,
+		inner: inner_shift,
+		outer: outer_shift,
+		psi,
 		gamma,
 		g_eval,
-	} = run_phase_1_sumcheck::<F, F, _, _>(g, h, prepared.batched_eval(), channel, alloc);
-
-	// Phase 3 binds the bit index the shift indicators read, carrying phase 1's `g` evaluation
-	// through its rounds as a constant.
-	let phase_3 = ShiftIndSumcheck::<P, _>::new(
+	} = run_phase_1_sumcheck::<F, F, _, _>(
+		g,
+		oblong_weights.as_ref(),
+		prepared.batched_eval(),
+		channel,
 		alloc,
-		domain_subspace,
-		prepared.bitand.r_zhat_prime,
-		&r_j,
-		&r_s,
-		&r_v,
+	);
+
+	// Phases 2 and 3 bind the two bit indices the shift indicators chain through, working back up
+	// the chain — see the single-instance prover for what each run carries.
+	let inner = ShiftIndSumcheck::<P, _>::new(
+		alloc,
+		&psi,
+		&ShiftChallengePoint::new(&r_j, &inner_shift),
 		g_eval,
 	);
-	debug_assert_eq!(phase_3.beta(), gamma);
-	let Phase3Output {
-		shift_ind_eval,
+	debug_assert_eq!(inner.beta(), gamma);
+	let inner_output = inner.prove(channel, alloc);
+
+	let outer = ShiftIndSumcheck::<P, _>::new(
+		alloc,
+		oblong_weights.as_ref(),
+		&ShiftChallengePoint::new(&inner_output.point, &outer_shift),
+		inner_output.ind_eval * g_eval,
+	);
+	debug_assert_eq!(outer.beta(), inner_output.eval);
+	let ShiftIndOutput {
+		weights_eval,
+		ind_eval,
 		eval: epsilon,
-	} = phase_3.prove(channel, alloc);
+		point: _,
+	} = outer.prove(channel, alloc);
+	// The monster multilinear is scaled by the three bit-index factors the two runs reduced.
+	let shift_ind_eval = weights_eval * ind_eval * inner_output.ind_eval;
 
 	// Phase 4: the witness folded at the bit position challenge `r_j`, per segment.
 
@@ -119,8 +140,8 @@ where
 		key_collection,
 		&prepared,
 		shift_ind_eval,
-		&r_s,
-		&r_v,
+		&inner_shift,
+		&outer_shift,
 	);
 
 	run_sumcheck::<F, P, _, _>(
@@ -128,6 +149,7 @@ where
 		hidden_folded,
 		&public_monster,
 		hidden_monster,
+		shift_ind_eval,
 		public_words,
 		r_j,
 		epsilon,
@@ -179,9 +201,10 @@ pub fn build_g_from_folded_words<F: BinaryField>(
 	// below adds straight into it.
 	let mut rows = vec![F::ZERO; segment.dense_shift_enc.len() * Word::BITS].into_boxed_slice();
 
-	// Each folded word carries the keys named by the segment-relative range at its position.
-	for (word, range) in folded_words.iter().zip(&segment.key_ranges) {
-		let keys = &segment.keys[range.start as usize..range.end as usize];
+	// Each folded word carries the keys `word_keys` names at its position; words past
+	// `n_words()` are power-of-two padding.
+	for (index, word) in folded_words.iter().enumerate().take(segment.n_words()) {
+		let keys = segment.word_keys(index);
 		for key in keys {
 			let operator_data = &prepared[key.operation];
 
@@ -222,13 +245,15 @@ mod tests {
 		univariate::lagrange_evals_scalars,
 	};
 	use binius_prover::protocols::shift::{
-		DenseShiftEncoding, OperatorData, build_key_collection, monster::build_h,
+		DenseShiftEncoding, OperatorData, build_key_collection, monster::shift_operator_row,
+		outer::decode_shift,
 	};
 	use binius_transcript::ProverTranscript;
 	use binius_verifier::{
 		config::{B128, StdChallenger},
 		protocols::shift::{
-			OperatorData as VerifierOperatorData, check_eval, evaluate_words_mle, verify,
+			LOG_SHIFT_COUNT, OperatorData as VerifierOperatorData, SHIFT_COUNT, check_eval,
+			evaluate_words_mle, verify,
 		},
 	};
 	use rand::prelude::*;
@@ -372,6 +397,10 @@ mod tests {
 			&GlobalAllocator,
 		);
 
+		// The full reduction sends this after the public segment's evaluation claim; driving the
+		// shift alone, it follows the reduction directly.
+		prover_transcript.send_public_claim(prover_output.wiring_eval);
+
 		// Verify against the single-instance shift verifier.
 		let mut verifier_transcript = prover_transcript.into_verifier();
 		let verifier_zero = VerifierOperatorData::new(r_x_zero, [B128::ZERO]);
@@ -397,7 +426,7 @@ mod tests {
 			verifier_output.r_y(),
 		);
 
-		check_eval(
+		let wiring_claim = check_eval(
 			&cs,
 			InoutSegment::Hidden,
 			public_eval,
@@ -411,6 +440,9 @@ mod tests {
 			&mut verifier_transcript,
 		)
 		.unwrap();
+
+		// Discharge the wiring claim the way the full reduction's caller does.
+		wiring_claim.check_native().unwrap();
 		verifier_transcript.finalize().unwrap();
 
 		// The witness evaluation equals the instance-folded witness evaluated at the point, with
@@ -430,17 +462,17 @@ mod tests {
 			std::slice::from_ref(&verifier_output.r_segment),
 		]
 		.concat();
-		assert_eq!(prover_output.challenges, eval_point);
-		assert_eq!(prover_output.eval, verifier_output.witness_eval);
+		assert_eq!(prover_output.sumcheck.challenges, eval_point);
+		assert_eq!(prover_output.sumcheck.eval, verifier_output.witness_eval);
 	}
 
 	// The phase-1 identity: summing the g·h inner products over the shift variants reconstructs the
 	// lambda-batched operand evaluation claim.
 	//
-	// The g multilinear comes from the batched build_g on the full folded witness; h comes
-	// from the single-instance prover's build_h at the same univariate challenge r_z. Their
-	// inner product must equal the lambda-powers scaling of the batched AND-check operand evals
-	// (the intmul claim is empty, contributing nothing).
+	// The g multilinear comes from the batched build_g on the full folded witness; h comes from
+	// pushing the oblong weights at the same univariate challenge r_z through each term's two shift
+	// slots. Their inner product must equal the lambda-powers scaling of the batched AND-check
+	// operand evals (the intmul claim is empty, contributing nothing).
 	#[test]
 	fn phase_1_g_h_inner_product_matches_batched_evals() {
 		type P = PackedBinaryGhash1x128b;
@@ -510,16 +542,24 @@ mod tests {
 		// from the single-instance prover.
 		let public = build_g::<B128, B128>(public_words, &key_collection.public, &prepared);
 		let hidden = build_g_from_folded_words(&hidden_folded, &key_collection.hidden, &prepared);
-		let h = build_h::<B128, B128, _>(&GlobalAllocator, &domain_subspace, r_z);
+		let psi = lagrange_evals(&domain_subspace, r_z);
 
 		// `g` is zero outside the rows the segments name, so the inner product is those rows
-		// alone — each sitting at `shift_index * Word::BITS` in the phase-1 layout.
+		// alone. A term names a shift *pair*, and its `h` row is the operator applied twice: the
+		// oblong weights push through the outer slot, and that row pushes through the inner. The
+		// composed table the two slots span holds `2^24` entries and is never formed — this walks
+		// the one row per term instead, which is all the inner product reads.
 		let segment_inner_product = |rows: &[B128], enc: &DenseShiftEncoding| {
 			iter::zip(enc.shift_indices(), rows.chunks_exact(Word::BITS))
-				.map(|(shift_index, row)| {
-					let base = shift_index * Word::BITS;
-					iter::zip(row, base..)
-						.map(|(&value, index)| value * h.get(index))
+				.map(|(quadruple, row)| {
+					let (outer_variant, outer_amount) = decode_shift(quadruple >> LOG_SHIFT_COUNT);
+					let (inner_variant, inner_amount) = decode_shift(quadruple % SHIFT_COUNT);
+					let mut eta_row = [B128::ZERO; Word::BITS];
+					let mut h_row = [B128::ZERO; Word::BITS];
+					shift_operator_row(outer_variant, outer_amount, &mut eta_row, psi.as_ref());
+					shift_operator_row(inner_variant, inner_amount, &mut h_row, &eta_row);
+					iter::zip(row, h_row)
+						.map(|(&value, h)| value * h)
 						.sum::<B128>()
 				})
 				.sum::<B128>()

@@ -746,7 +746,7 @@ mod tests {
 			builder.assert_eq_v(format!("bit[{j}]"), [lo, hi], claim);
 			fill.push((claim, B128::from(<B128 as ExtensionField<B1>>::get_base(&value, j))));
 		}
-		let circuit = builder.build();
+		let circuit = builder.clone().build();
 
 		let populate = |fill: &[([binius_frontend::Wire; 2], B128)]| {
 			let mut w = circuit.new_witness_filler();

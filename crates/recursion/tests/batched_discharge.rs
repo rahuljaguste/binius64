@@ -118,12 +118,15 @@ fn record_aggregate(proofs: &[Proved]) -> Recorded {
 			.iop_compiler()
 			.create_channel(recorder.channel());
 		let inout = channel.observe_words(proved.witness.inout());
-		proved
+		let claim = proved
 			.verifier
 			.iop_verifier()
 			.verify(&inout, &mut channel)
 			.expect("the symbolic run records rather than checks, so it cannot fail");
-		let _ = channel.finish().unwrap();
+		// Delegate: the run's wiring claim goes into the public statement, `[point.. | value]`
+		// after the run's own statement words, for a discharger outside the circuit.
+		let mut inner = channel.finish().unwrap();
+		inner.publish_claim(&claim.inputs, &claim.claimed);
 	}
 	recorder.build()
 }
@@ -134,23 +137,24 @@ fn replay_aggregate(proofs: &[Proved], recorded: &Recorded, filler: &mut Witness
 	for proved in proofs {
 		let mut transcript =
 			VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-		let filler_channel =
-			WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
-				&mut transcript,
-				filler,
-				remaining,
-			);
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+			&mut transcript,
+			filler,
+			remaining,
+		);
 		let mut channel = proved
 			.verifier
 			.iop_compiler()
 			.create_channel(filler_channel);
 		let inout = channel.observe_words(proved.witness.inout());
-		proved
+		let claim = proved
 			.verifier
 			.iop_verifier()
 			.verify(&inout, &mut channel)
 			.unwrap();
-		remaining = channel.finish().unwrap().into_remaining();
+		let mut inner = channel.finish().unwrap();
+		inner.fill_published_claim(&claim.inputs, claim.claimed);
+		remaining = inner.into_remaining();
 	}
 	assert!(remaining.is_empty(), "{} recorded wires went unfilled", remaining.len());
 }
@@ -246,7 +250,10 @@ fn verify_batch(
 	for elems in claim_elems {
 		transcript.observe().write_scalar_slice(elems);
 	}
-	verify_batched_discharge(inner_cs, InoutSegment::Public, &claims, &mut transcript)
+	// The native root discharge: the terminal comes back as a claim, and checking it in the
+	// field is what the old inline assertion did.
+	verify_batched_discharge(inner_cs, InoutSegment::Public, &claims, &mut transcript)?
+		.check_native()
 }
 
 /// The batched discharge accepts three real claims, and rejects the set when any one of them is
@@ -460,13 +467,15 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 			.iop_compiler()
 			.create_channel(recorder.channel());
 		let inout = channel.observe_words(proved.witness.inout());
-		proved
+		let claim = proved
 			.verifier
 			.iop_verifier()
 			.verify(&inout, &mut channel)
 			.expect("the symbolic run records rather than checks");
-		let mut inner = channel.finish().unwrap();
-		claim_wires.extend(inner.take_delegated_claims());
+		// Collect: nothing is published per proof; the claim's wires feed this level's own
+		// batched discharge below.
+		claim_wires.push(binius_recursion::DelegatedClaimWires::from(claim));
+		let _ = channel.finish().unwrap();
 	}
 	assert_eq!(claim_wires.len(), proofs.len(), "one claim per child");
 	{
@@ -485,25 +494,23 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 		for proved in &proofs {
 			let mut transcript =
 				VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-			let filler_channel =
-				Filler::<_, StdChallenger, Blake3HashSuite>::with_collected_public_values(
-					&mut transcript,
-					&mut filler,
-					remaining,
-				);
+			let filler_channel = Filler::<_, StdChallenger, Blake3HashSuite>::new(
+				&mut transcript,
+				&mut filler,
+				remaining,
+			);
 			let mut channel = proved
 				.verifier
 				.iop_compiler()
 				.create_channel(filler_channel);
 			let inout = channel.observe_words(proved.witness.inout());
-			proved
+			let claim = proved
 				.verifier
 				.iop_verifier()
 				.verify(&inout, &mut channel)
 				.unwrap();
-			let mut inner = channel.finish().unwrap();
-			claims.extend(inner.take_delegated_claims());
-			remaining = inner.into_remaining();
+			claims.push((claim.inputs, claim.claimed));
+			remaining = channel.finish().unwrap().into_remaining();
 		}
 		assert_eq!(claims.len(), proofs.len());
 
@@ -536,7 +543,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 		}
 
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), batch_proof.clone());
-		let filler_channel = Filler::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
+		let filler_channel = Filler::<_, StdChallenger, Blake3HashSuite>::new(
 			&mut transcript,
 			&mut filler,
 			remaining,
@@ -707,60 +714,76 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	);
 }
 
-/// A build and a replay disagreeing about the public-value policy fail loudly, in the new
-/// three-way world as in the old two-way one.
+/// A build and a replay disagreeing about whether the wiring claim was published fail loudly.
 ///
-/// The mechanism is the wire cursor: `Delegate` allocates `public_value_input` wires before the
-/// `public_value`, `Collect` allocates only the `public_value`, and `Constrain` allocates
-/// neither, so a replay on the wrong policy fills a kind the build did not record at that
-/// position and the fill assertion names both sides. These two tests pin the two NEW mismatch
-/// directions — `Collect` against `Delegate` — since the `Constrain` pairs were loud before
-/// `Collect` existed and use the same cursor.
+/// The channel no longer carries a policy — publishing is the caller's explicit act on both
+/// sides — so the divergence that used to be a policy mismatch is now a missing (or extra)
+/// `publish_claim`/`fill_published_claim` pair. The wire cursor still catches both directions:
+/// the published wires are recorded like any others, so a replay that skips the fill leaves them
+/// over, and one that fills wires the build never published runs off the end of the recording.
 #[test]
-#[should_panic(expected = "the replay diverged from the build")]
-fn a_collect_build_rejects_a_delegate_replay() {
+fn a_published_claim_missing_from_the_replay_is_loud() {
 	let proved = prove_crc64_message([1, 2, 3, 4]);
-	let builder_channel = binius_recursion::Binius64BuilderChannel::with_collected_public_values();
+	let builder_channel = binius_recursion::Binius64BuilderChannel::new();
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
 		.create_channel(builder_channel);
 	let inout = channel.observe_words(proved.witness.inout());
-	proved
+	let claim = proved
 		.verifier
 		.iop_verifier()
 		.verify(&inout, &mut channel)
 		.unwrap();
-	// Take the claims even though this test does not discharge them: a `Collect` channel that
-	// drops its claims is its own mistake, and the guard for it would fire here and mask the
-	// divergence this test is actually about.
 	let mut builder_channel = channel.finish().unwrap();
-	let _claims = builder_channel.take_delegated_claims();
+	builder_channel.publish_claim(&claim.inputs, &claim.claimed);
+	let published_wires = 2 * (claim.inputs.len() + 1);
+	drop(claim);
 	let recorded = builder_channel.build();
 
 	let mut filler = recorded.circuit.new_witness_filler();
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-	let filler_channel = binius_recursion::WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::
-		with_delegated_public_values(&mut transcript, &mut filler, recorded.inputs.clone());
+	let filler_channel = binius_recursion::WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		&mut transcript,
+		&mut filler,
+		recorded.inputs.clone(),
+	);
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
 		.create_channel(filler_channel);
 	let inout = channel.observe_words(proved.witness.inout());
-	let _ = proved.verifier.iop_verifier().verify(&inout, &mut channel);
+	let _ = proved
+		.verifier
+		.iop_verifier()
+		.verify(&inout, &mut channel)
+		.unwrap();
+	// The replay "forgets" `fill_published_claim`: exactly the published wires are left over, so
+	// the standard emptiness check every replay driver makes cannot miss it.
+	let remaining = channel.finish().unwrap().into_remaining();
+	assert_eq!(
+		remaining.len(),
+		published_wires,
+		"the unfilled remainder must be exactly the published claim's wires"
+	);
+	assert!(remaining.iter().all(|input| {
+		input.kind == "public_value_input" || input.kind == "public_value"
+	}));
 }
 
 #[test]
-#[should_panic(expected = "the replay diverged from the build")]
-fn a_delegate_build_rejects_a_collect_replay() {
+#[should_panic(expected = "the replay asked for more wires than the build recorded")]
+fn a_replay_filling_an_unpublished_claim_is_loud() {
 	let proved = prove_crc64_message([1, 2, 3, 4]);
-	let builder_channel = binius_recursion::Binius64BuilderChannel::with_delegated_public_values();
+	let builder_channel = binius_recursion::Binius64BuilderChannel::new();
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
 		.create_channel(builder_channel);
 	let inout = channel.observe_words(proved.witness.inout());
-	proved
+	// The build drops its claim without publishing — the unsound-recording shape the replay
+	// below wrongly believes was published.
+	let _ = proved
 		.verifier
 		.iop_verifier()
 		.verify(&inout, &mut channel)
@@ -769,12 +792,21 @@ fn a_delegate_build_rejects_a_collect_replay() {
 
 	let mut filler = recorded.circuit.new_witness_filler();
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-	let filler_channel = binius_recursion::WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::
-		with_collected_public_values(&mut transcript, &mut filler, recorded.inputs.clone());
+	let filler_channel = binius_recursion::WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		&mut transcript,
+		&mut filler,
+		recorded.inputs.clone(),
+	);
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
 		.create_channel(filler_channel);
 	let inout = channel.observe_words(proved.witness.inout());
-	let _ = proved.verifier.iop_verifier().verify(&inout, &mut channel);
+	let claim = proved
+		.verifier
+		.iop_verifier()
+		.verify(&inout, &mut channel)
+		.unwrap();
+	let mut inner = channel.finish().unwrap();
+	inner.fill_published_claim(&claim.inputs, claim.claimed);
 }

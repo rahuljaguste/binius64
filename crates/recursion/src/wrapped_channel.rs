@@ -39,19 +39,19 @@
 //! climbs — is [`BaseFoldVerifierChannel`], the *same generic code* on the native, recording and
 //! replay sides, so it cannot diverge between them by construction.
 //!
-//! ## `compute_public_value` is computed, never hinted
+//! ## The wiring claim rides the channel as a public value
 //!
-//! The native wrapper computes a delegated public value natively and writes it into its derived
-//! slot; nothing else constrains it — the slot *is* the claim. Recording it as a wire the witness
-//! supplies (any form of `hint`) would let the prover choose it, and a chosen value propagates:
-//! the inner monster's leverage is `expected_eval = trace_eval * monster_eval` in the shift
-//! reduction (`verifier/src/protocols/shift/verify.rs`), so a free monster wire buys a free
-//! expected evaluation. The outer wiring eval has the same shape one layer up, where `public_eval`
-//! feeds `private_claim = batched_sum - public_eval - precommit_claim`. Either way the choice is
-//! not local to the slot. Here the value is evaluated in recorded gates over [`SymbolicElem`]s —
-//! [`FieldFn::call`] with the recorder's element type — and enters the public vector through
-//! [`SymbolicInstanceGenerator::derive_computed`], which allocates the one derived slot the
-//! siblings allocate and takes the caller's computed element rather than a free wire.
+//! The inner verifier reads the prover's wiring evaluation through `recv_public_claim`, and on
+//! this stack — as on the native siblings — it enters as one inout slot of the outer public
+//! vector, unencrypted and with no precommit key. What ties it to the inner constraint system is
+//! the `WiringEvalClaim` the recorded `verify` hands back: the caller either discharges it in
+//! recorded gates (`check_symbolic`, linear in the inner circuit — what stops nesting) or keeps
+//! it for the level's own batched discharge, exactly as on the plain recording path. Dropping it
+//! unhandled leaves the slot claiming whatever the leaf's prover put there.
+//!
+//! The outer Spartan wiring evaluation that used to ride the same seam is gone as a seam: the
+//! Spartan verifier evaluates its public wiring MLE inline over channel elements, which on this
+//! stack lowers to recorded gates during `finish()`'s outer verification.
 //!
 //! ## The transpose, and what stays off this path
 //!
@@ -89,20 +89,22 @@ use binius_iop::{
 	basefold::channel::{BaseFoldOracle, BaseFoldVerifierChannel},
 	channel::{IOPVerifierChannel, OracleSpec, TransparentEvalFn},
 };
-use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, subset_sum_word};
+use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel};
 use binius_spartan_frontend::{
 	circuit_builder::WireAllocator,
 	constraint_system::{WireKind, WitnessLayout},
 };
 use binius_spartan_verifier::{
-	Error as SpartanError, IOPVerifier as SpartanIOPVerifier,
-	wrapper::{circuit_elem::CircuitElem, word::WrapperWord},
+	Error as SpartanError, IOPVerifier as SpartanIOPVerifier, wrapper::circuit_elem::CircuitElem,
 };
 
+use binius_verifier::protocols::shift::WiringEvalClaim;
+
 use crate::{
-	channel::{Binius64BuilderChannel, DelegatedClaimWires, PublicValuePolicy},
+	channel::{Binius64BuilderChannel, DelegatedClaimWires},
+	merkle::ELEMENT_WORDS,
 	shared::Shared,
-	symbolic::SymbolicElem,
+	symbolic::{SymbolicElem, SymbolicWord},
 	symbolic_instance::SymbolicInstanceGenerator,
 };
 
@@ -140,40 +142,6 @@ pub struct ZKWrappedBuilderChannel<'a> {
 	/// Number of outer oracles still to be received on `inner_channel` after inner verification
 	/// completes (the outer verifier's non-precommit oracles — private and mask).
 	n_outer_suffix_oracles: usize,
-	/// What [`compute_public_value`](IPVerifierChannel::compute_public_value) does with the inner
-	/// monster: evaluate it in recorded gates, or take it as a claim for a batched discharge.
-	public_values: PublicValuePolicy,
-	/// The claims a collecting [`compute_public_value`] left behind, in the order the verifier
-	/// reached them. Guarded: dropping them untaken is the mistake the wrapper's Drop complains
-	/// about, because an undischarged claim's value wire is constrained by nothing.
-	///
-	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
-	delegated_claims: CollectedClaims,
-}
-
-/// The collected claims, with a drop guard.
-///
-/// Under [`PublicValuePolicy::Collect`] a claim's value sits on a free witness wire and is
-/// published nowhere; it is redeemed only by the batched discharge the caller runs over the same
-/// circuit. Forgetting to take the claims leaves that wire constrained by nothing, and — unlike
-/// `Delegate` — nothing downstream can tell. This is the same complaint
-/// [`Binius64BuilderChannel`]'s own drop guard makes, carried on the field rather than the
-/// channel so `finish()` can still move the channel's other fields out.
-#[derive(Default)]
-struct CollectedClaims(Vec<DelegatedClaimWires>);
-
-impl Drop for CollectedClaims {
-	fn drop(&mut self) {
-		// A hard error in release too, not a `debug_assert`: a guard that vanishes from the
-		// build that matters is not a guard, and the test pinning it cannot see the difference.
-		assert!(
-			self.0.is_empty() || std::thread::panicking(),
-			"a Collect run left {} inner-monster claim(s) undischarged: their value wires are \
-			 constrained by nothing until a batched discharge consumes them, so take the claims \
-			 (take_delegated_claims) before finishing",
-			self.0.len()
-		);
-	}
 }
 
 impl<'a> ZKWrappedBuilderChannel<'a> {
@@ -192,46 +160,9 @@ impl<'a> ZKWrappedBuilderChannel<'a> {
 	/// Panics if the channel's oracle specs do not match the expected layout
 	/// `[outer_precommit, inner..., outer_private, outer_mask]`.
 	pub fn new(
-		inner_channel: BaseFoldVerifierChannel<'a, B128, Binius64BuilderChannel>,
-		outer_verifier: &'a SpartanIOPVerifier<B128>,
-		outer_layout: Arc<WitnessLayout<B128>>,
-	) -> Result<Self, SpartanError> {
-		Self::with_public_value_policy(
-			inner_channel,
-			outer_verifier,
-			outer_layout,
-			PublicValuePolicy::Constrain,
-		)
-	}
-
-	/// Creates a recording channel that takes the inner monster as a claim for a batched
-	/// discharge, instead of evaluating it in recorded gates.
-	///
-	/// See [`PublicValuePolicy::Collect`]: the resulting circuit is sound only once the claims —
-	/// [`Self::take_delegated_claims`], before [`Self::finish`] — are consumed by a batched
-	/// discharge recorded over the same circuit. The claims are `MonsterEvalLayout`-shaped about
-	/// the INNER system, so [`crate::batch::record_batched_discharge`] consumes them unchanged.
-	/// The replay must run its filler channel with the same policy
-	/// ([`crate::WitnessFillerChannel::with_collected_public_values`]) or the wire cursor
-	/// misaligns loudly.
-	pub fn with_collected_public_values(
-		inner_channel: BaseFoldVerifierChannel<'a, B128, Binius64BuilderChannel>,
-		outer_verifier: &'a SpartanIOPVerifier<B128>,
-		outer_layout: Arc<WitnessLayout<B128>>,
-	) -> Result<Self, SpartanError> {
-		Self::with_public_value_policy(
-			inner_channel,
-			outer_verifier,
-			outer_layout,
-			PublicValuePolicy::Collect,
-		)
-	}
-
-	fn with_public_value_policy(
 		mut inner_channel: BaseFoldVerifierChannel<'a, B128, Binius64BuilderChannel>,
 		outer_verifier: &'a SpartanIOPVerifier<B128>,
 		outer_layout: Arc<WitnessLayout<B128>>,
-		public_values: PublicValuePolicy,
 	) -> Result<Self, SpartanError> {
 		let outer_oracle_specs = outer_verifier.oracle_specs();
 		let channel_oracle_specs = inner_channel.remaining_oracle_specs();
@@ -273,20 +204,63 @@ impl<'a> ZKWrappedBuilderChannel<'a> {
 			inout_alloc: WireAllocator::new(WireKind::InOut),
 			precommit_alloc: WireAllocator::new(WireKind::Precommit),
 			n_outer_suffix_oracles: suffix_len,
-			public_values,
-			delegated_claims: CollectedClaims::default(),
 		})
 	}
 
-	/// Hands over the claims a collecting [`compute_public_value`] left behind, in the order the
-	/// verifier reached them — the wrapped counterpart of
-	/// [`Binius64BuilderChannel::take_delegated_claims`]. Call after the inner verification and
-	/// before [`Self::finish`]; the claims' elements hold weak handles, so parse them before the
-	/// recording is built.
+	/// The claim's elements as the recording's own wires, for the level's batched discharge.
 	///
-	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
-	pub fn take_delegated_claims(&mut self) -> Vec<DelegatedClaimWires> {
-		std::mem::take(&mut self.delegated_claims.0)
+	/// The wrapped counterpart of the native channel's `public_value` walk in
+	/// `ZKVerifier::verify`: there the verifier holds values and reads them out to check the
+	/// claim natively; here it holds recorded elements, and reads them out so a batched discharge
+	/// over the same circuit can fold the claim. The result is `MonsterEvalLayout`-shaped about
+	/// the INNER system, so [`crate::batch::record_batched_discharge`] consumes it unchanged.
+	///
+	/// # Panics
+	///
+	/// Panics if an element reads a precommit wire. A claim and its inputs are public-derived by
+	/// construction, so a private element here means the verifier fed the claim something it
+	/// should not have.
+	pub fn claim_wires(&self, claim: &WiringEvalClaim<'_, RecordingElem>) -> DelegatedClaimWires {
+		let lower = |elem: &RecordingElem| -> SymbolicElem {
+			let mut instance_gen = self.instance_gen.borrow_mut();
+			match elem {
+				CircuitElem::Constant(val) => SymbolicElem::Constant(*val),
+				elem => {
+					let handle = elem
+						.to_wire(&mut instance_gen)
+						.expect("a public claim and its inputs are public wires");
+					instance_gen.elem(handle).clone()
+				}
+			}
+		};
+		DelegatedClaimWires {
+			inputs: claim.inputs.iter().map(&lower).collect(),
+			value: lower(&claim.claimed),
+		}
+	}
+
+	/// Discharges the claim in recorded Binius64 gates: evaluates the wiring multilinear over the
+	/// recording's elements and asserts it equals the claimed value.
+	///
+	/// This is `WiringEvalClaim::check_symbolic` lowered onto the recording: the wrapped
+	/// channel's own `assert_zero` is a no-op for wires (the outer verification enforces the
+	/// symbolic system), so the equality is asserted on the underlying circuit builder instead.
+	/// For the inner wiring multilinear the evaluation is linear in the inner circuit, which is
+	/// what stops recursion nesting; [`Self::claim_wires`] with a batched discharge is the way
+	/// around that.
+	pub fn check_claim_in_gates(&mut self, claim: WiringEvalClaim<'_, RecordingElem>) {
+		let lowered = self.claim_wires(&claim);
+		let eval = FieldFn::<B128>::call::<SymbolicElem>(&claim.eval_fn, &lowered.inputs);
+		let diff = eval - lowered.value;
+		match diff {
+			SymbolicElem::Constant(c) => assert_eq!(c, B128::ZERO, "an unsatisfiable claim"),
+			diff => {
+				let builder = self.shared.builder();
+				let (lo, hi) = diff.to_wires(builder);
+				builder.assert_zero("wrapped_wiring_claim.lo", lo);
+				builder.assert_zero("wrapped_wiring_claim.hi", hi);
+			}
+		}
 	}
 
 	/// Allocates the next inout wire, writing the recorded element into the public segment, and
@@ -380,6 +354,15 @@ impl IPVerifierChannel<B128> for ZKWrappedBuilderChannel<'_> {
 		self.alloc_inout_elem(elem)
 	}
 
+	fn recv_public_claim(&mut self) -> Result<Self::Elem, binius_ip::channel::Error> {
+		// Mirror the native `ZKWrappedVerifierChannel`: the claim arrives unencrypted, so it
+		// enters as one inout slot of the outer public vector, with no precommit key to subtract.
+		// On this stack the value is a `SymbolicElem` read from the leaf proof's wires; tying it
+		// to the inner system is the caller's job, through the claim `verify` hands back.
+		let val = self.inner_channel.recv_one()?;
+		Ok(self.alloc_inout_elem(val))
+	}
+
 	fn assert_zero(&mut self, val: Self::Elem) -> Result<(), binius_ip::channel::Error> {
 		match val {
 			// A compile-time constant is checked here; a non-zero one is an unsatisfiable
@@ -398,129 +381,61 @@ impl IPVerifierChannel<B128> for ZKWrappedBuilderChannel<'_> {
 		}
 	}
 
-	fn compute_public_value(&mut self, inputs: &[Self::Elem], f: impl FieldFn<B128>) -> Self::Elem {
-		// THE departure from the native channel, and the one that must not regress: the native
-		// computes this natively via the generator's `hint_varsize`; under the symbolic generator
-		// a hint is a free wire the witness supplies, and nothing else constrains a delegated
-		// public value — it IS the claim. So the value is evaluated in recorded gates over the
-		// recorder's elements, and `derive_computed` gives it the single derived slot the
-		// siblings allocate. See the module docs.
-		let sym_inputs: Option<Vec<SymbolicElem>> = {
-			let mut instance_gen = self.instance_gen.borrow_mut();
-			inputs
-				.iter()
-				.map(|elem| {
-					let wire = elem.to_wire(&mut instance_gen);
-					wire.map(|handle| instance_gen.elem(handle).clone())
-				})
-				.collect()
-		};
-		// A private input: the siblings' `hint_varsize` allocates no derived slot there, and no
-		// gates could compute the value anyway — the result is private, like theirs.
-		let Some(sym_inputs) = sym_inputs else {
-			return CircuitElem::wire(&self.instance_gen, None);
-		};
-		let value = match self.public_values {
-			// Evaluated in recorded gates, so the circuit constrains it. For the inner monster
-			// this is linear in the inner circuit, which is what stops recursion nesting.
-			PublicValuePolicy::Constrain => f.call::<SymbolicElem>(&sym_inputs),
-			// Taken as a claim: the value lands on a free witness wire pair — filled by a
-			// collecting replay — and the (point, value) pair goes to `take_delegated_claims`
-			// for the caller's batched discharge to consume. Until that discharge runs, nothing
-			// constrains the wire; see `CollectedClaims`.
-			//
-			// The derived slot below is allocated either way, so the outer layout walk is
-			// policy-invariant; only the element written into it changes.
-			PublicValuePolicy::Collect => {
-				let lo = self.shared.input_wire("public_value");
-				let hi = self.shared.input_wire("public_value");
-				let value = SymbolicElem::wires(&self.shared, lo, hi);
-				self.delegated_claims.0.push(DelegatedClaimWires {
-					inputs: sym_inputs.clone(),
-					value: value.clone(),
-				});
-				value
-			}
-			// The published form of the inner-monster claim belongs to the plain path; nothing
-			// commissions it here, and an untested arm would be a liability rather than symmetry.
-			PublicValuePolicy::Delegate => unimplemented!(
-				"Delegate is not plumbed for the wrapped channel's inner monster; use Collect \
-				 with a batched discharge, or Constrain"
-			),
-		};
-		let out_wire = self.instance_gen.borrow_mut().derive_computed(value);
-		CircuitElem::wire(&self.instance_gen, out_wire)
-	}
 }
 
 impl WordIPVerifierChannel<B128> for ZKWrappedBuilderChannel<'_> {
-	type Word = WrapperWord<B128, SymbolicInstanceGenerator>;
+	type Word = SymbolicWord;
 
-	/// Absorbs the statement in circuit, then places it in the outer public segment.
+	/// Absorbs the statement in circuit; the packed form reaches the outer public segment through
+	/// [`Self::pack_words`], as on the native channel.
 	///
-	/// As on the native channel, the statement plays two roles. The inner channel holds the
-	/// in-circuit Fiat-Shamir state, so the words go there first — becoming Binius64 *inout*
-	/// wires, which is what makes the recorded circuit a statement about the statement. And the
-	/// outer constraint system carries the statement on its own inout wires, so each word's
-	/// element form — its bits at basis positions `[0, Word::BITS)`, the recorded counterpart of
-	/// `statement_word_value` — is written into the public segment here, in the order the
-	/// symbolic builder allocated.
+	/// The inner channel holds the in-circuit Fiat-Shamir state, so the words go there —
+	/// becoming Binius64 *inout* wires, which is what makes the recorded circuit a statement
+	/// about the statement.
 	fn observe_words(&mut self, words: &[Word]) -> Vec<Self::Word> {
-		let absorbed = self.inner_channel.observe_words(words);
-		// A local handle, so the closure can hold the builder and `self` at once.
+		self.inner_channel.observe_words(words)
+	}
+
+	fn subset_sum(&mut self, _elems: &[Self::Elem], _word: &Self::Word) -> Self::Elem {
+		// A word here is a wire, and the settled sums the native channel computes need a value.
+		// No caller exists above the oracle layer — the FRI query phase subsets and selects on
+		// the Merkle channel below, where the builder channel records real multiplexers — so
+		// this stops rather than guesses.
+		panic!("subset_sum has no caller above the oracle layer on the wrapped path")
+	}
+
+	fn select(&mut self, _elems: &[Self::Elem], _word: &Self::Word) -> Self::Elem {
+		panic!("select has no caller above the oracle layer on the wrapped path")
+	}
+
+	fn sample_bits(&mut self, bits: usize) -> Self::Word {
+		// Mirror the native channel, which delegates to its inner channel; the sampled word is
+		// derived in circuit like any other challenge.
+		self.inner_channel.sample_bits(bits)
+	}
+
+	/// Writes the packed statement into the outer public segment, one inout slot per element.
+	///
+	/// The native siblings fixed this seam in #2167: the symbolic builder allocates an inout
+	/// wire per packed element and the concrete channels fill it, so the outer circuit is built
+	/// once and reused across statements. Here the statement is itself wires, and a
+	/// [`SymbolicElem`] is the low and high wire of one element, so packing pairs the word wires
+	/// up — the layout `pack_words_concrete` fixes — and writes each pair into its slot. It
+	/// costs no gates; a trailing odd word takes the low half against a zero high half.
+	fn pack_words(&mut self, words: &[Self::Word]) -> Vec<Self::Elem> {
 		let shared = Rc::clone(&self.shared);
-		absorbed
-			.into_iter()
-			.map(|word| {
+		words
+			.chunks(ELEMENT_WORDS)
+			.map(|chunk| {
 				let builder = shared.builder();
-				let lo = word.to_wire(builder);
-				let hi = builder.add_constant_64(0);
+				let lo = chunk[0].to_wire(builder);
+				let hi = chunk
+					.get(1)
+					.map_or_else(|| builder.add_constant_64(0), |word| word.to_wire(builder));
 				let elem = SymbolicElem::wires(&shared, lo, hi);
-				WrapperWord::Symbolic(self.alloc_inout_elem(elem))
+				self.alloc_inout_elem(elem)
 			})
 			.collect()
-	}
-
-	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
-		subset_sum_word(elems, concrete(word, "subset_sum"))
-	}
-
-	fn select(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
-		select_word(elems, concrete(word, "select"))
-	}
-
-	fn sample_bits(&mut self, _bits: usize) -> Self::Word {
-		// The native channel wraps the concretely sampled word. Here a sampled word is a wire,
-		// and `WrapperWord` deliberately has no way to carry one: its `Concrete` is protocol
-		// data a circuit may embed, its `Symbolic` is the statement, and a sampled index is
-		// neither. No caller exists above the oracle layer — the FRI query phase samples on the
-		// Merkle channel below, where the builder channel records a real masked sample — so this
-		// stops rather than guesses. A caller that appears has to decide how a sampled wire-word
-		// is carried and indexed by.
-		panic!(
-			"sample_bits has no caller above the oracle layer on the wrapped path; a sampled \
-			 word here is a wire, which WrapperWord cannot carry — decide its representation \
-			 before wiring one through"
-		)
-	}
-
-	fn pack_words(&mut self, words: &[Self::Word]) -> Vec<Self::Elem> {
-		binius_spartan_verifier::wrapper::word::pack_words(words)
-	}
-}
-
-/// The concrete value of a word the protocol fixes, for the operations that index by it.
-///
-/// Same guard as the native channels: reaching here with the statement would index by
-/// per-instance data. On this channel it is doubly unreachable — no caller above the oracle
-/// layer indexes at all — but the failure stays named rather than silent.
-fn concrete(word: &WrapperWord<B128, SymbolicInstanceGenerator>, method: &str) -> Word {
-	match word {
-		WrapperWord::Concrete(word) => *word,
-		WrapperWord::Symbolic(_) => panic!(
-			"{method} indexes by a word, so the word must be one the protocol fixes; a statement \
-			 word here would make the recorded circuit depend on the instance"
-		),
 	}
 }
 

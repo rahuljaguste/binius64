@@ -1,30 +1,30 @@
 hashsign circuit
 --
 Gates & Instructions
-├─ Number of gates: 413,082
-└─ Number of evaluation instructions: 413,730
+├─ Number of gates: 275,391
+└─ Number of evaluation instructions: 276,525
 
 Constraints
-├─ ZERO constraints: 116,975 used (89.2% of 2^17)
-│  [▓▓▓▓▓▓▓▓░░] spare: 14,097
-├─ AND constraints: 136,383 used (52.0% of 2^18)
-│  [▓▓▓▓▓░░░░░] spare: 125,761
+├─ ZERO constraints: 42,501 used (64.9% of 2^16)
+│  [▓▓▓▓▓▓░░░░] spare: 23,035
+├─ AND constraints: 61,743 used (94.2% of 2^16)
+│  [▓▓▓▓▓▓▓▓▓░] spare: 3,793
 ├─ IMUL constraints: 0 used (0.0% of 0)
 │  [░░░░░░░░░░] spare: 0
-├─ BMUL constraints: 2,664 used (65.0% of 2^12)
-│  [▓▓▓▓▓▓░░░░] spare: 1,432
-└─ Distinct value indices: 647,258
-   ├─ Distinct shifted value indices: 392,212
-   └─ Distinct unshifted value indices: 255,046
+├─ BMUL constraints: 44,694 used (68.2% of 2^16)
+│  [▓▓▓▓▓▓░░░░] spare: 20,842
+└─ Distinct value indices: 419,016
+   ├─ Distinct shifted value indices: 270,123
+   └─ Distinct unshifted value indices: 148,893
 
 Value Vector
-├─ Public Section: 184 (not committed)
-│  ├─ Constants: 158
-│  └─ Inout: 26
-├─ Private Section: 254,949
-│  ├─ Witness: 1,776
-│  └─ Internal: 253,173
-├─ Committed Trace: 254,949 used (97.3% of 2^18)
-│  [▓▓▓▓▓▓▓▓▓░] spare: 7,195
-└─ Scratch (uncommitted): 308,394 (peak live: 595)
+├─ Public Section: 81 (not committed)
+│  ├─ Constants: 64
+│  └─ Inout: 17
+├─ Private Section: 148,841
+│  ├─ Witness: 453
+│  └─ Internal: 148,388
+├─ Committed Trace: 148,841 used (56.8% of 2^18)
+│  [▓▓▓▓▓░░░░░] spare: 113,303
+└─ Scratch (uncommitted): 729 (peak live: 729)
 

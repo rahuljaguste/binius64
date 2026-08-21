@@ -128,13 +128,14 @@ fn record_leaf(fx: &Fixture, recorder: &AggregationRecorder, statement: &[Word])
 	)
 	.expect("the channel specs must straddle as this leaf's ZK verifier laid them out");
 	let inout = wrapped.observe_words(statement);
-	fx.zk
+	let claim = fx
+		.zk
 		.inner_iop_verifier()
 		.verify(&inout, &mut wrapped)
 		.expect("the symbolic run records rather than checks");
+	wrapped.check_claim_in_gates(claim);
 	drop(inout);
-	let mut channel = wrapped.finish().expect("recording cannot fail");
-	channel.discard_delegated_claims();
+	let _ = wrapped.finish().expect("recording cannot fail");
 }
 
 /// Replays one leaf against its OWN fixture, chaining the input cursor across leaves.
@@ -158,9 +159,21 @@ macro_rules! replay_leaf {
 		)
 		.unwrap();
 		let inout = wrapped.observe_words($leaf.witness.inout());
-		$fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
-		let mut filler_channel = wrapped.finish().unwrap();
-		filler_channel.take_delegated_claims();
+		let claim = $fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		// The native discharge, as `ZKVerifier::verify` performs it.
+		let public_value = |elem| {
+			wrapped
+				.public_value(elem)
+				.expect("a public claim and its inputs are public wires")
+		};
+		binius_verifier::protocols::shift::WiringEvalClaim {
+			inputs: claim.inputs.iter().map(public_value).collect(),
+			claimed: public_value(&claim.claimed),
+			eval_fn: claim.eval_fn,
+		}
+		.check_native()
+		.unwrap();
+		let filler_channel = wrapped.finish().unwrap();
 		let rest = filler_channel.into_remaining();
 		transcript.finalize().unwrap();
 		rest

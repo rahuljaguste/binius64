@@ -6,22 +6,19 @@ use std::{cmp::max, iter, ops::Index};
 use binius_compute::{Allocator, VecLike};
 use binius_core::{ShiftVariant, constraint_system::Shift, word::Word};
 use binius_field::{BinaryField, Field, PackedField, WideMul};
-use binius_math::{
-	BinarySubspace, FieldBuffer, FieldVec, multilinear::eq::eq_ind_partial_eval,
-	univariate::lagrange_evals,
-};
+use binius_math::{FieldBuffer, FieldVec, multilinear::eq::eq_ind_partial_eval};
 use binius_utils::{checked_arithmetics::log2_ceil_usize, rayon::prelude::*};
 use binius_verifier::protocols::shift::{
 	BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, LOG_SHIFT_VARIANT_COUNT, ZERO_ARITY,
 };
-use bytemuck::zeroed_vec;
 use tracing::instrument;
 
 use super::{
 	PreparedOperatorData,
 	claims::PreparedOperatorClaims,
 	key_collection::{DenseShiftEncoding, KeyCollection, KeySegment, Operation},
-	phase_1::PHASE_1_LOG_LEN,
+	phase_1::SHIFT_OPERATOR_LOG_LEN,
+	shift_ind::ShiftChallenge,
 };
 
 /// The width the half-word (`*32`) shift variants act over.
@@ -51,6 +48,15 @@ struct OuterSlotWeights<F: Field> {
 }
 
 impl<F: Field> OuterSlotWeights<F> {
+	/// The equality indicators of the outer slot's challenge point.
+	fn new(outer: &ShiftChallenge<F>) -> Self {
+		Self {
+			variant: eq_ind_partial_eval::<F>(&outer.variant),
+			amount: eq_ind_partial_eval::<F>(&outer.amount),
+		}
+	}
+
+
 	/// The weights that select the identity and reject every other outer shift.
 	///
 	/// This is the equality indicator at the all-zero point, where no challenges were drawn over
@@ -71,9 +77,13 @@ impl<F: Field> OuterSlotWeights<F> {
 	}
 }
 
-/// Fills one row of a shift operator table.
+/// Writes the row of a shift operator table that one `(variant, amount)` pair contributes.
 ///
-/// The row holds, for each bit position, the weight that one `(variant, amount)` pair moves there.
+/// The row holds, for each bit position, the weight that pair moves there:
+///
+/// ```text
+///     row[j] = sum_k psi(k) * shift-ind_variant(k, j, amount)
+/// ```
 ///
 /// This is the one place that says what a variant does to a weight vector:
 /// - Logical left and logical right move the weights and leave zeros behind.
@@ -81,7 +91,28 @@ impl<F: Field> OuterSlotWeights<F> {
 /// - Rotate wraps them around instead.
 /// - The half-word forms apply the same rule to each 32-bit half, reading only the low 5 bits of
 ///   the amount.
-fn fill_operator_row<F: Field>(variant: ShiftVariant, amount: usize, row: &mut [F], psi: &[F]) {
+///
+/// # Arguments
+///
+/// The amount is an index over the reduction's amount axis rather than a validated
+/// [`Shift`] amount: that axis spans `Word::BITS` for every
+/// variant, and a half-word variant reads it modulo its own 32-bit width.
+///
+/// Every cell of `row` is written, so the caller need not zero it first. A caller reading one
+/// slice at a time can therefore carry a single scratch row across every pair it visits.
+///
+/// # Panics
+///
+/// Panics unless the row and the weights each hold one entry per bit position of a word.
+pub fn shift_operator_row<F: Field>(
+	variant: ShiftVariant,
+	amount: usize,
+	row: &mut [F],
+	psi: &[F],
+) {
+	assert_eq!(row.len(), Word::BITS, "the row is indexed by bit position");
+	assert_eq!(psi.len(), Word::BITS, "the weights are indexed by bit position");
+
 	// A half-word variant repeats the full-width rule over each half, so both share one closure.
 	let halves = |row: &mut [F], rule: fn(usize, &mut [F], &[F])| {
 		let amount = amount % HALF_WORD_BITS;
@@ -95,9 +126,12 @@ fn fill_operator_row<F: Field>(variant: ShiftVariant, amount: usize, row: &mut [
 	fn sll<F: Field>(amount: usize, row: &mut [F], psi: &[F]) {
 		let width = row.len();
 		row[..width - amount].copy_from_slice(&psi[amount..]);
+		// The positions the weights vacate take no weight at all.
+		row[width - amount..].fill(F::ZERO);
 	}
 	fn srl<F: Field>(amount: usize, row: &mut [F], psi: &[F]) {
 		let width = row.len();
+		row[..amount].fill(F::ZERO);
 		row[amount..].copy_from_slice(&psi[..width - amount]);
 	}
 	fn sar<F: Field>(amount: usize, row: &mut [F], psi: &[F]) {
@@ -144,7 +178,7 @@ fn fill_operator_row<F: Field>(variant: ShiftVariant, amount: usize, row: &mut [
 ///
 /// # Returns
 ///
-/// One multilinear over [`PHASE_1_LOG_LEN`] variables, indexed from the low variables up:
+/// One multilinear over [`SHIFT_OPERATOR_LOG_LEN`] variables, indexed from the low variables up:
 ///
 /// ```text
 ///     low     Word::LOG_BITS             the bit position
@@ -156,6 +190,7 @@ fn fill_operator_row<F: Field>(variant: ShiftVariant, amount: usize, row: &mut [
 ///
 /// Every entry is one copy or one accumulation.
 /// So the whole table costs `O(2^15)` field operations, and a single slice `O(2^6)`.
+/// A caller needing one slice rather than the whole table calls [`shift_operator_row`] itself.
 ///
 /// # Panics
 ///
@@ -169,53 +204,194 @@ where
 	F: BinaryField,
 {
 	assert_eq!(psi.len(), Word::BITS, "the weights are indexed by bit position");
+	assert_eq!(
+		Word::BITS % P::WIDTH,
+		0,
+		"a row of Word::BITS weights must be packed-element aligned"
+	);
 
-	// One row of `Word::BITS` weights per `(variant, amount)`, variant most significant.
-	let mut data = zeroed_vec::<F>(1 << PHASE_1_LOG_LEN);
-	for (variant, block) in
-		iter::zip(ShiftVariant::ALL, data.chunks_exact_mut(Word::BITS * Word::BITS))
-	{
-		for (amount, row) in block.chunks_exact_mut(Word::BITS).enumerate() {
-			fill_operator_row(variant, amount, row, psi);
+	// One row of `Word::BITS` weights per `(variant, amount)`, variant most significant, packed
+	// `P::WIDTH` scalars at a time straight into the destination buffer. The scratch row is
+	// reused across every pair rather than collected into a second full-size buffer.
+	let row_packed_len = Word::BITS / P::WIDTH;
+	let packed_len = 1 << SHIFT_OPERATOR_LOG_LEN.saturating_sub(P::LOG_WIDTH);
+	let mut values = alloc.alloc::<P>(packed_len);
+	let mut row = [F::ZERO; Word::BITS];
+	for (variant, block) in iter::zip(
+		ShiftVariant::ALL,
+		values
+			.spare_capacity_mut()
+			.chunks_exact_mut(Word::BITS * row_packed_len),
+	) {
+		for (amount, packed_row) in block.chunks_exact_mut(row_packed_len).enumerate() {
+			shift_operator_row(variant, amount, &mut row, psi);
+			for (slot, chunk) in iter::zip(packed_row, row.chunks_exact(P::WIDTH)) {
+				slot.write(P::from_scalars(chunk.iter().copied()));
+			}
 		}
 	}
+	// Safety: the loop above wrote every one of the `packed_len` slots.
+	unsafe { values.set_len(packed_len) };
 
-	FieldBuffer::from_values_in(alloc, &data)
+	FieldBuffer::new(SHIFT_OPERATOR_LOG_LEN, values)
 }
 
-/// Constructs the "h" multilinear for shift operations at a univariate challenge point.
+/// Constructs the "monster multilinear" that combines all shift operations into a single
+/// multilinear.
 ///
-/// See the paper for the definition of the h polynomials.
-/// There is one per shift variant, and this returns all of them as a single multilinear.
-/// The layout is the one [`shift_operator_table`] documents.
+/// This function builds a comprehensive multilinear polynomial that encapsulates the AND, IMUL and
+/// BMUL constraints with their associated shift operations. For each witness word, it computes the
+/// contribution from all constraints involving that word, weighted by the h evaluation and lambda
+/// powers.
 ///
-/// The weights are the Lagrange evaluations at the univariate challenge.
-/// Those are the oblong weights the reduction's first factor carries.
+/// # Construction Process
 ///
-/// # Usage in Protocol
+/// 1. **Compute lambda powers**: Powers λ^(i+1) for each operand index in both operations
+/// 2. **Build scalar matrix**: Create scalars combining lambda powers, the h evaluation, and the
+///    `r_s` and `r_v` tensors
+/// 3. **Process keys in parallel**: For each word, accumulate contributions from all its
+///    constraints
 ///
-/// Phase 1 runs one sumcheck over this multilinear and its "g" counterpart.
-/// So the variant axis is folded by the sumcheck rather than summed across separate provers.
-#[instrument(skip_all, name = "build_h")]
-pub fn build_h<F, P: PackedField<Scalar = F>, A: Allocator>(
+/// # Formula
+///
+/// For each word w, computes:
+/// ```text
+/// ∑_{key ∈ keys[w]} key.accumulate(constraint_indices, tensor, scalars[key.dense_shift_idx])
+/// ```
+/// where `scalars[key.dense_shift_idx]` is the contiguous per-operand chunk encoding
+/// `λ^(operand_idx+1) × h_eval × r_v_tensor[shift_variant] × r_s_tensor[shift_amount]` for operand
+/// index `operand_idx`, and `(shift_variant, shift_amount)` the pair the key's segment decodes its
+/// dense shift index to. The h evaluation comes from
+/// [`ShiftIndSumcheck`](super::ShiftIndSumcheck), which proves it.
+///
+/// # Usage
+///
+/// Used in phase 2 of the shift protocol. The two returned buffers are the segments of the
+/// witness's monster multilinear: the public piece over `log_public_words` variables and the
+/// hidden piece over `log_witness_words` variables (the hidden words at the base, zeros above).
+/// The sparse first sumcheck round consumes them without materializing the combined buffer.
+#[instrument(skip_all, name = "build_monster_segments")]
+#[allow(clippy::too_many_arguments)]
+pub fn build_monster_segments<F, P: PackedField<Scalar = F>, A: Allocator>(
 	alloc: &A,
-	domain_subspace: &BinarySubspace<F>,
-	r_zhat_prime: F,
-) -> FieldVec<P, A>
+	key_collection: &KeyCollection,
+	prepared: &PreparedOperatorClaims<F>,
+	h_eval: F,
+	inner: &ShiftChallenge<F>,
+	outer: &ShiftChallenge<F>,
+) -> (FieldVec<P, A>, FieldVec<P, A>)
 where
 	F: BinaryField,
 {
-	let l_tilde = lagrange_evals(domain_subspace, r_zhat_prime);
-	shift_operator_table(alloc, l_tilde.as_ref())
+	let r_v_tensor = eq_ind_partial_eval::<F>(&inner.variant);
+	let r_s_tensor = eq_ind_partial_eval::<F>(&inner.amount);
+
+	// Invariant: a key's sequence weight factorizes across its two slots.
+	//
+	//     eq(r_v1, v_1) * eq(r_s1, s_1)  *  eq(r_v2, v_2) * eq(r_s2, s_2)
+	//     \______ inner slot _________/     \______ outer slot ________/
+	//
+	// So one table per slot suffices, at `2 * SHIFT_COUNT` entries instead of `SHIFT_COUNT^2`.
+	let outer_weights = OuterSlotWeights::<F>::new(outer);
+
+	// The scalars of one operation, laid out with the operand index innermost so that the `arity`
+	// weights for one `key.dense_shift_idx` form a contiguous chunk that [`Key::accumulate_wide`]
+	// can index directly by operand index.
+	//
+	// A key's sequence selects itself through an equality indicator over both slots' axes.
+	// The h evaluation is one factor shared by every key of the operation.
+	let build_scalars = |arity: usize,
+	                     lambda_powers: &[F],
+	                     dense_shift_enc: &DenseShiftEncoding| {
+		let mut scalars = vec![F::ZERO; arity * dense_shift_enc.len()];
+		for (dense_shift_idx, [inner_shift, outer_shift]) in dense_shift_enc.iter().enumerate() {
+			let shift_scalar = h_eval
+				* r_v_tensor.as_ref()[inner_shift.variant as usize]
+				* r_s_tensor.as_ref()[inner_shift.amount as usize]
+				* outer_weights.weight(outer_shift);
+			for operand_idx in 0..arity {
+				scalars[dense_shift_idx * arity + operand_idx] =
+					lambda_powers[operand_idx] * shift_scalar;
+			}
+		}
+		scalars
+	};
+
+	// Each segment has its own dense shift encoding, so it has its own scalar tables.
+	let build_scalar_tables = |dense_shift_enc: &DenseShiftEncoding| ScalarTables {
+		zero: build_scalars(ZERO_ARITY, &prepared.zero.lambda_powers, dense_shift_enc),
+		bitand: build_scalars(BITAND_ARITY, &prepared.bitand.lambda_powers, dense_shift_enc),
+		intmul: build_scalars(INTMUL_ARITY, &prepared.intmul.lambda_powers, dense_shift_enc),
+		binmul: build_scalars(BINMUL_ARITY, &prepared.binmul.lambda_powers, dense_shift_enc),
+	};
+
+	// The scalar for one word of a segment: the accumulated contribution of all its keys. The
+	// per-key wide accumulations are summed unreduced and reduced once at the end.
+	let word_scalar = |segment: &KeySegment, tables: &ScalarTables<F>, index: usize| {
+		let wide = segment
+			.word_keys(index)
+			.iter()
+			.map(|key| {
+				// The scalar table is per operation, and its stride is that operation's arity.
+				let (scalars, arity) = match key.operation {
+					Operation::Zero => (&tables.zero, ZERO_ARITY),
+					Operation::BitwiseAnd => (&tables.bitand, BITAND_ARITY),
+					Operation::IntegerMul => (&tables.intmul, INTMUL_ARITY),
+					Operation::BinMul => (&tables.binmul, BINMUL_ARITY),
+				};
+				let base = key.dense_shift_idx as usize * arity;
+				key.accumulate_wide(
+					&segment.constraint_indices,
+					prepared[key.operation].r_x_prime_tensor.as_ref(),
+					&scalars[base..base + arity],
+				)
+			})
+			.sum::<<F as WideMul>::Output>();
+		F::reduce(wide)
+	};
+
+	// Each segment sits at the base of its buffer: the public piece fills its power-of-two
+	// length exactly, the hidden piece is zero-padded up to the hidden segment length.
+	let build_segment = |segment: &KeySegment, log_len: usize| {
+		let tables = build_scalar_tables(&segment.dense_shift_enc);
+		let capacity = 1 << log_len.saturating_sub(P::LOG_WIDTH);
+		let n_words = segment.n_words();
+		// Full packed elements: each maps exactly `P::WIDTH` words, so `from_scalars` sees a
+		// statically-sized iterator. The trailing partial element is filled separately below.
+		let n_full = n_words / P::WIDTH;
+		// Allocate the backing buffer up front from the allocator, then fill the `n_full` aligned
+		// packed elements in parallel through its spare capacity — the single allocation happens
+		// before the parallel region, which only writes.
+		let mut values = alloc.alloc::<P>(capacity);
+		values.spare_capacity_mut()[..n_full]
+			.par_iter_mut()
+			.enumerate()
+			.for_each(|(chunk_index, slot)| {
+				let start = chunk_index * P::WIDTH;
+				slot.write(P::from_scalars(
+					(0..P::WIDTH).map(|i| word_scalar(segment, &tables, start + i)),
+				));
+			});
+		// Safety: the parallel loop above initialized every one of the `n_full` slots.
+		unsafe { values.set_len(n_full) };
+		if !n_words.is_multiple_of(P::WIDTH) {
+			let start = n_full * P::WIDTH;
+			values.push(P::from_scalars(
+				(start..n_words).map(|word_index| word_scalar(segment, &tables, word_index)),
+			));
+		}
+		values.resize(capacity, P::default());
+		FieldBuffer::new(log_len, values)
+	};
+
+	// The segment word count need not be a power of two; the monster spans the rounded-up count.
+	let log_public_words = log2_ceil_usize(key_collection.public.n_words());
+	let public_monster = build_segment(&key_collection.public, log_public_words);
+	let hidden_monster = build_segment(&key_collection.hidden, key_collection.log_witness_words());
+
+	(public_monster, hidden_monster)
 }
 
-/// One operation's weights for materialising the monster multilinear.
-///
-/// The shift reduction derives both fields from its own claims: the tensor is the expansion of the
-/// operation's constraint point `r_x'`, and the operand scalars are the batching coefficient's
-/// powers `λ^(k+1)`. Neither derivation is assumed here — a term of operand slot `k` in constraint
-/// `c` is simply weighted by `operand_scalars[k] * r_x_prime_tensor[c]` — which is what lets an
-/// independent protocol (a delegated-claim batching argument, say) supply weights of its own.
 pub struct MonsterOperatorWeights<'a, F> {
 	/// The equality-indicator expansion of the operation's constraint point, one weight per padded
 	/// constraint index.
@@ -319,7 +495,7 @@ impl<P: PackedField, A: Allocator> MonsterMultilinear<P, A> {
 	/// # Panics
 	///
 	/// Panics unless each operation's `operand_scalars` holds exactly its arity of weights.
-	#[instrument(skip_all, name = "build_monster_segments")]
+	#[instrument(skip_all, name = "build_monster_multilinear")]
 	pub fn build<F>(
 		alloc: &A,
 		key_collection: &KeyCollection,
@@ -495,33 +671,6 @@ impl<P: PackedField, A: Allocator> MonsterMultilinear<P, A> {
 	}
 }
 
-/// Constructs the "monster multilinear" segments for the shift reduction's phase 2.
-///
-/// This is [`MonsterMultilinear::build`] with the weights the shift reduction derives from its
-/// prepared claims — the `r_x'` tensors and the batching coefficients' powers — and the scale set
-/// to the h evaluation that [`ShiftIndSumcheck`](super::ShiftIndSumcheck) proves.
-pub fn build_monster_segments<F, P: PackedField<Scalar = F>, A: Allocator>(
-	alloc: &A,
-	key_collection: &KeyCollection,
-	prepared: &PreparedOperatorClaims<F>,
-	h_eval: F,
-	r_s: &[F],
-	r_v: &[F],
-) -> (FieldVec<P, A>, FieldVec<P, A>)
-where
-	F: BinaryField,
-{
-	MonsterMultilinear::build(
-		alloc,
-		key_collection,
-		&MonsterWeights::from(prepared),
-		h_eval,
-		r_s,
-		r_v,
-	)
-	.into_segments()
-}
-
 #[cfg(test)]
 mod tests {
 	use binius_compute::GlobalAllocator;
@@ -533,17 +682,15 @@ mod tests {
 		AESTowerField8b, BinaryField128bGhash, PackedBinaryGhash2x128b, Random, util::powers,
 	};
 	use binius_math::{
-		inner_product::inner_product_buffers, multilinear::eq::eq_ind_partial_eval,
-		test_utils::random_scalars,
+		BinarySubspace, inner_product::inner_product_buffers, multilinear::eq::eq_ind_partial_eval,
+		test_utils::random_scalars, univariate::lagrange_evals,
 	};
-	use binius_verifier::protocols::shift::{
-		LOG_SHIFT_VARIANT_COUNT, MonsterEvalLayout, evaluate_monster,
-	};
+	use binius_verifier::protocols::shift::{MonsterEvalLayout, evaluate_monster};
 	use proptest::prelude::*;
 	use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 	use super::{
-		super::{ShiftIndSumcheck, build_key_collection},
+		super::{ShiftChallenge, ShiftChallengePoint, ShiftIndSumcheck, build_key_collection},
 		*,
 	};
 
@@ -568,22 +715,21 @@ mod tests {
 			let r_j = random_scalars::<F>(&mut rng, Word::LOG_BITS);
 			let r_s = random_scalars::<F>(&mut rng, Word::LOG_BITS);
 			let r_v = random_scalars::<F>(&mut rng, LOG_SHIFT_VARIANT_COUNT);
+			let shift = ShiftChallenge::new(r_s.clone(), r_v.clone());
 
 			// Method 1: the claim phase 3 starts from, with the carried constant set to one.
 			let subspace = BinarySubspace::<AESTowerField8b>::with_dim(Word::LOG_BITS).isomorphic();
+			let l_tilde = lagrange_evals(&subspace, r_zhat_prime);
 			let claimed = ShiftIndSumcheck::<P, _>::new(
 				&GlobalAllocator,
-				&subspace,
-				r_zhat_prime,
-				&r_j,
-				&r_s,
-				&r_v,
+				l_tilde.as_ref(),
+				&ShiftChallengePoint::new(&r_j, &shift),
 				F::ONE,
 			)
 			.beta();
 
 			// Method 2: evaluate the built multilinear at the whole point.
-			let h = build_h(&GlobalAllocator, &subspace, r_zhat_prime);
+			let h = shift_operator_table::<F, P, _>(&GlobalAllocator, l_tilde.as_ref());
 			let evaluation_point = [r_j, r_s, r_v].concat();
 			let tensor = eq_ind_partial_eval::<P>(&evaluation_point);
 			let direct = inner_product_buffers(&h, &tensor);
@@ -606,7 +752,7 @@ mod tests {
 
 	/// The operator table computed straight from the indicator definition, one entry at a time.
 	fn reference_table<F: Field>(psi: &[F]) -> Vec<F> {
-		let mut table = vec![F::ZERO; 1 << PHASE_1_LOG_LEN];
+		let mut table = vec![F::ZERO; 1 << SHIFT_OPERATOR_LOG_LEN];
 		for (variant_idx, variant) in ShiftVariant::ALL.into_iter().enumerate() {
 			for amount in 0..Word::BITS {
 				for j in 0..Word::BITS {
@@ -672,6 +818,35 @@ mod tests {
 				.collect::<Vec<F>>();
 
 			prop_assert_eq!(lhs.as_ref(), rhs.as_slice());
+		}
+	}
+
+	// Invariant: the row builder writes exactly the slice the table holds for that pair.
+	//
+	// The reduction's outer phase reads one slice at a time rather than building the table, so the
+	// two paths have to agree entry for entry.
+	//
+	// The scratch row is carried across every pair and starts out non-zero, which is what pins the
+	// full-write contract: a builder that left cells alone would leak the previous pair's weights.
+	#[test]
+	fn shift_operator_row_matches_its_slice_of_the_table() {
+		type F = BinaryField128bGhash;
+
+		let mut rng = StdRng::seed_from_u64(0);
+		let psi = random_scalars::<F>(&mut rng, Word::BITS);
+
+		let table = shift_operator_table::<F, F, _>(&GlobalAllocator, &psi);
+		let mut row = vec![F::ONE; Word::BITS];
+		for (variant_idx, variant) in ShiftVariant::ALL.into_iter().enumerate() {
+			for amount in 0..Word::BITS {
+				shift_operator_row(variant, amount, &mut row, &psi);
+				let offset = (variant_idx * Word::BITS + amount) * Word::BITS;
+				assert_eq!(
+					row.as_slice(),
+					&table.as_ref()[offset..offset + Word::BITS],
+					"{variant:?} at amount {amount}"
+				);
+			}
 		}
 	}
 
@@ -812,7 +987,11 @@ mod tests {
 				let w_tensor = eq_ind_partial_eval::<P>(&w_point);
 				let got = inner_product_buffers(&combined, &w_tensor);
 
-				// The verifier's function of the flat published point.
+				// The verifier's function of the flat published point. The decoupled build weighs
+				// the outer slot at the identity, which is the eq weight the all-zero outer runs
+				// give — the batched terminal's convention for a dischargeable system.
+				let zero_outer_s = vec![F::ZERO; layout.r_s_len];
+				let zero_outer_v = vec![F::ZERO; layout.r_v_len];
 				let point = [
 					&lambdas[..],
 					&r_x_primes[0],
@@ -821,6 +1000,8 @@ mod tests {
 					&r_x_primes[3],
 					&r_s,
 					&r_v,
+					&zero_outer_s,
+					&zero_outer_v,
 					&r_y,
 					&[r_segment],
 				]

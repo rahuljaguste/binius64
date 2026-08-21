@@ -37,9 +37,8 @@
 //!    sample buffer.
 //! 2. **Buffer refill** — the hasher is finalized *and reset*, its digest fed back into the fresh
 //!    hasher and also served as the next 32 sampled bytes.
-//! 3. **Sample to observe** — the sampler's cursor is appended, little-endian in eight bytes. That
-//!    is how far into the *current* 32-byte buffer sampling reached, always in `[0, 32]`, not a
-//!    running total: a refill resets it and an observe-to-sample turn sets it to 32.
+//! 3. **Sample to observe** — the count of sampled bytes consumed so far is appended, little-endian
+//!    in eight bytes.
 //! 4. **Observe to sample** — the buffer is retired, so the next byte read forces a refill.
 //!
 //! An *epoch* is the span between two resets.
@@ -141,15 +140,14 @@ enum Channel {
 /// Every sampled wire then carries the value the native challenger would have produced.
 ///
 /// Each call emits its gates immediately rather than deferring them.
-/// That is why a builder is held for this object's whole life.
+///
+/// The builder is held by value rather than borrowed.
+/// A `CircuitBuilder` is a handle, so a clone emits into the same circuit.
+/// That lets a channel own both the builder and a challenger over it.
 ///
 /// See the [module docs](self) for the byte-packing conventions and the constraint cost.
 pub struct Sha256Challenger {
 	/// Where this gadget's gates are emitted.
-	///
-	/// Owned rather than borrowed: a [`CircuitBuilder`] is a handle over shared state, so a clone
-	/// emits into the same circuit. Owning one lets the channel hold a challenger alongside the
-	/// `Rc<Shared>` it draws the builder from, which a borrow would make self-referential.
 	builder: CircuitBuilder,
 	/// Midstate over the blocks of the current epoch already compressed.
 	state: State,
@@ -590,6 +588,9 @@ mod tests {
 			})
 			.collect();
 
+		// The gadget holds its own clone of the builder.
+		// It must be dropped before building can reclaim sole ownership of the shared state.
+		drop(gadget);
 		let circuit = builder.build();
 		let cs = circuit.constraint_system();
 		let mut w = circuit.new_witness_filler();
@@ -735,6 +736,9 @@ mod tests {
 		builder.assert_eq("low", low, builder.add_inout());
 		builder.assert_eq("high", high, builder.add_inout());
 
+		// The gadget holds its own clone of the builder.
+		// It must be dropped before building can reclaim sole ownership of the shared state.
+		drop(gadget);
 		CircuitStat::collect(&builder.build())
 	}
 

@@ -2,13 +2,14 @@
 
 //! Recording and replaying a level's own batched discharge of its collected claims.
 //!
-//! A level that verifies k proofs under [`PublicValuePolicy::Collect`] holds k monster claims on
-//! internal wires. Running `binius_verifier::delegated_batch::verify_batched_discharge` over the
-//! same circuit — through [`AggregationRecorder::discharge_channel`] — constrains those k free
-//! value wires through the batched sumcheck, and leaves exactly one value unconstrained: the
-//! terminal's combined basis evaluation, published as the level's own collapsed claim. The
-//! statement then carries the k child statements and that one claim, instead of one claim per
-//! child; `discharge_collapsed` checks it one level up.
+//! A level that verifies k proofs under [`PublicValuePolicy::Collect`] holds k wiring claims —
+//! each run's returned `WiringEvalClaim`, kept as [`DelegatedClaimWires`] — on internal wires.
+//! Running `binius_verifier::delegated_batch::verify_batched_discharge` over the same circuit —
+//! through [`AggregationRecorder::discharge_channel`] — constrains those k claim wires through
+//! the batched sumcheck, and leaves exactly one value untied: the terminal's combined basis
+//! evaluation, which comes back as a `CollapsedEvalClaim` and is published here as the level's
+//! own collapsed claim. The statement then carries the k child statements and that one claim,
+//! instead of one claim per child; `discharge_collapsed` checks it one level up.
 //!
 //! Three runs must absorb the same claims before the batching challenge is drawn, or a witness
 //! could pick claim values after seeing it:
@@ -21,6 +22,7 @@
 //!
 //! [`PublicValuePolicy::Collect`]: crate::PublicValuePolicy::Collect
 //! [`AggregationRecorder::discharge_channel`]: crate::AggregationRecorder::discharge_channel
+//! [`DelegatedClaimWires`]: crate::DelegatedClaimWires
 
 use std::borrow::BorrowMut;
 
@@ -91,14 +93,18 @@ pub fn record_batched_discharge(
 			elems
 		}),
 	)?;
-	verify_batched_discharge(constraint_system, inout, &parsed, channel)
+	let collapsed = verify_batched_discharge(constraint_system, inout, &parsed, channel)?;
+	// The terminal comes back as this level's own claim; publishing it is what turns k child
+	// claims into one, so the statement carries the k child statements and this single pair.
+	channel.publish_claim(&collapsed.inputs, &collapsed.claimed);
+	Ok(())
 }
 
 /// Replays a batched discharge over the transcript its native prover produced, filling the wires
 /// the recording allocated.
 ///
-/// `claims` are the concrete values the per-proof replays collected
-/// ([`WitnessFillerChannel::take_delegated_claims`]); the transcript must hold a proof from
+/// `claims` are the concrete values of the per-proof replays' returned claims, as
+/// `(point, value)` pairs in run order; the transcript must hold a proof from
 /// `binius_prover::delegated_batch::prove_batched_discharge` over the same claims, bound with
 /// [`claim_elems_flat`]. Returns the channel for the caller to drain
 /// ([`WitnessFillerChannel::into_remaining`]).
@@ -123,7 +129,9 @@ where
 			elems
 		}),
 	)?;
-	verify_batched_discharge(constraint_system, inout, &parsed, &mut channel)?;
+	let collapsed = verify_batched_discharge(constraint_system, inout, &parsed, &mut channel)?;
+	// Fill the inout wires the recording published for the collapsed claim.
+	channel.fill_published_claim(&collapsed.inputs, collapsed.claimed);
 	Ok(channel)
 }
 
@@ -143,7 +151,9 @@ pub fn record_batched_basis_discharge(
 	claims: &[BasisClaim<crate::SymbolicElem>],
 ) -> Result<(), BatchError> {
 	channel.absorb_claim_elems(bound);
-	verify_batched_basis_discharge(groups, claims, channel)
+	let collapsed = verify_batched_basis_discharge(groups, claims, channel)?;
+	channel.publish_claim(&collapsed.inputs, &collapsed.claimed);
+	Ok(())
 }
 
 /// Replays a batched discharge across groups over the transcript its native prover produced.
@@ -163,6 +173,7 @@ where
 	H: HashSuite,
 {
 	channel.absorb_claim_elems(bound);
-	verify_batched_basis_discharge(groups, claims, &mut channel)?;
+	let collapsed = verify_batched_basis_discharge(groups, claims, &mut channel)?;
+	channel.fill_published_claim(&collapsed.inputs, collapsed.claimed);
 	Ok(channel)
 }

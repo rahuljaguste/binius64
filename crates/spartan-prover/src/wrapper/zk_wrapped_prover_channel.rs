@@ -227,7 +227,7 @@ where
 		)?;
 		// Both the inner and outer proofs queued their oracle relations onto `inner_channel`; run
 		// the single combined opening over all committed oracles now.
-		inner_channel.finish(alloc);
+		inner_channel.finish();
 		Ok(())
 	}
 }
@@ -249,6 +249,14 @@ where
 		let encrypted = elem + key;
 		self.inner_channel.send_one(encrypted);
 		self.interaction.push(encrypted);
+	}
+
+	fn send_public_claim(&mut self, elem: F) {
+		// A claim is a function of public values, so it is sent in the clear and consumes no OTP
+		// key. `interaction` records the plaintext, which is what the outer witness's inout wire
+		// holds and what the replay hands the inner verifier.
+		self.inner_channel.send_one(elem);
+		self.interaction.push(elem);
 	}
 
 	fn observe_one(&mut self, val: F) {

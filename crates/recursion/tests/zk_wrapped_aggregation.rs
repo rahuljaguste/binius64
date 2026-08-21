@@ -8,41 +8,44 @@
 //! recorded input list, each starting where the last stopped, exactly as the plain path chains
 //! them.
 //!
-//! Two policies are exercised for the *outer-level* `compute_public_value` (the public wiring
-//! evaluation, the one that reaches the [`Binius64BuilderChannel`] underneath):
+//! The policies concern the INNER wiring claim — the `WiringEvalClaim` each leaf's recorded
+//! verify hands back, about the leaf's inner constraint system:
 //!
-//! - `Constrain`: the wiring evaluation is recorded in gates over each leaf's assembled public
-//!   vector, so the aggregate is sound on its own. This is the baseline that isolates "does
-//!   aggregation work" from "does delegation work".
-//! - `Delegate`: each leaf publishes its wiring evaluation as a claim — the point on pinned inout
-//!   copies, the value on inout wires — and the aggregate is sound only once every claim is
-//!   discharged. The discharge check itself (`eval(point) == value`) runs natively in the test;
-//!   see the test's own comments for what the production discharge machinery can and cannot do
-//!   with these claims.
+//! - `Constrain`: the claim is discharged in recorded gates (`check_claim_in_gates`), so the
+//!   aggregate is sound on its own. This is the baseline that isolates "does aggregation work"
+//!   from "does delegation work".
+//! - `Delegate`: each leaf publishes its claim — the point on pinned inout copies, the value on
+//!   a pinned inout pair — and the aggregate is sound only once every claim is discharged. The
+//!   claims are `MonsterEvalLayout`-shaped about the inner system, so `evaluate_monster` (and
+//!   the production dischargers built on it) consume them directly.
+//! - `Collect`: each leaf's claim stays on internal wires for the level's own batched discharge,
+//!   which the last test runs end to end.
 //!
-//! The inner-level `compute_public_value` (the inner monster) is evaluated in gates under both:
-//! the wrapped channel does not plumb a policy for it, deliberately, and the outer policy does
-//! not require one — the two paths are independent.
+//! The OUTER Spartan wiring evaluation, which used to ride a channel seam with its own policy,
+//! has no seam any more: the Spartan verifier evaluates it inline over channel elements, so on a
+//! recording it is always in gates. The old `Delegate`/`Collect` flavors of that evaluation —
+//! and the pin that its claims had no discharge vocabulary — retired with the seam.
 
 use binius_core::{constraint_system::ValueVec, word::Word};
-use binius_field::{BinaryField128bGhash as B128, Field, util::FieldFn};
+use binius_field::{BinaryField128bGhash as B128, Field};
 use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire, WitnessFiller};
 use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::zk_config::ZKProver;
 use binius_core::constraint_system::InoutSegment;
 use binius_prover::{delegated_batch::prove_batched_discharge, protocols::shift::build_key_collection};
+use binius_frontend::Wire as CircuitWire;
 use binius_recursion::{
-	AggregationRecorder, PublicValuePolicy, Recorded, WitnessFillerChannel,
+	AggregationRecorder, DelegatedClaimWires, PublicValuePolicy, Recorded, WitnessFillerChannel,
 	ZKWrappedBuilderChannel,
 	batch::{claim_elems_flat, record_batched_discharge, replay_batched_discharge},
 };
-use binius_spartan_verifier::{wiring::PublicWiringEvalFn, wrapper::ZKWrappedVerifierChannel};
+use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	config::StdChallenger,
 	delegated_batch::{DelegatedClaim, collapsed_claim_words, discharge_collapsed},
-	protocols::shift::MonsterEvalLayout,
+	protocols::shift::{MonsterEvalLayout, WiringEvalClaim, evaluate_monster},
 	zk_config::ZKVerifier,
 };
 use rand::{SeedableRng, rngs::StdRng};
@@ -122,72 +125,81 @@ fn prove_leaf(fx: &ZkFixture, word: Word, seed: u64) -> Leaf {
 	Leaf { witness, proof }
 }
 
-/// Records one leaf's whole ZK-wrapped verification onto a channel from the recorder.
-///
-/// Returns the leaf's delegated claims (empty under `Constrain`): the claim wires must be taken
-/// off the builder channel before it is dropped, and parsed to plain sizes before the recorder is
-/// built — the elements hold weak handles.
+/// What a leaf's recording did with its inner wiring claim, for the tests that need to reach it.
+struct LeafClaim {
+	/// The claim's point length, so tests size their expectations from the run itself.
+	point_len: usize,
+	/// Under `Delegate`: the published wires of the first point coordinate and of the value —
+	/// the exact wires a forgery control must move.
+	published: Option<[CircuitWire; 4]>,
+	/// Under `Collect`: the claim, as the batched discharge consumes it.
+	collected: Option<DelegatedClaimWires>,
+}
+
+/// Records one leaf's whole ZK-wrapped verification onto a channel from the recorder, handling
+/// the inner wiring claim per `policy`. Returns `None` under `Constrain` (nothing to hand over:
+/// the claim was discharged in gates).
 fn record_leaf(
 	zk: &ZKVerifier<Blake3HashSuite>,
 	recorder: &AggregationRecorder,
 	statement: &[Word],
-) -> Vec<(usize, [binius_frontend::Wire; 4])> {
-	record_leaf_with_inner_policy(zk, recorder, statement, PublicValuePolicy::Constrain).1
-}
-
-/// As [`record_leaf`], choosing the INNER monster's policy; returns the wrapped channel's own
-/// collected claims (inner monster, under `Collect`) alongside the builder channel's (outer
-/// wiring, under a collecting recorder). Collected claim wires are parsed to sizes and dropped —
-/// callers that record to measure discard them deliberately.
-fn record_leaf_with_inner_policy(
-	zk: &ZKVerifier<Blake3HashSuite>,
-	recorder: &AggregationRecorder,
-	statement: &[Word],
-	inner_policy: PublicValuePolicy,
-) -> (usize, Vec<(usize, [binius_frontend::Wire; 4])>) {
+	policy: PublicValuePolicy,
+) -> Option<LeafClaim> {
 	let channel = recorder.channel();
 	let basefold = zk.basefold_compiler().create_channel(channel);
-	let mut wrapped = match inner_policy {
-		PublicValuePolicy::Constrain => {
-			ZKWrappedBuilderChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
-		}
-		PublicValuePolicy::Collect => ZKWrappedBuilderChannel::with_collected_public_values(
-			basefold,
-			zk.outer_iop_verifier(),
-			zk.outer_layout_arc(),
-		),
-		PublicValuePolicy::Delegate => unimplemented!("no Delegate arm on the wrapped channel"),
-	}
-	.expect("the channel specs straddle exactly as the ZK verifier laid them out");
+	let mut wrapped =
+		ZKWrappedBuilderChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
+			.expect("the channel specs straddle exactly as the ZK verifier laid them out");
 	let inout = wrapped.observe_words(statement);
-	zk.inner_iop_verifier()
+	let claim = zk
+		.inner_iop_verifier()
 		.verify(&inout, &mut wrapped)
 		.expect("the symbolic run records rather than checks, so it cannot fail");
 	drop(inout);
-	let n_inner_claims = wrapped.take_delegated_claims().len();
-	let mut channel = wrapped
-		.finish()
-		.expect("recording the outer verification cannot fail either");
-	// Parse each claim down to its point length and the wires of its first point coordinate and
-	// its value — everything the tests need — so the symbolic elements drop before the build.
-	// `to_wires` takes a builder only to materialize constants; claim elements are always wires,
-	// so a throwaway builder suffices and touches nothing.
-	let throwaway = CircuitBuilder::new();
-	let outer_claims = channel
-		.take_delegated_claims()
-		.into_iter()
-		.map(|claim| {
-			let point_len = claim.inputs.len();
-			let (c0_lo, c0_hi) = claim.inputs[0].to_wires(&throwaway);
-			let (v_lo, v_hi) = claim.value.to_wires(&throwaway);
-			(point_len, [c0_lo, c0_hi, v_lo, v_hi])
-		})
-		.collect();
-	(n_inner_claims, outer_claims)
+	match policy {
+		PublicValuePolicy::Constrain => {
+			wrapped.check_claim_in_gates(claim);
+			let _ = wrapped
+				.finish()
+				.expect("recording the outer verification cannot fail either");
+			None
+		}
+		PublicValuePolicy::Delegate => {
+			// Lower the claim onto the recording's own wires while the wrapper is alive, publish
+			// it once the builder channel is back.
+			let lowered = wrapped.claim_wires(&claim);
+			drop(claim);
+			let mut channel = wrapped
+				.finish()
+				.expect("recording the outer verification cannot fail either");
+			let published = channel.publish_claim(&lowered.inputs, &lowered.value);
+			let point_len = lowered.inputs.len();
+			let [c0_lo, c0_hi] = published[0];
+			let [v_lo, v_hi] = published[point_len];
+			Some(LeafClaim {
+				point_len,
+				published: Some([c0_lo, c0_hi, v_lo, v_hi]),
+				collected: None,
+			})
+		}
+		PublicValuePolicy::Collect => {
+			let lowered = wrapped.claim_wires(&claim);
+			drop(claim);
+			let _ = wrapped
+				.finish()
+				.expect("recording the outer verification cannot fail either");
+			Some(LeafClaim {
+				point_len: lowered.inputs.len(),
+				published: None,
+				collected: Some(lowered),
+			})
+		}
+	}
 }
 
-/// Replays every leaf in recording order, chaining the input cursor, and hands back the claims
-/// each leaf's replay produced (empty under `Constrain`).
+/// Replays every leaf in recording order, chaining the input cursor, and hands back each leaf's
+/// concrete inner wiring claim as a `(point, value)` pair (empty under `Constrain`, where the
+/// replay discharges it natively instead, as `ZKVerifier::verify` does).
 fn replay_leaves(
 	fx: &ZkFixture,
 	leaves: &[Leaf],
@@ -200,29 +212,11 @@ fn replay_leaves(
 	for leaf in leaves {
 		let mut transcript =
 			VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
-		let filler_channel = match policy {
-			PublicValuePolicy::Constrain => {
-				WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
-					&mut transcript,
-					filler,
-					remaining,
-				)
-			}
-			PublicValuePolicy::Delegate => {
-				WitnessFillerChannel::with_delegated_public_values(
-					&mut transcript,
-					filler,
-					remaining,
-				)
-			}
-			PublicValuePolicy::Collect => {
-				WitnessFillerChannel::with_collected_public_values(
-					&mut transcript,
-					filler,
-					remaining,
-				)
-			}
-		};
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+			&mut transcript,
+			filler,
+			remaining,
+		);
 		let basefold = fx.zk.basefold_compiler().create_channel(filler_channel);
 		let mut wrapped = ZKWrappedVerifierChannel::new(
 			basefold,
@@ -231,9 +225,40 @@ fn replay_leaves(
 		)
 		.unwrap();
 		let inout = wrapped.observe_words(leaf.witness.inout());
-		fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		let claim = fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		// The claim's concrete form: every element is a public wire the replay holds a value for.
+		let public_value = |elem| {
+			wrapped
+				.public_value(elem)
+				.expect("a public claim and its inputs are public wires")
+		};
+		let concrete: (Vec<B128>, B128) = (
+			claim.inputs.iter().map(public_value).collect(),
+			public_value(&claim.claimed),
+		);
+		match policy {
+			PublicValuePolicy::Constrain => {
+				// Discharged in gates by the recording; the native replay checks it too, exactly
+				// as `ZKVerifier::verify` does.
+				WiringEvalClaim {
+					inputs: concrete.0.clone(),
+					claimed: concrete.1,
+					eval_fn: claim.eval_fn,
+				}
+				.check_native()
+				.unwrap();
+				claims.push(Vec::new());
+			}
+			PublicValuePolicy::Delegate | PublicValuePolicy::Collect => {
+				claims.push(vec![concrete.clone()]);
+			}
+		}
 		let mut filler_channel = wrapped.finish().unwrap();
-		claims.push(filler_channel.take_delegated_claims());
+		if policy == PublicValuePolicy::Delegate {
+			// Fill the inout wires the recording published for this leaf's claim.
+			let (point, value) = claims.last().unwrap().last().unwrap();
+			filler_channel.fill_published_claim(point, *value);
+		}
 		remaining = filler_channel.into_remaining();
 		transcript.finalize().unwrap();
 	}
@@ -268,8 +293,9 @@ fn two_zk_leaves_aggregate_under_constrain() {
 
 	let recorder = AggregationRecorder::new();
 	for leaf in &leaves {
-		let claims = record_leaf(&fx.zk, &recorder, leaf.witness.inout());
-		assert!(claims.is_empty(), "Constrain must publish no claims");
+		let claims =
+			record_leaf(&fx.zk, &recorder, leaf.witness.inout(), PublicValuePolicy::Constrain);
+		assert!(claims.is_none(), "Constrain must publish no claims");
 	}
 	let recorded = recorder.build();
 
@@ -322,17 +348,14 @@ fn two_zk_leaves_aggregate_under_constrain() {
 		.expect_err("a corrupted wire in the second leaf must leave the aggregate unsatisfied");
 }
 
-/// Step 2: two ZK leaves under `Delegate` — each leaf publishes its outer wiring evaluation as a
-/// claim, and the aggregate is sound only relative to those claims being discharged.
+/// Step 2: two ZK leaves under `Delegate` — each leaf publishes its inner wiring claim, and the
+/// aggregate is sound only relative to those claims being discharged.
 ///
-/// What "discharged" means here: the check a discharger performs — evaluate the public wiring
-/// function at the published point and compare with the published value — is run NATIVELY IN THE
-/// TEST against the replay's concrete claims. The production discharge machinery
-/// (`binius_verifier::delegated_claim`) cannot consume these claims at all: it parses
-/// monster-shaped runs (a `MonsterEvalLayout` point, tens of coordinates) and evaluates the INNER
-/// system's monster, where this claim's function is the OUTER system's wiring evaluation and its
-/// point is the entire outer public vector plus the eq tensor. That incompatibility, and the
-/// point's size, are reported by the test's prints rather than papered over.
+/// What "discharged" means here: the check a discharger performs — evaluate the inner system's
+/// wiring multilinear at the published point and compare with the published value — is run
+/// natively in the test via `evaluate_monster`, the same function the production dischargers
+/// (`binius_verifier::delegated_claim`) are built on: a wrapped leaf's claim is
+/// `MonsterEvalLayout`-shaped about the inner system, exactly like a plain leaf's.
 #[test]
 fn two_zk_leaves_aggregate_under_delegate_and_the_claims_check_out() {
 	let fx = zk_fixture();
@@ -344,24 +367,26 @@ fn two_zk_leaves_aggregate_under_delegate_and_the_claims_check_out() {
 	let recorder = AggregationRecorder::with_delegated_public_values();
 	let mut record_claims = Vec::new();
 	for leaf in &leaves {
-		record_claims.push(record_leaf(&fx.zk, &recorder, leaf.witness.inout()));
+		record_claims.push(
+			record_leaf(&fx.zk, &recorder, leaf.witness.inout(), PublicValuePolicy::Delegate)
+				.expect("Delegate hands the published claim back"),
+		);
 	}
 	let recorded = recorder.build();
 
-	let outer_cs = fx.zk.outer_iop_verifier().constraint_system();
-	let public_len = 1usize << outer_cs.log_public();
-
-	// The claim's shape, reported: one claim per leaf, whose point is the whole outer public
-	// vector, then lambda, then the eq tensor over r_x.
-	assert_eq!(record_claims.iter().map(Vec::len).sum::<usize>(), 2, "one claim per leaf");
-	let point_len = record_claims[0][0].0;
+	// The claim's shape, reported: one claim per leaf, `MonsterEvalLayout`-shaped about the
+	// inner system.
+	assert_eq!(record_claims.len(), 2, "one claim per leaf");
+	let point_len = record_claims[0].point_len;
+	let inner_cs = fx.circuit.constraint_system();
+	assert_eq!(
+		point_len,
+		MonsterEvalLayout::for_constraint_system(inner_cs, InoutSegment::Public).point_len(),
+		"a wrapped leaf's claim is the inner system's wiring claim"
+	);
 	println!(
-		"delegated claim per leaf: point = {} elements (outer public {} + lambda 1 + r_x tensor \
-		 {}), published as {} inout wire pairs + 1 value pair",
-		point_len,
-		public_len,
-		point_len - public_len - 1,
-		point_len,
+		"delegated claim per leaf: point = {point_len} elements, published as {point_len} inout \
+		 wire pairs + 1 value pair",
 	);
 	let stat = CircuitStat::collect(&recorded.circuit);
 	println!(
@@ -394,13 +419,13 @@ fn two_zk_leaves_aggregate_under_delegate_and_the_claims_check_out() {
 	// The discharge check, natively: each claim's value is the wiring evaluation at its point.
 	// This is the exact check a production discharger owes; without it (or with the claims
 	// dropped) the aggregate proves nothing about either wiring evaluation.
-	let eval_fn = PublicWiringEvalFn::new(outer_cs.mul_constraints(), public_len);
 	let mut checked = 0;
 	for leaf_claims in &replay_claims {
 		for (point, value) in leaf_claims {
 			assert_eq!(point.len(), point_len);
 			assert_eq!(
-				eval_fn.call_native(point),
+				evaluate_monster::<B128>(inner_cs, InoutSegment::Public, point)
+					.expect("the point matches the inner layout"),
 				*value,
 				"a replayed claim must be the wiring evaluation at its published point"
 			);
@@ -416,10 +441,11 @@ fn two_zk_leaves_aggregate_under_delegate_and_the_claims_check_out() {
 	let mut filler = recorded.circuit.new_witness_filler();
 	let _ = replay_leaves(&fx, &leaves, &recorded, &mut filler, PublicValuePolicy::Delegate);
 
-	let (_, [c0_lo, _c0_hi, v_lo, v_hi]) = record_claims[0][0];
+	let [c0_lo, _c0_hi, v_lo, v_hi] = record_claims[0].published.expect("Delegate publishes");
 	let mut forged_point = replay_claims[0][0].0.clone();
 	forged_point[0] += B128::ONE;
-	let forged_value = eval_fn.call_native(&forged_point);
+	let forged_value = evaluate_monster::<B128>(inner_cs, InoutSegment::Public, &forged_point)
+		.expect("moving a coordinate keeps the point's length");
 	filler[c0_lo] = Word(filler[c0_lo].0 ^ 1);
 	let forged = u128::from(forged_value);
 	filler[v_lo] = Word::from_u64(forged as u64);
@@ -445,100 +471,6 @@ fn two_zk_leaves_aggregate_under_delegate_and_the_claims_check_out() {
 		.expect_err("a moved point copy alone must fail the pin, and nothing else catches it");
 }
 
-/// Step 2b: two ZK leaves under `Collect`, the policy the batched discharge is built for.
-///
-/// What this test establishes, and what it deliberately does not:
-///
-/// - The Collect plumbing works mechanically for wrapped leaves: each leaf's wiring-eval claim
-///   lands on internal wires, the replays produce the concrete claims, the aggregate is
-///   populated, and every claim's value is the wiring evaluation at its point (checked natively).
-/// - The existing batched discharge CANNOT consume these claims, and the test pins the rejection:
-///   `DelegatedClaim::parse` reads a claim against the INNER system's `MonsterEvalLayout` — a
-///   point of a few dozen challenge coordinates about a `binius_core` constraint system — where a
-///   wrapped leaf's claim is the OUTER Spartan system's wiring evaluation at a point holding the
-///   entire outer public vector plus the eq tensor. Neither the shape nor the constraint-system
-///   type fits, so `Collect` for wrapped leaves is measurement-only until a wiring-shaped
-///   discharge exists.
-/// - Because the claims are NOT discharged, this aggregate is unsound exactly as
-///   `PublicValuePolicy::Collect` documents, and populate succeeding here is a statement about
-///   mechanics and cost, not soundness. No corruption control is included on purpose: the claim
-///   value is transcript-chained through the outer relations, so a single-wire corruption fails
-///   populate for reasons that have nothing to do with the (absent) discharge, and passing such a
-///   test would dress the soundness hole up as covered.
-#[test]
-fn two_zk_leaves_under_collect_check_out_but_the_discharge_has_no_vocabulary_for_them() {
-	let fx = zk_fixture();
-	let leaves = [
-		prove_leaf(&fx, Word::from_u64(0x0102_0304_0506_0708), 41),
-		prove_leaf(&fx, Word::from_u64(0x9f9f_8e8e_7d7d_6c6c), 42),
-	];
-
-	let recorder = AggregationRecorder::with_collected_public_values();
-	let mut record_claims = Vec::new();
-	for leaf in &leaves {
-		record_claims.push(record_leaf(&fx.zk, &recorder, leaf.witness.inout()));
-	}
-	let recorded = recorder.build();
-
-	let stat = CircuitStat::collect(&recorded.circuit);
-	println!(
-		"aggregated 2 ZK leaves (Collect): {} gates, {} AND, {} BMUL, {} ZERO (sum {}), {} inputs",
-		stat.n_gates,
-		stat.n_and_constraints,
-		stat.n_bmul_constraints,
-		stat.n_zero_constraints,
-		stat.n_and_constraints + stat.n_bmul_constraints + stat.n_zero_constraints,
-		recorded.inputs.len(),
-	);
-
-	// Vacuity guards: one internal claim per leaf — a free value wire pair, no published copies.
-	assert_eq!(record_claims.iter().map(Vec::len).sum::<usize>(), 2, "one claim per leaf");
-	let point_len = record_claims[0][0].0;
-	assert_eq!(census(&recorded, "public_value"), 2 * 2, "one free value pair per leaf");
-	assert_eq!(census(&recorded, "public_value_input"), 0, "Collect publishes no point copies");
-	assert_eq!(census(&recorded, "spartan_hint"), 0);
-
-	// The blocker, pinned rather than narrated: the batched discharge parses claims against the
-	// inner system's monster layout, and a wrapped leaf's claim does not parse. (Absorbing the
-	// claims and calling `record_batched_discharge` would hit the same `MalformedClaim`, after
-	// first recording several million gates of claim hashing; the parse is the cheap fact.)
-	let layout =
-		MonsterEvalLayout::for_constraint_system(fx.circuit.constraint_system(), InoutSegment::Public);
-	let mut filler = recorded.circuit.new_witness_filler();
-	let replay_claims =
-		replay_leaves(&fx, &leaves, &recorded, &mut filler, PublicValuePolicy::Collect);
-	let (point, value) = &replay_claims[0][0];
-	assert_eq!(point.len(), point_len);
-	let flat: Vec<B128> = point.iter().copied().chain([*value]).collect();
-	assert!(
-		DelegatedClaim::parse(&layout, &flat).is_none(),
-		"a wrapped leaf's wiring-eval claim must not silently parse as a monster claim"
-	);
-
-	// The mechanics and the semantics that DO hold today: the aggregate is satisfied, and each
-	// collected claim is the wiring evaluation at its point — the check a wiring-shaped
-	// discharge would owe.
-	recorded
-		.circuit
-		.populate_wire_witness(&mut filler)
-		.expect("the aggregate is satisfied by both replays' witnesses");
-	let outer_cs = fx.zk.outer_iop_verifier().constraint_system();
-	let public_len = 1usize << outer_cs.log_public();
-	let eval_fn = PublicWiringEvalFn::new(outer_cs.mul_constraints(), public_len);
-	let mut checked = 0;
-	for leaf_claims in &replay_claims {
-		for (point, value) in leaf_claims {
-			assert_eq!(
-				eval_fn.call_native(point),
-				*value,
-				"a collected claim must be the wiring evaluation at its point"
-			);
-			checked += 1;
-		}
-	}
-	assert_eq!(checked, 2, "one checked claim per leaf");
-}
-
 /// The missing table cells: a SINGLE leaf recorded under `Delegate` and `Collect`.
 ///
 /// Recording needs no proof and no real statement — the builder channel ignores statement
@@ -554,16 +486,25 @@ fn single_leaf_policy_census() {
 	let statement = vec![Word::ZERO; N_INOUT];
 
 	type MakeRecorder = fn() -> AggregationRecorder;
-	let configs: [(&str, MakeRecorder); 2] = [
-		("Delegate", AggregationRecorder::with_delegated_public_values),
-		("Collect", AggregationRecorder::with_collected_public_values),
+	let configs: [(&str, MakeRecorder, PublicValuePolicy); 2] = [
+		(
+			"Delegate",
+			AggregationRecorder::with_delegated_public_values,
+			PublicValuePolicy::Delegate,
+		),
+		(
+			"Collect",
+			AggregationRecorder::with_collected_public_values,
+			PublicValuePolicy::Collect,
+		),
 	];
-	for (name, make) in configs {
+	for (name, make, policy) in configs {
 		let recorder = make();
-		let claims = record_leaf(&zk, &recorder, &statement);
+		let claim = record_leaf(&zk, &recorder, &statement, policy);
 		// Vacuity guard: the leaf really left its one claim; the wires are dropped on purpose —
 		// this records to measure, not to prove.
-		assert_eq!(claims.len(), 1, "{name}: one wiring-eval claim per leaf");
+		assert!(claim.is_some(), "{name}: one wiring claim per leaf");
+		drop(claim);
 		let recorded = recorder.build();
 		let stat = CircuitStat::collect(&recorded.circuit);
 		println!(
@@ -581,15 +522,13 @@ fn single_leaf_policy_census() {
 
 /// The pivot's deliverable: k = 2 ZK leaves with the INNER monster collected and discharged.
 ///
-/// Each leaf's wrapped recording runs with
-/// [`ZKWrappedBuilderChannel::with_collected_public_values`]: the inner monster evaluation — the
-/// one term linear in the inner circuit — lands on a free witness wire pair and leaves a
-/// `MonsterEvalLayout`-shaped claim about the INNER system, which the existing
-/// `record_batched_discharge` consumes unchanged. The outer-level policy stays `Constrain` (the
-/// wiring evaluation is not dischargeable; see question zero). The in-circuit batched sumcheck
-/// ties both free wires to the terminal's one collapsed claim, published on the aggregate's
-/// statement and discharged natively here — plus tampered-claim rejections, and the control that
-/// shows the free wire is no longer free once discharged.
+/// Each leaf's recorded verify hands back its wiring claim; keeping it
+/// ([`ZKWrappedBuilderChannel::claim_wires`]) instead of discharging it in gates removes the one
+/// term linear in the inner circuit, and leaves a `MonsterEvalLayout`-shaped claim about the
+/// INNER system, which the existing `record_batched_discharge` consumes unchanged. The in-circuit
+/// batched sumcheck ties the claims' wires to the terminal's one collapsed claim, published on
+/// the aggregate's statement and discharged natively here — plus tampered-claim rejections, and
+/// a control on the published pins.
 #[test]
 fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 	let fx = zk_fixture();
@@ -606,15 +545,17 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 	for leaf in &leaves {
 		let channel = recorder.channel();
 		let basefold = fx.zk.basefold_compiler().create_channel(channel);
-		let mut wrapped = ZKWrappedBuilderChannel::with_collected_public_values(
+		let mut wrapped = ZKWrappedBuilderChannel::new(
 			basefold,
 			fx.zk.outer_iop_verifier(),
 			fx.zk.outer_layout_arc(),
 		)
 		.unwrap();
 		let inout = wrapped.observe_words(leaf.witness.inout());
-		fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
-		claim_wires.extend(wrapped.take_delegated_claims());
+		let claim = fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		// Collect: the claim's wires feed this level's own batched discharge below.
+		claim_wires.push(wrapped.claim_wires(&claim));
+		drop(claim);
 		drop(wrapped.finish().unwrap());
 	}
 	assert_eq!(claim_wires.len(), 2, "one inner-monster claim per leaf");
@@ -638,17 +579,18 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 		recorded.inputs.len(),
 	);
 
-	// Census. The forbidden shape stays forbidden: zero spartan_hint wires, always. The
-	// public_value wires now have two legitimate sources — each leaf's free monster value pair
-	// (witness), and the discharge's published collapsed claim (inout: its point copies as
-	// public_value_input, its value as one more public_value pair) — counted exactly.
+	// Census. The forbidden shape stays forbidden: zero spartan_hint wires, always. The one
+	// legitimate public_value source is the discharge's published collapsed claim (inout: its
+	// point copies as public_value_input, its value as one public_value pair) — counted exactly.
 	assert_eq!(census(&recorded, "spartan_hint"), 0);
 	let groups = [(inner_cs, InoutSegment::Public)];
 	let collapsed_words = collapsed_claim_words(&groups);
+	// The leaves' claim values ride the wires `recv_public_claim` read them onto ("recv_one"
+	// kind); the only published pair is the discharge's collapsed claim.
 	assert_eq!(
 		census(&recorded, "public_value"),
-		2 * 2 + 2,
-		"one free value pair per leaf plus the collapsed claim's value pair"
+		2,
+		"exactly the collapsed claim's value pair"
 	);
 	assert_eq!(
 		census(&recorded, "public_value_input"),
@@ -663,26 +605,31 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 	for leaf in &leaves {
 		let mut transcript =
 			VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
-		// Two knobs, matching the recording's two: the filler's policy pairs with the OUTER
-		// recording (Constrain here), the wrapper's mode with the INNER one (Collect). The
-		// wrapper hands each computed inner value to the filler's collect hook, which fills the
-		// free wires and keeps the claim.
 		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
 			&mut transcript,
 			&mut filler,
 			remaining,
 		);
 		let basefold = fx.zk.basefold_compiler().create_channel(filler_channel);
-		let mut wrapped = ZKWrappedVerifierChannel::with_collected_public_values(
+		let mut wrapped = ZKWrappedVerifierChannel::new(
 			basefold,
 			fx.zk.outer_iop_verifier(),
 			fx.zk.outer_layout_arc(),
 		)
 		.unwrap();
 		let inout = wrapped.observe_words(leaf.witness.inout());
-		fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
-		let mut filler_channel = wrapped.finish().unwrap();
-		claims.extend(filler_channel.take_delegated_claims());
+		let claim = fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		// The concrete claim, for the level's own batch prover below.
+		let public_value = |elem| {
+			wrapped
+				.public_value(elem)
+				.expect("a public claim and its inputs are public wires")
+		};
+		claims.push((
+			claim.inputs.iter().map(public_value).collect::<Vec<_>>(),
+			public_value(&claim.claimed),
+		));
+		let filler_channel = wrapped.finish().unwrap();
 		remaining = filler_channel.into_remaining();
 		transcript.finalize().unwrap();
 	}
@@ -714,12 +661,11 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 	let batch_proof = prover_transcript.finalize();
 
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), batch_proof);
-	let filler_channel =
-		WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
-			&mut transcript,
-			&mut filler,
-			remaining,
-		);
+	let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		&mut transcript,
+		&mut filler,
+		remaining,
+	);
 	let channel =
 		replay_batched_discharge(filler_channel, inner_cs, InoutSegment::Public, &claims).unwrap();
 	assert!(channel.into_remaining().is_empty(), "every recorded wire consumed");
@@ -749,10 +695,12 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 		"a corrupted collapsed value must be rejected natively"
 	);
 
-	// The control the whole policy hangs on: once discharged, the leaf's free monster wire is no
-	// longer free. Corrupt it after the honest replays — the native path accepted everything —
-	// and the in-circuit batched sumcheck must leave the aggregate unsatisfied. Without the
-	// recorded discharge this wire is constrained by nothing and the corruption would populate.
+	// A wire-level control past the native checks: the collapsed claim's published value is
+	// pinned to the in-circuit batch's own terminal. Corrupt it after the honest replays — the
+	// native path accepted everything — and the pin must leave the aggregate unsatisfied. (The
+	// leaves' claim values themselves now arrive as transcript messages on Fiat-Shamir-bound
+	// wires, so corrupting one of those trips the challenger chain before the discharge could
+	// even be interrogated.)
 	let mut filler = recorded.circuit.new_witness_filler();
 	{
 		let mut remaining = recorded.inputs.clone();
@@ -765,16 +713,16 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 				remaining,
 			);
 			let basefold = fx.zk.basefold_compiler().create_channel(filler_channel);
-			let mut wrapped = ZKWrappedVerifierChannel::with_collected_public_values(
+			let mut wrapped = ZKWrappedVerifierChannel::new(
 				basefold,
 				fx.zk.outer_iop_verifier(),
 				fx.zk.outer_layout_arc(),
 			)
 			.unwrap();
 			let inout = wrapped.observe_words(leaf.witness.inout());
-			fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
-			let mut filler_channel = wrapped.finish().unwrap();
-			let _ = filler_channel.take_delegated_claims();
+			// The claim is dropped: this control corrupts the published side below.
+			let _ = fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+			let filler_channel = wrapped.finish().unwrap();
 			remaining = filler_channel.into_remaining();
 			transcript.finalize().unwrap();
 		}
@@ -793,27 +741,26 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 				pt.finalize()
 			},
 		);
-		let filler_channel =
-			WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
-				&mut transcript2,
-				&mut filler,
-				remaining,
-			);
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+			&mut transcript2,
+			&mut filler,
+			remaining,
+		);
 		let channel =
 			replay_batched_discharge(filler_channel, inner_cs, InoutSegment::Public, &claims)
 				.unwrap();
 		assert!(channel.into_remaining().is_empty());
 	}
-	let free_wire = recorded
+	let published_value = recorded
 		.inputs
 		.iter()
 		.find(|input| input.kind == "public_value")
-		.expect("the first public_value wire is the first leaf's monster value");
-	filler[free_wire.wire] = Word(filler[free_wire.wire].0 ^ 1);
+		.expect("the collapsed claim's value pair is published");
+	filler[published_value.wire] = Word(filler[published_value.wire].0 ^ 1);
 	recorded
 		.circuit
 		.populate_wire_witness(&mut filler)
-		.expect_err("a corrupted collected monster value must fail the recorded discharge");
+		.expect_err("a corrupted published collapsed value must fail its pin");
 }
 
 /// The slope table: the inner monster is the wrapped recording's linear term, and `Collect`
@@ -856,14 +803,16 @@ fn inner_monster_slope_census() {
 			[PublicValuePolicy::Constrain, PublicValuePolicy::Collect].into_iter().enumerate()
 		{
 			let recorder = AggregationRecorder::new();
-			let (n_inner_claims, _) =
-				record_leaf_with_inner_policy(&zk, &recorder, &statement, policy);
-			// Vacuity guard: under Collect the monster claim must really have been collected —
+			let claim = record_leaf(&zk, &recorder, &statement, policy);
+			// Vacuity guard: under Collect the wiring claim must really have been kept —
 			// a fixture that never reached the collection would measure nothing.
 			match policy {
-				PublicValuePolicy::Collect => assert_eq!(n_inner_claims, 1),
-				_ => assert_eq!(n_inner_claims, 0),
+				PublicValuePolicy::Collect => {
+					assert!(claim.as_ref().is_some_and(|c| c.collected.is_some()))
+				}
+				_ => assert!(claim.is_none()),
 			}
+			drop(claim);
 			let recorded = recorder.build();
 			let stat = CircuitStat::collect(&recorded.circuit);
 			println!(
@@ -927,30 +876,4 @@ fn inner_monster_slope_census() {
 		 cost near {} inner constraints",
 		(fixed as f64 / constrain_slope) as usize
 	);
-}
-
-/// Forgetting the claims is loud: a collecting wrapped channel dropped without
-/// `take_delegated_claims` panics, because an untaken claim's value wire is constrained by
-/// nothing and no downstream artifact can tell.
-#[test]
-#[should_panic(expected = "undischarged")]
-fn dropping_collected_inner_claims_untaken_is_loud() {
-	let (circuit, _) = inner_circuit();
-	let zk =
-		ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
-			.unwrap();
-	let statement = vec![Word::ZERO; N_INOUT];
-	let recorder = AggregationRecorder::new();
-	let channel = recorder.channel();
-	let basefold = zk.basefold_compiler().create_channel(channel);
-	let mut wrapped = ZKWrappedBuilderChannel::with_collected_public_values(
-		basefold,
-		zk.outer_iop_verifier(),
-		zk.outer_layout_arc(),
-	)
-	.unwrap();
-	let inout = wrapped.observe_words(&statement);
-	zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
-	// The claims exist and nobody takes them; the drop must complain.
-	drop(wrapped);
 }

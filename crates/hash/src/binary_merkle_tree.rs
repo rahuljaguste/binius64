@@ -1,10 +1,13 @@
 // Copyright 2024-2025 Irreducible Inc.
 // Copyright 2026 The Binius Developers
 
+use std::{fmt, mem::MaybeUninit, slice};
+
+use binius_compute::{Allocator, GlobalAllocator, VecLike};
 use binius_field::Field;
 use binius_utils::{
 	checked_arithmetics::checked_log_2,
-	rayon::{prelude::*, slice::ParallelSlice},
+	rayon::{self, prelude::*, slice::ParallelSlice},
 };
 use digest::{
 	Digest, FixedOutputReset, Output, OutputSizeUser,
@@ -32,8 +35,11 @@ pub trait HashSuite {
 	/// Parallel counterpart of [`Self::LeafHash`] used during proving.
 	type ParLeafHash: ParallelDigest<Digest = Self::LeafHash> + Default;
 	/// Parallel counterpart of [`Self::Compression`] used during proving.
+	///
+	/// `Sync` because one instance is shared across threads while folding the tree.
 	type ParCompression: ParallelPseudoCompression<Output<Self::LeafHash>, 2, Compression = Self::Compression>
-		+ Default;
+		+ Default
+		+ Sync;
 }
 
 /// Reason a Merkle tree operation rejects its arguments.
@@ -82,27 +88,41 @@ pub enum Error {
 /// A binary tree is then folded over those leaf digests.
 ///
 /// All committed vectors must have the same length, and that length must be a power of two.
-#[derive(Debug, Clone)]
-pub struct BinaryMerkleTree<D> {
+///
+/// The nodes are drawn from an [`Allocator`], so a prover can back the whole tree with pooled
+/// memory instead of the global heap. The default is [`GlobalAllocator`], which is a plain [`Vec`].
+pub struct BinaryMerkleTree<D: Send, A: Allocator = GlobalAllocator> {
 	/// Base-2 logarithm of the number of leaves.
 	pub log_len: usize,
 	/// The inner nodes, arranged as a flattened array of layers with the root at the end.
-	pub inner_nodes: Vec<D>,
+	pub inner_nodes: A::Vec<D>,
 }
 
-impl<N: ArraySize> BinaryMerkleTree<Array<u8, N>> {
+/// Written through the node slice rather than the buffer, so no allocator has to be [`Debug`]
+/// itself for a tree over it to be.
+impl<D: fmt::Debug + Send, A: Allocator> fmt::Debug for BinaryMerkleTree<D, A> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("BinaryMerkleTree")
+			.field("log_len", &self.log_len)
+			.field("inner_nodes", &&*self.inner_nodes)
+			.finish()
+	}
+}
+
+impl<N: ArraySize, A: Allocator> BinaryMerkleTree<Array<u8, N>, A> {
 	/// Commits a slice of values, cutting it into consecutive leaves.
 	///
 	/// # Arguments
 	///
 	/// * `elements` - the values to commit, in leaf order.
 	/// * `batch_size` - how many consecutive values are hashed together into one leaf.
+	/// * `alloc` - the allocator the tree's nodes are drawn from.
 	///
 	/// # Errors
 	///
 	/// * The value count is not a multiple of the batch size.
 	/// * The resulting leaf count is not a power of two.
-	pub fn new<F, H>(elements: &[F], batch_size: usize) -> Result<Self, Error>
+	pub fn new<F, H>(elements: &[F], batch_size: usize, alloc: &A) -> Result<Self, Error>
 	where
 		F: Field,
 		H: HashSuite<LeafHash: OutputSizeUser<OutputSize = N>>,
@@ -128,6 +148,7 @@ impl<N: ArraySize> BinaryMerkleTree<Array<u8, N>> {
 				.par_chunks(batch_size)
 				.map(|chunk| chunk.iter().copied()),
 			batch_size,
+			alloc,
 		))
 	}
 
@@ -149,11 +170,12 @@ impl<N: ArraySize> BinaryMerkleTree<Array<u8, N>> {
 	///
 	/// * `leaves` - one iterator per leaf, each yielding that leaf's values.
 	/// * `n_items_per_input` - how many values every leaf iterator yields.
+	/// * `alloc` - the allocator the tree's nodes are drawn from.
 	///
 	/// # Panics
 	///
 	/// Panics unless the number of leaves is a power of two.
-	pub fn from_leaves<F, H, ParIter>(leaves: ParIter, n_items_per_input: usize) -> Self
+	pub fn from_leaves<F, H, ParIter>(leaves: ParIter, n_items_per_input: usize, alloc: &A) -> Self
 	where
 		F: Field,
 		H: HashSuite<LeafHash: OutputSizeUser<OutputSize = N>>,
@@ -163,8 +185,9 @@ impl<N: ArraySize> BinaryMerkleTree<Array<u8, N>> {
 		let log_len = checked_log_2(leaves.len());
 
 		// A binary tree over 2^log_len leaves has 2^(log_len+1) - 1 nodes in total.
+		// The whole tree is one allocation, which the layer loop then fills front to back.
 		let total_length = (1 << (log_len + 1)) - 1;
-		let mut inner_nodes = Vec::with_capacity(total_length);
+		let mut inner_nodes = alloc.alloc::<Array<u8, N>>(total_length);
 
 		// Fill the widest layer first, straight into uninitialized capacity.
 		{
@@ -179,25 +202,25 @@ impl<N: ArraySize> BinaryMerkleTree<Array<u8, N>> {
 			);
 		}
 
-		let (prev_layer, mut remaining) =
-			inner_nodes.spare_capacity_mut().split_at_mut(1 << log_len);
+		let (leaf_layer, remaining) = inner_nodes.spare_capacity_mut().split_at_mut(1 << log_len);
 
-		let mut prev_layer = unsafe {
+		let leaves: &[Array<u8, N>] = unsafe {
 			// SAFETY: the leaf digests were just written over the whole widest layer
-			prev_layer.assume_init_mut()
+			leaf_layer.assume_init_mut()
 		};
-		// Fold one layer per round, each half the width of the one below it.
-		let parallel_compression = H::ParCompression::default();
-		for i in 1..(log_len + 1) {
-			let (next_layer, next_remaining) = remaining.split_at_mut(1 << (log_len - i));
-			remaining = next_remaining;
 
-			parallel_compression.parallel_compress(prev_layer, next_layer);
-
-			prev_layer = unsafe {
-				// SAFETY: the compression above wrote every slot of the next layer
-				next_layer.assume_init_mut()
+		// One synchronization point: the leaves are already written, so build every level
+		// above them as a single recursive tree of rayon tasks.
+		// A node is written the instant both its children are ready, with no other barrier.
+		if log_len > 0 {
+			let parallel_compression = H::ParCompression::default();
+			let ctx = BuildContext {
+				leaves,
+				log_len,
+				nodes: SendPtr(remaining.as_mut_ptr()),
+				compression: &parallel_compression,
 			};
+			ctx.build_node(0, log_len);
 		}
 
 		unsafe {
@@ -213,7 +236,99 @@ impl<N: ArraySize> BinaryMerkleTree<Array<u8, N>> {
 	}
 }
 
-impl<D: Clone> BinaryMerkleTree<D> {
+/// Leaf-span depth below which a subtree folds without spawning further rayon tasks.
+///
+/// Below this depth, a subtree's whole span already fills one SIMD-batched compression
+/// call per level, so splitting it further would only add task overhead.
+///
+/// 6 was picked from per-layer costs measured on a 2^17-leaf SHA-256 tree.
+const SUBTREE_LOG_DEPTH: usize = 6;
+
+/// A raw pointer that can cross into another rayon task.
+///
+/// Every write through it targets a disjoint element, checked by hand at each write site.
+#[derive(Clone, Copy)]
+struct SendPtr<T>(*mut T);
+
+unsafe impl<T: Send> Send for SendPtr<T> {}
+unsafe impl<T: Sync> Sync for SendPtr<T> {}
+
+/// State shared by every recursive call building the tree above the leaves.
+struct BuildContext<'a, D, C> {
+	/// The leaf digests, already written.
+	leaves: &'a [D],
+	/// Base-2 logarithm of the leaf count.
+	log_len: usize,
+	/// The first node above the leaf layer, addressed by [`node_offset`].
+	nodes: SendPtr<MaybeUninit<D>>,
+	/// Two-to-one compression, used both one pair at a time and in SIMD-batched groups.
+	compression: &'a C,
+}
+
+/// Flat-buffer offset of the node spanning `1 << log_width` leaves starting at `leaves_start`.
+///
+/// The offset is relative to the first node above the leaf layer, matching `nodes` in
+/// [`BuildContext`].
+const fn node_offset(log_len: usize, leaves_start: usize, log_width: usize) -> usize {
+	// Depth counted from the root, matching `BinaryMerkleTree::layer`.
+	let layer_depth = log_len - log_width;
+	let layer_start = (1 << log_len) - (1 << (layer_depth + 1));
+	layer_start + (leaves_start >> log_width)
+}
+
+impl<D: Clone, C: ParallelPseudoCompression<D, 2>> BuildContext<'_, D, C> {
+	/// Folds `1 << log_width` leaves down to their single root without spawning rayon tasks.
+	///
+	/// Every level still runs through the hash suite's SIMD-batched compression, since a small
+	/// subtree's whole level is one batch, not one task.
+	fn fold_small_subtree(&self, leaves_start: usize, log_width: usize) -> D {
+		let mut cur = &self.leaves[leaves_start..leaves_start + (1 << log_width)];
+		for depth in 1..=log_width {
+			let width = 1 << (log_width - depth);
+			let offset = node_offset(self.log_len, leaves_start, depth);
+			let out = unsafe {
+				// SAFETY: this subtree owns a leaf range disjoint from every other subtree's, so
+				// its node offset at every depth is disjoint from every other subtree's.
+				slice::from_raw_parts_mut(self.nodes.0.add(offset), width)
+			};
+			self.compression.parallel_compress(cur, out);
+			cur = unsafe {
+				// SAFETY: the compression above wrote every slot of this layer
+				out.assume_init_mut()
+			};
+		}
+		cur[0].clone()
+	}
+}
+
+impl<D: Clone + Send + Sync, C: ParallelPseudoCompression<D, 2> + Sync> BuildContext<'_, D, C> {
+	/// Builds every node from `1 << log_width` leaves starting at `leaves_start` up to their root.
+	///
+	/// Levels past [`SUBTREE_LOG_DEPTH`] recurse as two independent halves, run in parallel by
+	/// rayon, with no synchronization beyond a node waiting on its own two children.
+	fn build_node(&self, leaves_start: usize, log_width: usize) -> D {
+		if log_width <= SUBTREE_LOG_DEPTH {
+			return self.fold_small_subtree(leaves_start, log_width);
+		}
+
+		let half = log_width - 1;
+		let mid = leaves_start + (1 << half);
+		let (left, right) =
+			rayon::join(|| self.build_node(leaves_start, half), || self.build_node(mid, half));
+
+		let node = self.compression.compression().compress([left, right]);
+
+		let offset = node_offset(self.log_len, leaves_start, log_width);
+		unsafe {
+			// SAFETY: this subtree owns a leaf range disjoint from every other subtree's, so its
+			// node offset is disjoint from every other subtree's.
+			(*self.nodes.0.add(offset)).write(node.clone());
+		}
+		node
+	}
+}
+
+impl<D: Clone + Send, A: Allocator> BinaryMerkleTree<D, A> {
 	/// Clones the root digest, which sits last in the flattened layers.
 	pub fn root(&self) -> D {
 		self.inner_nodes
@@ -275,7 +390,7 @@ mod tests {
 	use binius_field::BinaryField128bGhash as B128;
 
 	use super::*;
-	use crate::sha256::Sha256HashSuite;
+	use crate::sha256::{Sha256Compression, Sha256HashSuite};
 
 	/// Commits `n_values` distinct field elements in leaves of `batch_size` values each.
 	fn commit(
@@ -285,7 +400,7 @@ mod tests {
 		let elements = (0..n_values)
 			.map(|i| B128::new(i as u128))
 			.collect::<Vec<_>>();
-		BinaryMerkleTree::new::<B128, Sha256HashSuite>(&elements, batch_size)
+		BinaryMerkleTree::new::<B128, Sha256HashSuite>(&elements, batch_size, &GlobalAllocator)
 	}
 
 	#[test]
@@ -399,5 +514,34 @@ mod tests {
 		};
 		assert_eq!(layer_depth, 3);
 		assert_eq!(log_len, 2);
+	}
+
+	#[test]
+	fn test_new_matches_a_naive_layer_by_layer_fold_across_the_recursion_cutoff() {
+		// Sizes chosen to land on both sides of the small-subtree cutoff:
+		// a single leaf, two leaves, exactly at the cutoff, and twice past it.
+		for log_len in [0, 1, SUBTREE_LOG_DEPTH, 2 * SUBTREE_LOG_DEPTH] {
+			let tree = commit(1 << log_len, 1).unwrap();
+
+			// Reference: fold the same leaves one pair at a time, one full layer at a time.
+			let compression = Sha256Compression::default();
+			let mut layer = tree.layer(log_len).unwrap().to_vec();
+			let mut expected_layers = vec![layer.clone()];
+			while layer.len() > 1 {
+				layer = layer
+					.chunks_exact(2)
+					.map(|pair| compression.compress([pair[0], pair[1]]))
+					.collect();
+				expected_layers.push(layer.clone());
+			}
+
+			for depth in 0..=log_len {
+				assert_eq!(
+					tree.layer(depth).unwrap(),
+					expected_layers[log_len - depth].as_slice(),
+					"log_len {log_len}, depth {depth}"
+				);
+			}
+		}
 	}
 }

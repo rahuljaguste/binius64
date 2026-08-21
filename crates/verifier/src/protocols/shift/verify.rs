@@ -14,19 +14,22 @@ use binius_ip::{
 };
 use binius_math::{
 	BinarySubspace,
-	inner_product::inner_product_scalars,
 	line::extrapolate_line,
-	multilinear::eq::{
-		eq_ind_partial_eval_scalars, eq_ind_zero, eq_one_var, scaled_eq_ind_partial_eval,
-		scaled_eq_ind_partial_eval_scalars,
+	multilinear::{
+		eq::{
+			eq_ind_partial_eval_scalars, eq_ind_zero, eq_one_var, scaled_eq_ind_partial_eval,
+			scaled_eq_ind_partial_eval_scalars,
+		},
+		evaluate::evaluate_inplace_scalars,
 	},
 	univariate::{evaluate_univariate, lagrange_evals_scalars},
 };
 use getset::Getters;
 
 use super::{
-	BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, OperationEvalFn, SHIFT_COUNT, SHIFT_LOG_VARS,
-	ShiftScalars, ZERO_ARITY, encode_operation_input, error::Error, shift_ind::evaluate_shift_inds,
+	BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, LOG_SHIFT_COUNT, OperationEvalFn, SHIFT_COUNT,
+	SHIFT_LOG_VARS, ShiftScalars, ZERO_ARITY, encode_operation_input, error::Error,
+	shift_ind::evaluate_shift_inds,
 };
 
 /// Evaluates the bit-level multilinear extension of a word slice at the point `r_j ++ r_y`.
@@ -108,15 +111,25 @@ pub struct VerifyOutput<F> {
 	intmul_lambda: F,
 	/// Random coefficient for batching BMUL constraint evaluations.
 	binmul_lambda: F,
-	/// Challenge point for the bit index variables (length `Word::LOG_BITS`).
+	/// Challenge point for the witness bit index (length `Word::LOG_BITS`).
 	pub r_j: Vec<F>,
-	/// Challenge point for the shift-amount variables (length `Word::LOG_BITS`).
-	pub r_s: Vec<F>,
-	/// Challenge point for the shift-variant variables (length `LOG_SHIFT_VARIANT_COUNT`).
-	pub r_v: Vec<F>,
+	/// Challenge point for the inner shift's amount variables (length `Word::LOG_BITS`).
+	pub r_s_inner: Vec<F>,
+	/// Challenge point for the inner shift's variant variables (length
+	/// `LOG_SHIFT_VARIANT_COUNT`).
+	pub r_v_inner: Vec<F>,
+	/// Challenge point for the outer shift's amount variables (length `Word::LOG_BITS`).
+	pub r_s_outer: Vec<F>,
+	/// Challenge point for the outer shift's variant variables (length
+	/// `LOG_SHIFT_VARIANT_COUNT`).
+	pub r_v_outer: Vec<F>,
 	/// Challenge point for the word index variables (length `log_segment_words`).
 	pub r_y: Vec<F>,
-	/// Challenge point for the bit index the shift indicators read (length `Word::LOG_BITS`).
+	/// Challenge point for the bit index of the intermediate word, where the two shift indicators
+	/// meet (length `Word::LOG_BITS`).
+	pub r_k: Vec<F>,
+	/// Challenge point for the output bit index the oblong weights attach to (length
+	/// `Word::LOG_BITS`).
 	pub r_i: Vec<F>,
 	/// Challenge for the witness's segment selector variable.
 	pub r_segment: F,
@@ -136,14 +149,6 @@ impl<F> VerifyOutput<F> {
 		&self.r_j
 	}
 
-	/// Returns the challenge point for shift variables.
-	///
-	/// This corresponds to `Word::LOG_BITS` variables encoding
-	/// the shift operations in the constraint system.
-	pub fn r_s(&self) -> &[F] {
-		&self.r_s
-	}
-
 	/// Returns the challenge point for word index variables.
 	///
 	/// This corresponds to `log_word_count` variables indexing
@@ -159,13 +164,15 @@ impl<F> VerifyOutput<F> {
 /// 1. **Sampling Phase**: Samples random lambda coefficients for batching bitand, intmul and binmul
 ///    evaluation claims across operands.
 /// 2. **Sumcheck**: Verifies the batched evaluation claim over all `SHIFT_LOG_VARS +
-///    log_word_count` variables of the claim, degree 2 in each. The rounds bind the shift variant,
-///    then the shift amount, then the bit position within a word, then the bit index the shift
-///    indicators read, and last the word index — the order the prover's four phases need.
-/// 3. **Challenge Splitting**: Splits the challenge point into its `r_v`, `r_s`, `r_j`, `r_i` and
-///    `r_y` runs
+///    log_word_count` variables of the claim, degree 2 in each. A shifted value index names two
+///    shifts applied in sequence, and the rounds peel them from the output end inward: the outer
+///    shift's variant and amount, then the inner shift's, then the bit position within a word, then
+///    the intermediate word's bit index where the two shift indicators meet, then the output bit
+///    index, and last the word index — the order the prover's phases need.
+/// 3. **Challenge Splitting**: Splits the challenge point into its per-slot shift runs, its three
+///    bit-index runs and `r_y`
 /// 4. **Monster Multilinear Verification**: Checks that the claim the sumcheck reduced to matches
-///    the product of its four factors, for AND constraints (bitand), IMUL constraints (intmul) and
+///    the product of its five factors, for AND constraints (bitand), IMUL constraints (intmul) and
 ///    BMUL constraints (binmul)
 ///
 /// # Parameters
@@ -219,14 +226,22 @@ where
 	} = verify_sumcheck(SHIFT_LOG_VARS + log_word_count, 2, eval, channel)?;
 
 	// Reverse the challenges into the evaluation point, whose coordinates then run in increasing
-	// order of significance: the word index, the bit index the shift indicators read, the bit
-	// position within a word, the shift amount, and the shift variant. The rounds bind them in
-	// the opposite order — variant first, word index last — which is what admits the prover's
-	// four phases.
+	// order of significance: the word index, the output bit index, the intermediate bit index, the
+	// witness bit index, then the inner shift slot and the outer one. The rounds bind them in the
+	// opposite order — the outer shift first, the word index last — which is what admits the
+	// prover's phases, and which peels the two shifts from the output end inward.
 	point.reverse();
-	let r_v = point.split_off(log_word_count + Word::LOG_BITS * 3);
-	let r_s = point.split_off(log_word_count + Word::LOG_BITS * 2);
-	let r_j = point.split_off(log_word_count + Word::LOG_BITS);
+	debug_assert_eq!(point.len(), SHIFT_LOG_VARS + log_word_count);
+	// Where each run starts, counting up from the word index. `split_off` cuts from the top, so
+	// the runs come off in decreasing significance.
+	let bit_indices = log_word_count + Word::LOG_BITS * 3;
+	let inner_slot = bit_indices + LOG_SHIFT_COUNT;
+	let r_v_outer = point.split_off(inner_slot + Word::LOG_BITS);
+	let r_s_outer = point.split_off(inner_slot);
+	let r_v_inner = point.split_off(bit_indices + Word::LOG_BITS);
+	let r_s_inner = point.split_off(bit_indices);
+	let r_j = point.split_off(log_word_count + Word::LOG_BITS * 2);
+	let r_k = point.split_off(log_word_count + Word::LOG_BITS);
 	let r_i = point.split_off(log_word_count);
 	let mut r_y = point;
 	let r_segment = r_y.pop().expect("log_word_count >= 1");
@@ -241,8 +256,11 @@ where
 		r_j,
 		r_y,
 		r_segment,
-		r_s,
-		r_v,
+		r_s_inner,
+		r_v_inner,
+		r_s_outer,
+		r_v_outer,
+		r_k,
 		r_i,
 		eval,
 		witness_eval,
@@ -253,8 +271,8 @@ where
 ///
 /// After the shift reduction protocol completes, this function checks that the
 /// prover-provided witness evaluation is consistent with the expected values.
-/// It computes the monster multilinear evaluations for the AND, IMUL and BMUL constraints
-/// and verifies the final equation relating the witness and monster evaluations.
+/// It reads the wiring multilinear's evaluation from the prover and verifies the final equation
+/// relating the witness and monster evaluations.
 ///
 /// # Protocol Details
 ///
@@ -263,9 +281,13 @@ where
 /// eval = trace_eval * monster_eval
 /// ```
 ///
-/// where `monster_eval` is the sum of evaluations for AND, IMUL and BMUL constraint polynomials,
-/// scaled by the sumcheck's two bit-index factors — the Lagrange weights and the interpolated
-/// shift indicators, both at `r_i`.
+/// where `monster_eval` is the prover's claimed wiring evaluation — the AND, IMUL and BMUL
+/// constraint polynomials summed — scaled by the sumcheck's two bit-index factors, the Lagrange
+/// weights and the interpolated shift indicators, both at `r_i`.
+///
+/// That claim is not checked here. It comes back as a [`WiringEvalClaim`], holding the function
+/// that evaluates the wiring multilinear from public-channel-derived values together with the
+/// claimed value it must equal, for the caller to discharge however it opens claims.
 ///
 /// `trace_eval` is the witness evaluation reconstructed from its two segments:
 /// ```text
@@ -281,10 +303,10 @@ where
 /// # Errors
 ///
 /// - `Error::VerificationFailure` if the evaluation equation doesn't hold
-/// - Propagates errors from monster multilinear evaluation
+/// - Propagates errors from reading the wiring evaluation off the channel
 #[allow(clippy::too_many_arguments)]
-pub fn check_eval<F, C>(
-	constraint_system: &ConstraintSystem,
+pub fn check_eval<'a, F, C>(
+	constraint_system: &'a ConstraintSystem,
 	inout: InoutSegment,
 	public_eval: C::Elem,
 	zero_data: &OperatorData<C::Elem, ZERO_ARITY>,
@@ -295,7 +317,7 @@ pub fn check_eval<F, C>(
 	r_zhat_prime: &C::Elem,
 	output: &VerifyOutput<C::Elem>,
 	channel: &mut C,
-) -> Result<(), Error>
+) -> Result<WiringEvalClaim<'a, C::Elem>, Error>
 where
 	F: BinaryField,
 	C: IPVerifierChannel<F>,
@@ -308,31 +330,45 @@ where
 		binmul_lambda,
 		eval,
 		r_j,
-		r_s,
-		r_v,
+		r_s_inner,
+		r_v_inner,
+		r_s_outer,
+		r_v_outer,
 		r_y,
 		r_segment,
+		r_k,
 		r_i,
 		witness_eval,
 	} = output;
 
-	// Two of the sumcheck's four factors depend on the bit index the middle rounds bound: the
-	// Lagrange weights of the univariate challenge, and the shift indicators interpolated over the
-	// variant axis. Both are evaluated at `r_i` alone.
-	let l_tilde = lagrange_evals_scalars(subspace, r_zhat_prime);
-	let l_tilde_eval = inner_product_scalars(l_tilde, eq_ind_partial_eval_scalars(r_i));
-	let shift_ind_eval =
-		inner_product_scalars(evaluate_shift_inds(r_i, r_j, r_s), eq_ind_partial_eval_scalars(r_v));
+	// Three of the sumcheck's five factors are the verifier's to evaluate from the bit-index
+	// challenges alone: the Lagrange weights of the univariate challenge at `r_i`, and the two
+	// shift indicators, one per slot of a term's shift sequence. The indicators chain through the
+	// intermediate word — the outer one carries the output bit down to `r_k`, the inner one carries
+	// `r_k` down to the witness bit — which is what makes a sequence of two shifts one index entry.
+	let l_tilde_eval =
+		evaluate_inplace_scalars(lagrange_evals_scalars(subspace, r_zhat_prime), r_i);
+	let outer_ind_eval =
+		evaluate_inplace_scalars(&mut evaluate_shift_inds(r_i, r_k, r_s_outer)[..], r_v_outer);
+	let inner_ind_eval =
+		evaluate_inplace_scalars(&mut evaluate_shift_inds(r_k, r_j, r_s_inner)[..], r_v_inner);
+	let shift_ind_eval = outer_ind_eval * inner_ind_eval;
 
-	// `monster_eval` is a function of purely public-channel-derived elements
-	// (`bitand_lambda`, `intmul_lambda`, the operator data's `r_x_prime` vectors, `r_s`, `r_v`,
-	// `r_y`) plus the constant `constraint_system`. Trade those Elems for plain field values, run
-	// the MLE evaluation in plaintext, and materialize the result as a single inout wire instead
-	// of building the entire sub-circuit in wrapper channels.
-	//
-	// The two bit-index factors scale every shift scalar of the monster; they multiply the result
-	// out here rather than entering the function, which keeps its input free of `r_i`.
-	let monster_eval = {
+	// The wiring multilinear's evaluation comes from the prover, as a claim the verifier could
+	// compute for itself. Checking it against the constraint system is left to the caller, which is
+	// handed the function that computes it below.
+	let wiring_eval = channel.recv_public_claim()?;
+
+	// The three bit-index factors scale every shift scalar of the wiring multilinear; they multiply
+	// the claim out here rather than entering the function, which keeps its input free of `r_i` and
+	// `r_k`.
+	let monster_eval = l_tilde_eval * shift_ind_eval * wiring_eval.clone();
+
+	// The function the caller checks the claim with, and the flat input it reads. Every entry is a
+	// public-channel-derived element (`bitand_lambda`, `intmul_lambda`, the operator data's
+	// `r_x_prime` vectors, both shift slots' challenges, `r_y`); the constraint system it sums over
+	// is fixed.
+	let claim = {
 		// The lengths this run observed, and the ones a discharger derives from the constraint
 		// system alone. They must agree: a delegated claim publishes its point as one flat vector,
 		// and the two sides would otherwise read it differently — quietly, since both slicings
@@ -342,15 +378,19 @@ where
 			bitand_r_x_prime_len: bitand_data.r_x_prime.len(),
 			intmul_r_x_prime_len: intmul_data.r_x_prime.len(),
 			binmul_r_x_prime_len: binmul_data.r_x_prime.len(),
-			r_s_len: r_s.len(),
-			r_v_len: r_v.len(),
+			r_s_len: r_s_inner.len(),
+			r_v_len: r_v_inner.len(),
 			r_y_len: r_y.len(),
 		};
 		assert_eq!(
 			observed,
 			MonsterEvalLayout::for_constraint_system(constraint_system, inout),
-			"the monster point's layout must be a function of the constraint system"
+			"the wiring point's layout must be a function of the constraint system"
 		);
+		// One pair of lengths covers both shift slots, so the outer runs must match the inner
+		// ones — [`WiringEvalFn`] reads the flat slice on that assumption.
+		assert_eq!(r_s_outer.len(), observed.r_s_len);
+		assert_eq!(r_v_outer.len(), observed.r_v_len);
 		let MonsterEvalLayout {
 			zero_r_x_prime_len,
 			bitand_r_x_prime_len,
@@ -369,13 +409,15 @@ where
 			.chain(bitand_data.r_x_prime.iter().cloned())
 			.chain(intmul_data.r_x_prime.iter().cloned())
 			.chain(binmul_data.r_x_prime.iter().cloned())
-			.chain(r_s.iter().cloned())
-			.chain(r_v.iter().cloned())
+			.chain(r_s_inner.iter().cloned())
+			.chain(r_v_inner.iter().cloned())
+			.chain(r_s_outer.iter().cloned())
+			.chain(r_v_outer.iter().cloned())
 			.chain(r_y.iter().cloned())
 			.chain(iter::once(r_segment.clone()))
 			.collect();
 
-		let eval_fn = MonsterEvalFn {
+		let eval_fn = WiringEvalFn {
 			constraint_system,
 			inout,
 			zero_r_x_prime_len,
@@ -386,7 +428,11 @@ where
 			r_v_len,
 			r_y_len,
 		};
-		l_tilde_eval * shift_ind_eval * channel.compute_public_value(&inputs, eval_fn)
+		WiringEvalClaim {
+			eval_fn,
+			inputs,
+			claimed: wiring_eval,
+		}
 	};
 
 	// Reconstruct the witness evaluation from its two segments.
@@ -400,13 +446,75 @@ where
 	let expected_eval = trace_eval * monster_eval;
 	channel.assert_zero(expected_eval - eval)?;
 
-	Ok(())
+	Ok(claim)
 }
 
-/// How the monster evaluation's point divides into its sections.
+/// The prover's wiring multilinear evaluation, with what it takes to check it.
+///
+/// [`check_eval`] reads the evaluation from the prover and closes the shift reduction with it,
+/// leaving this behind: the claimed value, and the function and inputs that recompute it from the
+/// constraint system. The holder discharges the claim by evaluating the function and requiring the
+/// two to agree.
+///
+/// Both discharges below evaluate the same function; they differ in where. A verifier holding
+/// values checks it in the field, and one building a circuit checks it in constraints — which is
+/// why the function is kept rather than a value, and why the claimed value sits beside it rather
+/// than folded into it.
+///
+/// Dropping a claim drops a check, so it is `#[must_use]`.
+#[must_use]
+#[derive(Debug)]
+pub struct WiringEvalClaim<'a, E> {
+	/// Evaluates the wiring multilinear from `inputs`.
+	pub eval_fn: WiringEvalFn<'a>,
+	/// The flat input `eval_fn` reads.
+	pub inputs: Vec<E>,
+	/// The evaluation the prover claims, which `eval_fn` must return.
+	pub claimed: E,
+}
+
+impl<F: BinaryField> WiringEvalClaim<'_, F> {
+	/// Discharges the claim in the field: evaluates the wiring multilinear and compares.
+	///
+	/// This is the discharge for a verifier holding values rather than wires, and it takes
+	/// [`FieldFn::call_native`]'s accelerated path.
+	pub fn check_native(self) -> Result<(), Error> {
+		if self.eval_fn.call_native(&self.inputs) == self.claimed {
+			Ok(())
+		} else {
+			Err(Error::VerificationFailure)
+		}
+	}
+}
+
+impl<E> WiringEvalClaim<'_, E> {
+	/// Discharges the claim over `channel`'s elements: evaluates the wiring multilinear there and
+	/// asserts it equals the claimed value.
+	///
+	/// This is the discharge for a channel carrying elements as wires, where the evaluation becomes
+	/// a sub-circuit and the comparison an assertion within it. A holder with another way to open a
+	/// claim — a sparse-polynomial argument, say — reads the fields instead.
+	pub fn check_symbolic<F, C>(self, channel: &mut C) -> Result<(), Error>
+	where
+		F: BinaryField,
+		C: IPVerifierChannel<F, Elem = E>,
+		E: FieldOps<Scalar = F> + From<F>,
+	{
+		let Self {
+			eval_fn,
+			inputs,
+			claimed,
+		} = self;
+		let wiring_eval = FieldFn::<F>::call::<E>(&eval_fn, &inputs);
+		channel.assert_zero(wiring_eval - claimed)?;
+		Ok(())
+	}
+}
+
+/// How the wiring evaluation's point divides into its sections.
 ///
 /// Every length is fixed by the constraint system, so anyone holding that can reconstruct the
-/// division without watching a verification run. That is what lets a *delegated* monster claim be
+/// division without watching a verification run. That is what lets a *delegated* wiring claim be
 /// discharged: the claim publishes its point as one flat vector, and this says how to read it.
 ///
 /// [`Self::for_constraint_system`] is the single source of truth, and [`check_eval`] asserts the
@@ -426,9 +534,11 @@ pub struct MonsterEvalLayout {
 	pub intmul_r_x_prime_len: usize,
 	/// Length of the BinMul operator's `r_x_prime` section.
 	pub binmul_r_x_prime_len: usize,
-	/// Length of the `r_s` section (the shift-amount challenges).
+	/// Length of each `r_s` section (one shift slot's amount challenges). The point carries two
+	/// such runs — inner, then outer — of this same length.
 	pub r_s_len: usize,
-	/// Length of the `r_v` section (the shift-variant challenges).
+	/// Length of each `r_v` section (one shift slot's variant challenges); likewise one run per
+	/// slot.
 	pub r_v_len: usize,
 	/// Length of the `r_y` section (the column challenges).
 	pub r_y_len: usize,
@@ -451,10 +561,11 @@ impl MonsterEvalLayout {
 			bitand_r_x_prime_len: or_zero(cs.log_and_constraints()),
 			intmul_r_x_prime_len: or_zero(cs.log_imul_constraints()),
 			binmul_r_x_prime_len: or_zero(cs.log_bmul_constraints()),
-			// The sumcheck point runs word index, bit index, bit position, shift amount, shift
-			// variant. `r_s` takes one bit-position's worth and `r_v` the variant coordinates.
+			// The sumcheck point runs word index (with the segment selector on top), the three bit
+			// indices, then the inner and outer shift slots. Each slot is an amount run of
+			// `Word::LOG_BITS` with a variant run above it; one pair of lengths covers both slots.
 			r_s_len: Word::LOG_BITS,
-			r_v_len: SHIFT_LOG_VARS - Word::LOG_BITS * 3,
+			r_v_len: LOG_SHIFT_COUNT - Word::LOG_BITS,
 			// `r_y` spans the word index with its top coordinate — the segment selector — removed.
 			r_y_len: cs.log_segment_words(inout),
 		}
@@ -462,27 +573,30 @@ impl MonsterEvalLayout {
 
 	/// How many field elements the flat point holds.
 	///
-	/// Four scaling challenges, the four operator points, the three challenge runs, and the
-	/// segment selector. A discharger needs this to find where a published claim begins.
+	/// Four scaling challenges, the four operator points, the two shift slots' challenge runs, the
+	/// word-index run, and the segment selector. A discharger needs this to find where a published
+	/// claim begins.
 	pub const fn point_len(&self) -> usize {
 		4 + self.zero_r_x_prime_len
 			+ self.bitand_r_x_prime_len
 			+ self.intmul_r_x_prime_len
 			+ self.binmul_r_x_prime_len
-			+ self.r_s_len
-			+ self.r_v_len
+			+ 2 * (self.r_s_len + self.r_v_len)
 			+ self.r_y_len
 			+ 1
 	}
 }
 
-/// Evaluates the constraint system's monster multilinear at a point, natively.
+/// Evaluates the constraint system's wiring multilinear at a point, natively.
+///
+/// The wiring multilinear is the monster with the three bit-index factors divided out — exactly
+/// what [`WiringEvalFn`] computes and what a [`WiringEvalClaim`] claims a value of.
 ///
 /// This is the check a delegated claim needs. A recursion circuit that takes the value as an input
 /// rather than computing it publishes the point alongside it; running this over that point and
 /// comparing is what ties the value back to the function it is supposed to be the value of.
 ///
-/// `point` is the flat input vector the claim published, in the order [`verify`] assembles it.
+/// `point` is the flat input vector the claim published, in the order [`check_eval`] assembles it.
 /// Returns `None` if it is not the length this constraint system's layout calls for.
 pub fn evaluate_monster<F: BinaryField>(
 	constraint_system: &ConstraintSystem,
@@ -493,12 +607,12 @@ pub fn evaluate_monster<F: BinaryField>(
 	if point.len() != layout.point_len() {
 		return None;
 	}
-	Some(MonsterEvalFn::from_layout(constraint_system, inout, layout).call_native(point))
+	Some(WiringEvalFn::from_layout(constraint_system, inout, layout).call_native(point))
 }
 
 /// One explicit weight per operand slot of each operation, for [`evaluate_monster_basis`].
 ///
-/// The monster derives these from its four lambdas — slot `k` of an operation carries
+/// The wiring evaluation derives these from its four lambdas — slot `k` of an operation carries
 /// `lambda^(k+1)` — so they never appear in its published point. A batched delegated-claim check
 /// needs them free: at its sumcheck's terminal point the operand axis carries equality-indicator
 /// weights, and isolating one operation means zero weights for the others.
@@ -514,7 +628,7 @@ pub struct MonsterOperandScalars<F> {
 	pub binmul: Vec<F>,
 }
 
-/// Evaluates the monster with explicit per-slot operand weights, natively.
+/// Evaluates the wiring multilinear with explicit per-slot operand weights, natively.
 ///
 /// This is [`evaluate_monster`] with the lambda fan-out replaced: instead of raising each
 /// operation's lambda to one power per operand slot, the slots take the weights the caller passes.
@@ -525,7 +639,7 @@ pub struct MonsterOperandScalars<F> {
 /// lambda slots are dead (pass zeros), the slot weights carry the operand-axis equality
 /// indicator scaled per operation, and operations outside the batch's current claim carry zero
 /// weights. Everything else — the section layout, the segment cut of the word-index tensor, the
-/// shift-scalar tables — is exactly the monster's own.
+/// shift-scalar tables — is exactly the wiring evaluation's own.
 ///
 /// Returns `None` if the point is not the length this constraint system's layout calls for.
 pub fn evaluate_monster_basis<F: BinaryField>(
@@ -539,7 +653,7 @@ pub fn evaluate_monster_basis<F: BinaryField>(
 		return None;
 	}
 	Some(
-		MonsterEvalFn::from_layout(constraint_system, inout, layout)
+		WiringEvalFn::from_layout(constraint_system, inout, layout)
 			.call_native_with_operand_scalars(point, operand_scalars),
 	)
 }
@@ -565,28 +679,26 @@ where
 		return None;
 	}
 	Some(
-		MonsterEvalFn::from_layout(constraint_system, inout, layout)
+		WiringEvalFn::from_layout(constraint_system, inout, layout)
 			.call_with_operand_scalars(point, operand_scalars),
 	)
 }
 
-/// The monster multilinear evaluation, as a [`FieldFn`] over public-channel-derived inputs.
+/// The wiring multilinear evaluation, as a [`FieldFn`] over public-channel-derived inputs.
 ///
 /// The inputs are the flat concatenation of these sections, in order:
 ///
 /// ```text
-/// zero_lambda | bitand_lambda | intmul_lambda | binmul_lambda | zero_r_x_prime.. |
-///   bitand_r_x_prime.. | intmul_r_x_prime.. | binmul_r_x_prime.. | r_s.. | r_v.. | r_y.. |
-///   r_segment
+/// zero_lambda | bitand_lambda | intmul_lambda | binmul_lambda | zero_r_x_prime.. | bitand_r_x_prime.. | intmul_r_x_prime.. | binmul_r_x_prime.. | r_s_inner.. | r_v_inner.. | r_s_outer.. | r_v_outer.. | r_y..
 /// ```
 ///
-/// [`MonsterEvalLayout`] recovers each variable-length section from that flat slice, and
-/// [`MonsterEvalLayout::point_len`] counts the whole thing — the trailing `r_segment` included,
-/// which an earlier version of this diagram omitted.
+/// The stored lengths recover each variable-length section from that flat slice. Both shift slots
+/// have the same shape, so one pair of lengths covers the two.
 ///
-/// The h evaluation every shift scalar is scaled by is left out: it is a prover message, so
-/// [`check_eval`] multiplies it in outside.
-struct MonsterEvalFn<'a> {
+/// The bit-index factors every shift scalar is scaled by are left out: they depend on prover
+/// messages, so [`check_eval`] multiplies them in outside.
+#[derive(Debug)]
+pub struct WiringEvalFn<'a> {
 	/// The AND, IMUL and BMUL constraints whose monster multilinears are evaluated.
 	constraint_system: &'a ConstraintSystem,
 	/// Which segment holds the inout values, which fixes where the word-index tensor is cut.
@@ -599,15 +711,15 @@ struct MonsterEvalFn<'a> {
 	intmul_r_x_prime_len: usize,
 	/// Length of the BinMul operator's `r_x_prime` section.
 	binmul_r_x_prime_len: usize,
-	/// Length of the `r_s` section (the shift-amount challenges).
+	/// Length of each `r_s` section (one shift slot's amount challenges).
 	r_s_len: usize,
-	/// Length of the `r_v` section (the shift-variant challenges).
+	/// Length of each `r_v` section (one shift slot's variant challenges).
 	r_v_len: usize,
 	/// Length of the `r_y` section (the column challenges).
 	r_y_len: usize,
 }
 
-impl<'a> MonsterEvalFn<'a> {
+impl<'a> WiringEvalFn<'a> {
 	/// Builds the evaluation from a layout rather than from a live run's observed lengths.
 	const fn from_layout(
 		constraint_system: &'a ConstraintSystem,
@@ -628,7 +740,7 @@ impl<'a> MonsterEvalFn<'a> {
 	}
 }
 
-/// The per-operation [`OperationEvalFn`] inputs [`MonsterEvalFn::operation_inputs`] splits out of
+/// The per-operation [`OperationEvalFn`] inputs [`WiringEvalFn::operation_inputs`] splits out of
 /// its flat input slice. A `None` marks an operation with no constraints, whose reduction is
 /// skipped.
 struct OperationInputs<E> {
@@ -638,7 +750,7 @@ struct OperationInputs<E> {
 	binmul: Option<Vec<E>>,
 }
 
-impl MonsterEvalFn<'_> {
+impl WiringEvalFn<'_> {
 	/// Shared setup for [`FieldFn::call`] and [`FieldFn::call_native`]: splits the flat `vals`
 	/// slice, builds the shared shift-scalar and word-index tensors, and re-encodes them (with each
 	/// operation's `r_x'` and `lambda`) into the per-operation [`OperationEvalFn`] input via
@@ -693,9 +805,13 @@ impl MonsterEvalFn<'_> {
 		off += self.intmul_r_x_prime_len;
 		let binmul_r_x_prime_v = &vals[off..off + self.binmul_r_x_prime_len];
 		off += self.binmul_r_x_prime_len;
-		let r_s_v = &vals[off..off + self.r_s_len];
+		let r_s_inner_v = &vals[off..off + self.r_s_len];
 		off += self.r_s_len;
-		let r_v_v = &vals[off..off + self.r_v_len];
+		let r_v_inner_v = &vals[off..off + self.r_v_len];
+		off += self.r_v_len;
+		let r_s_outer_v = &vals[off..off + self.r_s_len];
+		off += self.r_s_len;
+		let r_v_outer_v = &vals[off..off + self.r_v_len];
 		off += self.r_v_len;
 		let r_y_v = &vals[off..off + self.r_y_len];
 		off += self.r_y_len;
@@ -744,24 +860,17 @@ impl MonsterEvalFn<'_> {
 		// sequence space — see the two-table split on the scalars type.
 		//
 		// Both are built once, so the Zero, BitAnd, IntMul and BinMul monster evaluations share
-		// them. Each is indexed by `variant * Word::BITS + amount`. The h evaluation scaling all of
-		// them is left for `check_eval` to multiply in.
-		let eq_r_v = eq_ind_partial_eval_scalars(r_v_v);
-		let eq_r_s = eq_ind_partial_eval_scalars(r_s_v);
-		let inner_shift_scalars = Box::new(array::from_fn::<_, SHIFT_COUNT, _>(|i| {
-			eq_r_v[i / Word::BITS].clone() * &eq_r_s[i % Word::BITS]
-		}));
-
-		// The outer slot's table sits at the all-zero point: no challenges are drawn over its axes.
-		// There the indicator selects the identity, the only outer shift a term may carry.
-		//
-		//     index 0 = (Sll, 0) -> one
-		//     every other index  -> zero
-		//
-		// So a well-formed term's weight is what a single-shift reduction gives it.
-		let outer_shift_scalars = Box::new(array::from_fn::<_, SHIFT_COUNT, _>(|i| {
-			if i == 0 { E::one() } else { E::zero() }
-		}));
+		// them. Each is indexed by `variant * Word::BITS + amount`. The bit-index factors scaling
+		// all of them are left for `check_eval` to multiply in.
+		let slot_scalars = |r_s: &[E], r_v: &[E]| {
+			let eq_r_v = eq_ind_partial_eval_scalars(r_v);
+			let eq_r_s = eq_ind_partial_eval_scalars(r_s);
+			Box::new(array::from_fn::<_, SHIFT_COUNT, _>(|i| {
+				eq_r_v[i / Word::BITS].clone() * &eq_r_s[i % Word::BITS]
+			}))
+		};
+		let inner_shift_scalars = slot_scalars(r_s_inner_v, r_v_inner_v);
+		let outer_shift_scalars = slot_scalars(r_s_outer_v, r_v_outer_v);
 		let shift_scalars = ShiftScalars {
 			inner: &inner_shift_scalars,
 			outer: &outer_shift_scalars,
@@ -876,7 +985,7 @@ impl MonsterEvalFn<'_> {
 	}
 }
 
-impl<F: BinaryField> FieldFn<F> for MonsterEvalFn<'_> {
+impl<F: BinaryField> FieldFn<F> for WiringEvalFn<'_> {
 	fn call<E: FieldOps<Scalar = F> + From<F>>(&self, vals: &[E]) -> E {
 		let OperationInputs {
 			zero: zero_input,
@@ -969,7 +1078,7 @@ mod tests {
 		let log_words = 3;
 		// A non-power-of-two word count exercises the implicit zero padding.
 		let words = (0..(1 << log_words) - 3)
-			.map(|_| Word::from_u64(rng.random::<u64>()))
+			.map(|_| Word::from_u64(rng.random()))
 			.collect::<Vec<_>>();
 		let r_j = random_scalars::<B128>(&mut rng, Word::LOG_BITS);
 		let r_y = random_scalars::<B128>(&mut rng, log_words);

@@ -29,7 +29,7 @@ use tracing::instrument;
 
 use super::{
 	SegmentWords, claims::PreparedOperatorClaims, key_collection::KeyCollection,
-	monster::build_monster_segments, phase_1::Phase1Output, shift_ind::Phase3Output,
+	monster::build_monster_segments, phase_1::Phase1Output,
 };
 use crate::fold_word::fold_words;
 
@@ -51,23 +51,26 @@ use crate::fold_word::fold_words;
 /// - `words`: The value vector words
 /// - `prepared`: The prepared claim of each operation, indexed by the operation a key names
 /// - `phase_1_output`: Challenges and evaluation from the first phase
-/// - `h_eval`: The h evaluation weighting every shift key, from
-///   [`ShiftIndSumcheck`](super::ShiftIndSumcheck)
+/// - `shift_ind_eval`: the scalar weighting every shift key, the product of the bit-index rounds'
+///   two factor evaluations ([`ShiftIndSumcheck`](super::ShiftIndSumcheck))
+/// - `epsilon`: the claim these rounds prove, which those rounds reduced to
 /// - `channel`: The prover's channel
 ///
 /// # Returns
-/// Returns `SumcheckOutput` containing the combined challenges `[r_j, r_y]` and the witness
-/// evaluation, or an error if the protocol fails.
+/// Returns the combined challenges `[r_j, r_y]` with the witness evaluation, and the wiring
+/// multilinear's evaluation.
+#[allow(clippy::too_many_arguments)]
 #[instrument(skip_all, name = "prove_phase_2")]
 pub fn prove_phase_2<F, P: PackedField<Scalar = F>, Channel, A>(
 	key_collection: &KeyCollection,
 	words: SegmentWords<'_>,
 	prepared: &PreparedOperatorClaims<F>,
 	phase_1_output: Phase1Output<F>,
-	phase_3_output: Phase3Output<F>,
+	shift_ind_eval: F,
+	epsilon: F,
 	channel: &mut Channel,
 	alloc: &A,
-) -> SumcheckOutput<F>
+) -> ShiftOutput<F>
 where
 	F: BinaryField,
 	Channel: IPProverChannel<F>,
@@ -75,15 +78,12 @@ where
 {
 	let Phase1Output {
 		r_j,
-		r_s,
-		r_v,
+		inner,
+		outer,
+		psi: _,
 		gamma: _,
 		g_eval: _,
 	} = phase_1_output;
-	let Phase3Output {
-		shift_ind_eval,
-		eval: epsilon,
-	} = phase_3_output;
 
 	let r_j_tensor = eq_ind_partial_eval::<F>(&r_j);
 
@@ -93,7 +93,7 @@ where
 	let hidden_folded = fold_words::<_, P, _>(alloc, words.hidden, r_j_tensor.as_ref());
 
 	let (public_monster, hidden_monster) =
-		build_monster_segments(alloc, key_collection, prepared, shift_ind_eval, &r_s, &r_v);
+		build_monster_segments(alloc, key_collection, prepared, shift_ind_eval, &inner, &outer);
 
 	// Both halves of the sumcheck share one word-index address space, spanning the wider of the
 	// two segments. The hidden segment is normally the wider one, but a system with more public
@@ -107,6 +107,7 @@ where
 		hidden_folded,
 		&public_monster,
 		hidden_monster,
+		shift_ind_eval,
 		words.public,
 		r_j,
 		epsilon,
@@ -240,9 +241,12 @@ fn fold_segments<F: Field, P: PackedField<Scalar = F>, Data: DerefMut<Target = [
 /// evaluating the public segment (cheap, like the verifier does), subtracting its padded
 /// contribution off and scaling.
 ///
+/// It also divides the three bit-index factors `shift_ind_eval` scales the monster by back out of
+/// the monster's evaluation, leaving the wiring evaluation the verifier's claim is about.
+///
 /// # Returns
-/// Returns `SumcheckOutput` with concatenated challenges `[r_j, r_y]` and the witness
-/// evaluation.
+/// Returns the sumcheck's concatenated challenges `[r_j, r_y]` with the witness evaluation, and
+/// the wiring evaluation for the caller to send.
 #[allow(clippy::too_many_arguments)]
 #[instrument(skip_all, name = "run_sumcheck")]
 pub fn run_sumcheck<F, P: PackedField<Scalar = F>, Channel: IPProverChannel<F>, A: Allocator>(
@@ -250,12 +254,13 @@ pub fn run_sumcheck<F, P: PackedField<Scalar = F>, Channel: IPProverChannel<F>, 
 	hidden_folded: FieldVec<P, A>,
 	public_monster: &FieldVec<P, A>,
 	hidden_monster: FieldVec<P, A>,
+	shift_ind_eval: F,
 	public_words: &[Word],
 	r_j: Vec<F>,
 	gamma: F,
 	channel: &mut Channel,
 	alloc: &A,
-) -> SumcheckOutput<F>
+) -> ShiftOutput<F>
 where
 	F: BinaryField,
 {
@@ -288,9 +293,14 @@ where
 	// Reverse the challenges to get the evaluation point.
 	r_y.reverse();
 
-	let [trace_eval, _monster_eval] = multilinear_evals
+	let [trace_eval, monster_eval] = multilinear_evals
 		.try_into()
 		.expect("prover has 2 multilinear polynomials");
+
+	// Every monster entry carries the three bit-index factors, so dividing them out of its
+	// evaluation leaves the bare wiring evaluation. Like the witness evaluation below, this makes
+	// the protocol incomplete with negligible probability, when the scale is zero.
+	let wiring_eval = monster_eval * shift_ind_eval.invert_or_zero();
 
 	// Derive the witness evaluation from the combined evaluation by evaluating the public
 	// segment (cheap, like the verifier does), subtracting its padded contribution off and
@@ -307,8 +317,23 @@ where
 		(trace_eval - (F::ONE - r_segment) * padded_public_eval) * r_segment.invert_or_zero();
 	channel.send_one(witness_eval);
 
-	SumcheckOutput {
-		challenges: [r_j, r_y].concat(),
-		eval: witness_eval,
+	ShiftOutput {
+		sumcheck: SumcheckOutput {
+			challenges: [r_j, r_y].concat(),
+			eval: witness_eval,
+		},
+		wiring_eval,
 	}
+}
+
+/// What the shift reduction leaves for its caller.
+///
+/// The wiring evaluation is not sent here: the verifier reads it after the public segment's
+/// evaluation claim, which the caller proves, so the caller sends it at that point.
+#[derive(Debug)]
+pub struct ShiftOutput<F> {
+	/// The sumcheck's challenges `[r_j, r_y]` and the witness evaluation.
+	pub sumcheck: SumcheckOutput<F>,
+	/// The wiring multilinear's evaluation at the reduced point.
+	pub wiring_eval: F,
 }

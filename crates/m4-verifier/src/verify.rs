@@ -1,9 +1,11 @@
 // Copyright 2025 Irreducible Inc.
 // Copyright 2026 The Binius Developers
 
+use std::marker::PhantomData;
+
 use binius_core::constraint_system::{ConstraintSystem, InoutSegment};
 use binius_field::{ExtensionField, FieldOps};
-use binius_hash::StdHashSuite;
+use binius_hash::binary_merkle_tree::HashSuite;
 use binius_iop::{
 	basefold::compiler::BaseFoldVerifierCompiler,
 	channel::{IOPVerifierChannel, OracleSpec, oracle_setup::OracleSetupChannel},
@@ -12,23 +14,20 @@ use binius_iop::{
 };
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_transcript::{VerifierTranscript, fiat_shamir::Challenger};
+use binius_utils::DeserializeBytes;
 use binius_verifier::{
-	Error,
+	Error, SECURITY_BITS,
 	config::{B1, B128},
+	protocols::shift::WiringEvalClaim,
 	reduction::{Instances, reduce_constraints},
 	ring_switch::{self, RingSwitchVerifyOutput},
 };
+use digest::Output;
 
 use crate::commit::BatchCommitLayout;
 
-/// The target soundness, in bits.
-///
-/// This matches the Binius64 verifier's target.
-/// It only sets the FRI query count.
-const SECURITY_BITS: usize = 96;
-
-/// The Merkle commitment scheme over the committed field.
-type Scheme = BinaryMerkleTreeScheme<B128, StdHashSuite>;
+/// The Merkle commitment scheme over the committed field, for a given hash suite.
+pub(crate) type Scheme<H> = BinaryMerkleTreeScheme<B128, H>;
 
 /// IOP verifier for the M4 constraint reduction of a particular constraint system.
 ///
@@ -91,7 +90,9 @@ impl IOPVerifier {
 		// `assert_zero` is a no-op — so `verify` cannot fail here; it only records the
 		// `recv_oracle` calls read back below. An error would mean that invariant broke, so
 		// surface it rather than swallowing it.
-		self.verify_chip(&mut channel)
+		// The wiring claim is dropped: discharging one records no oracle.
+		let _ = self
+			.verify_chip(&mut channel)
 			.expect("verifying against the no-op OracleSetupChannel cannot fail");
 		channel.into_oracle_specs()
 	}
@@ -107,10 +108,16 @@ impl IOPVerifier {
 	/// The ring-switch therefore opens the trace at `r_j || r_rho || r_y`.
 	/// That evaluation equals the folded-witness claim the reduction produced.
 	///
+	/// The reduction's wiring evaluation comes back as a [`WiringEvalClaim`] rather than being
+	/// checked here, so the caller chooses how the constraint system is read.
+	///
 	/// # Errors
 	///
 	/// Returns an error if the reduction, the ring-switch, or the trace opening fails.
-	pub fn verify_chip<Channel>(&self, channel: &mut Channel) -> Result<(), Error>
+	pub fn verify_chip<Channel>(
+		&self,
+		channel: &mut Channel,
+	) -> Result<WiringEvalClaim<'_, Channel::Elem>, Error>
 	where
 		Channel: IOPVerifierChannel<B128> + WordIPVerifierChannel<B128>,
 		Channel::Elem: FieldOps<Scalar = B128> + From<B128>,
@@ -143,7 +150,7 @@ impl IOPVerifier {
 		let RingSwitchVerifyOutput {
 			eq_r_double_prime,
 			sumcheck_claim,
-		} = ring_switch::verify(reduction.shift.witness_eval, &trace_point, channel)?;
+		} = ring_switch::verify(reduction.shift.witness_eval.clone(), &trace_point, channel)?;
 
 		// Open the trace oracle against the ring-switch's transparent multilinear.
 		// BaseFold reduces to a challenge point where the transparent evaluates as below.
@@ -157,7 +164,7 @@ impl IOPVerifier {
 			sumcheck_claim,
 		)?;
 
-		Ok(())
+		Ok(reduction.wiring)
 	}
 }
 
@@ -168,14 +175,23 @@ impl IOPVerifier {
 /// A later verification checks one proof against that fixed setup.
 ///
 /// The prover is built from this verifier, so both sides share one set of FRI parameters.
-pub struct Verifier {
+///
+/// `H` is the hash suite the Merkle commitments and the transcript channel use, as it is for
+/// [`binius_verifier::Verifier`].
+pub struct Verifier<H: HashSuite> {
 	/// The IOP verifier, holding the constraint system and the committed shape.
 	iop_verifier: IOPVerifier,
 	/// The precomputed BaseFold verifier, holding the FRI parameters.
 	iop_compiler: BaseFoldVerifierCompiler<B128>,
+	/// The verifier creates its Merkle transcript channels with the hash suite `H`.
+	_hash_marker: PhantomData<H>,
 }
 
-impl Verifier {
+impl<H> Verifier<H>
+where
+	H: HashSuite,
+	Output<H::LeafHash>: DeserializeBytes,
+{
 	/// Builds the verifier for `2^log_instances` instances of one circuit at the given code rate.
 	///
 	/// # Arguments
@@ -196,7 +212,7 @@ impl Verifier {
 
 		// Pick the proof-size-optimal FRI fold arity for this codeword length.
 		let log_code_len = layout.log_witness_elems + log_inv_rate;
-		let merkle_scheme = Scheme::new();
+		let merkle_scheme = Scheme::<H>::new();
 		let fri_arity =
 			ConstantArityStrategy::with_optimal_arity::<B128, _>(&merkle_scheme, log_code_len)
 				.arity;
@@ -215,6 +231,7 @@ impl Verifier {
 		Self {
 			iop_verifier,
 			iop_compiler,
+			_hash_marker: PhantomData,
 		}
 	}
 
@@ -259,8 +276,10 @@ impl Verifier {
 	{
 		let mut channel = self
 			.iop_compiler
-			.create_channel_from_transcript::<StdHashSuite, Challenger_, _>(transcript);
-		self.iop_verifier.verify_chip(&mut channel)?;
+			.create_channel_from_transcript::<H, Challenger_, _>(transcript);
+		self.iop_verifier
+			.verify_chip(&mut channel)?
+			.check_native()?;
 		channel.finish()?;
 
 		Ok(())

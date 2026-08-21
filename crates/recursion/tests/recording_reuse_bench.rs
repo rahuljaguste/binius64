@@ -81,10 +81,10 @@ fn one_recording_serves_many_batches() {
 			ZKWrappedBuilderChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
 				.unwrap();
 		let inout = wrapped.observe_words(&vec![Word::ZERO; N_INOUT]);
-		zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		let claim = zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		wrapped.check_claim_in_gates(claim);
 		drop(inout);
-		let mut channel = wrapped.finish().unwrap();
-		channel.discard_delegated_claims();
+		let _ = wrapped.finish().unwrap();
 	}
 	let recorded: Recorded = recorder.build();
 	let record = t.elapsed();
@@ -151,9 +151,21 @@ fn one_recording_serves_many_batches() {
 			)
 			.unwrap();
 			let inout = wrapped.observe_words(leaf.witness.inout());
-			zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
-			let mut fc = wrapped.finish().unwrap();
-			fc.take_delegated_claims();
+			let claim = zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+			// The native discharge, exactly as `ZKVerifier::verify` performs it.
+			let public_value = |elem| {
+				wrapped
+					.public_value(elem)
+					.expect("a public claim and its inputs are public wires")
+			};
+			binius_verifier::protocols::shift::WiringEvalClaim {
+				inputs: claim.inputs.iter().map(public_value).collect(),
+				claimed: public_value(&claim.claimed),
+				eval_fn: claim.eval_fn,
+			}
+			.check_native()
+			.unwrap();
+			let fc = wrapped.finish().unwrap();
 			assert!(fc.into_remaining().is_empty());
 			transcript.finalize().unwrap();
 		}

@@ -11,17 +11,16 @@ use std::{
 };
 
 use binius_core::word::Word;
-use binius_field::{BinaryField, BinaryField1b, ExtensionField, Field, util::FieldFn};
+use binius_field::{BinaryField, Field};
 use binius_iop::channel::{IOPVerifierChannel, OracleSpec, TransparentEvalFn};
-use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, subset_sum_word};
+use binius_ip::channel::{
+	IPVerifierChannel, WordIPVerifierChannel, pack_words_concrete, select_word, subset_sum_word,
+};
 use binius_spartan_frontend::{
 	circuit_builder::{CircuitBuilder, WireAllocator, WitnessError, WitnessGenerator},
 	constraint_system::{WireKind, Witness, WitnessLayout},
 };
-use binius_spartan_verifier::wrapper::{
-	circuit_elem::CircuitElem,
-	word::{WrapperWord, statement_word_value},
-};
+use binius_spartan_verifier::wrapper::circuit_elem::CircuitElem;
 
 /// A channel that replays recorded interaction values through a [`WitnessGenerator`], filling
 /// both inout and private wires in the outer witness.
@@ -69,17 +68,15 @@ impl<F: Field> ReplayChannel<F> {
 			.next()
 			.unwrap_or_else(|| panic!("replay exhausted: no more events"));
 
-		let wire = self.inout_alloc.alloc();
-		let witness_wire = self.witness_gen.borrow_mut().write_inout(wire, value);
-		CircuitElem::wire(&self.witness_gen, witness_wire)
+		self.alloc_inout_elem(value)
 	}
 
-	/// Allocates the next inout wire and writes `value` into it.
+	/// Allocates the next inout wire around a value the replay computes rather than reads back.
 	///
-	/// Separate from [`Self::next_inout_elem`] because the statement's values come from the
-	/// statement rather than from the recorded interaction — but they take inout wires in the same
-	/// allocation order the builder channel used, which is the contract this type rests on.
-	fn write_inout_elem(&mut self, value: F) -> CircuitElem<F, WitnessGenerator<F>> {
+	/// Most inout wires carry a recorded value, since they stand for what crossed the channel. The
+	/// packed statement does not cross it: both sides hold the words and pack them, so the value
+	/// comes from the caller.
+	fn alloc_inout_elem(&mut self, value: F) -> CircuitElem<F, WitnessGenerator<F>> {
 		let wire = self.inout_alloc.alloc();
 		let witness_wire = self.witness_gen.borrow_mut().write_inout(wire, value);
 		CircuitElem::wire(&self.witness_gen, witness_wire)
@@ -114,6 +111,12 @@ impl<F: Field> IPVerifierChannel<F> for ReplayChannel<F> {
 		Ok(encrypted_elem + key)
 	}
 
+	fn recv_public_claim(&mut self) -> Result<Self::Elem, binius_ip::channel::Error> {
+		// Mirror `IronSpartanBuilderChannel::recv_public_claim`: the recorded interaction holds the
+		// claim unencrypted, so it fills one inout wire and no precommit key.
+		Ok(self.next_inout_elem())
+	}
+
 	fn sample(&mut self) -> Self::Elem {
 		self.next_inout_elem()
 	}
@@ -140,64 +143,36 @@ impl<F: Field> IPVerifierChannel<F> for ReplayChannel<F> {
 			}
 		}
 	}
-
-	fn compute_public_value(&mut self, inputs: &[Self::Elem], f: impl FieldFn<F>) -> Self::Elem {
-		// The function's result enters as a single derived public wire (matching the symbolic
-		// builder's `hint_varsize`), whose value the prover computes natively from the
-		// public-derived inputs. See `IronSpartanBuilderChannel::compute_public_value`.
-		let out_wire = {
-			let mut witness_gen = self.witness_gen.borrow_mut();
-			let input_wires: Vec<_> = inputs
-				.iter()
-				.map(|elem| elem.to_wire(&mut witness_gen))
-				.collect();
-			witness_gen.hint_varsize(&input_wires, 1, move |vals| vec![f.call_native(vals)])[0]
-		};
-		CircuitElem::wire(&self.witness_gen, out_wire)
-	}
 }
 
-impl<F: BinaryField + ExtensionField<BinaryField1b>> WordIPVerifierChannel<F> for ReplayChannel<F> {
-	type Word = WrapperWord<F, WitnessGenerator<F>>;
+impl<F: BinaryField> WordIPVerifierChannel<F> for ReplayChannel<F> {
+	type Word = Word;
 
 	// The recorded interaction already holds whatever the Fiat-Shamir state produced, so replaying
 	// observes nothing. This mirrors `IronSpartanBuilderChannel::observe_words`.
-	/// Fills the statement's inout wires, in the order the builder channel allocated them.
-	///
-	/// The recorded interaction already holds whatever the Fiat-Shamir state produced, so replaying
-	/// observes nothing; what this does carry is the statement, which the builder introduced on
-	/// wires and which therefore has to be written here rather than handed back concretely.
-	fn observe_words(&mut self, words: &[Word]) -> Vec<Self::Word> {
-		words
-			.iter()
-			.map(|&word| WrapperWord::Symbolic(self.write_inout_elem(statement_word_value(word))))
+	fn observe_words(&mut self, words: &[Word]) -> Vec<Word> {
+		words.to_vec()
+	}
+
+	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Word) -> Self::Elem {
+		subset_sum_word(elems, *word)
+	}
+
+	fn select(&mut self, elems: &[Self::Elem], word: &Word) -> Self::Elem {
+		select_word(elems, *word)
+	}
+
+	fn sample_bits(&mut self, _bits: usize) -> Word {
+		Word::ZERO
+	}
+
+	fn pack_words(&mut self, words: &[Word]) -> Vec<Self::Elem> {
+		// One inout wire per packed element, matching the symbolic phase; the prover holds the same
+		// words the verifier does, so it packs them itself rather than replaying them.
+		pack_words_concrete::<F, F>(words)
+			.into_iter()
+			.map(|value| self.alloc_inout_elem(value))
 			.collect()
-	}
-
-	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
-		subset_sum_word(elems, concrete(word))
-	}
-
-	fn select(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
-		select_word(elems, concrete(word))
-	}
-
-	fn sample_bits(&mut self, _bits: usize) -> Self::Word {
-		WrapperWord::Concrete(Word::ZERO)
-	}
-
-	fn pack_words(&mut self, words: &[Self::Word]) -> Vec<Self::Elem> {
-		binius_spartan_verifier::wrapper::word::pack_words(words)
-	}
-}
-
-/// The concrete value of a word the protocol fixes, for the operations that index by it.
-fn concrete<F: Field, B: CircuitBuilder<Field = F>>(word: &WrapperWord<F, B>) -> Word {
-	match word {
-		WrapperWord::Concrete(word) => *word,
-		WrapperWord::Symbolic(_) => {
-			panic!("indexing by a word requires one the protocol fixes, not the statement")
-		}
 	}
 }
 

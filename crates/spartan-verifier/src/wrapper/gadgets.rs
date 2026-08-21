@@ -23,7 +23,7 @@ use binius_spartan_frontend::circuit_builder::CircuitBuilder;
 ///
 /// # Panics
 ///
-/// * If `inputs.len() != <B::Field as ExtensionField<FSub>>::DEGREE`
+/// * If `inputs.len() != B::Field::DEGREE`
 ///
 /// Instantiating this with a `B::Field` of characteristic other than 2 fails to compile.
 pub fn square_transpose<B: CircuitBuilder, FSub: Field>(
@@ -40,7 +40,7 @@ where
 		);
 	}
 
-	let degree = <B::Field as ExtensionField<FSub>>::DEGREE;
+	let degree = B::Field::DEGREE;
 	assert_eq!(inputs.len(), degree);
 
 	if degree == 1 {
@@ -59,11 +59,8 @@ where
 		.map(|i| {
 			(0..degree)
 				.map(|j| {
-					let [c] = builder.hint([inputs[i]], move |[x]| {
-						[B::Field::from(
-							<B::Field as ExtensionField<FSub>>::get_base(&x, j),
-						)]
-					});
+					let [c] = builder
+						.hint([inputs[i]], move |[x]| [B::Field::from(B::Field::get_base(&x, j))]);
 					c
 				})
 				.collect::<Vec<_>>()
@@ -105,7 +102,7 @@ fn basis_linear_combination<B: CircuitBuilder, FSub: Field>(
 where
 	B::Field: ExtensionField<FSub>,
 {
-	assert_eq!(scalars.len(), <B::Field as ExtensionField<FSub>>::DEGREE);
+	assert_eq!(scalars.len(), B::Field::DEGREE);
 
 	// One linear constraint carrying the basis elements as coefficients. Scaling by a compile-time
 	// constant is linear, but `mul` charges a multiplication constraint for it whenever the scalar

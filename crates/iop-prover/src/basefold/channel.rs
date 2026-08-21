@@ -18,7 +18,7 @@ use binius_ip_prover::{
 use binius_math::{
 	FieldBuffer, FieldSlice, FieldSliceMut, FieldVec,
 	inner_product::inner_product_par,
-	line::{extrapolate_line, extrapolate_line_packed},
+	line::extrapolate_line,
 	multilinear::eq::{eq_ind_partial_eval_scalars, eq_ind_zero},
 	ntt::AdditiveNTT,
 };
@@ -49,9 +49,9 @@ pub struct BaseFoldOracle {
 struct CommittedOracleData<P: PackedField, C, Data: Deref<Target = [P]>> {
 	/// The mask buffer generated during [`fri::encode_masked`] for a ZK oracle, held by the
 	/// channel because it is the only party that knows it. `None` for a non-ZK (unmasked) oracle.
-	mask: Option<FieldBuffer<P>>,
-	/// RS-encoded codeword.
-	codeword: FieldBuffer<P>,
+	mask: Option<FieldBuffer<P, Data>>,
+	/// RS-encoded codeword, drawn from the channel's allocator.
+	codeword: FieldBuffer<P, Data>,
 	/// The Merkle commitment handle for query proofs, owning the committed tree.
 	commitment: C,
 	/// The committed multilinear message `pi_i`, backed by the caller's allocator. Handed over by
@@ -106,6 +106,8 @@ where
 	/// length is also the number of oracles committed so far.
 	queue: Vec<Vec<QueuedRelation<P, A::Vec<P>>>>,
 	rng: StdRng,
+	/// The allocator every codeword, mask and encode temporary is drawn from.
+	alloc: A,
 }
 
 impl<'a, F, P, NTT, Channel, A> BaseFoldProverChannel<'a, F, P, NTT, Channel, A>
@@ -127,6 +129,7 @@ where
 		oracle_specs: Vec<OracleSpec>,
 		fri_params: FRIParams<F>,
 		mut rng: impl Rng,
+		alloc: A,
 	) -> Self {
 		Self {
 			channel,
@@ -136,6 +139,7 @@ where
 			committed_oracles: Vec::new(),
 			queue: Vec::new(),
 			rng: StdRng::from_rng(&mut rng),
+			alloc,
 		}
 	}
 
@@ -148,7 +152,7 @@ where
 	/// (in oracle-index order). Mirrors [`BaseFoldVerifierChannel::finish`].
 	///
 	/// [`BaseFoldVerifierChannel::finish`]: binius_iop::basefold::channel::BaseFoldVerifierChannel::finish
-	pub fn finish(self, alloc: &A) {
+	pub fn finish(self) {
 		let Self {
 			mut channel,
 			ntt,
@@ -157,6 +161,7 @@ where
 			committed_oracles,
 			queue,
 			rng: _,
+			alloc,
 		} = self;
 
 		let n_remaining = oracle_specs.len() - queue.len();
@@ -173,7 +178,7 @@ where
 			&fri_params,
 			committed_oracles,
 			queue,
-			alloc,
+			&alloc,
 		);
 	}
 }
@@ -278,7 +283,7 @@ fn prove_batch_zk_basefold<A, F, P, NTT, Channel>(
 				.into_par_iter()
 				.with_min_task(WorkPerItem::FieldMuls)
 				.for_each(|(message_i, &mask_i)| {
-					*message_i = extrapolate_line_packed(*message_i, mask_i, gamma_broadcast);
+					*message_i = extrapolate_line(*message_i, mask_i, gamma_broadcast);
 				});
 		}
 	}
@@ -537,6 +542,10 @@ where
 		self.channel.send_many(elems);
 	}
 
+	fn send_public_claim(&mut self, elem: F) {
+		self.channel.send_public_claim(elem);
+	}
+
 	fn observe_one(&mut self, val: F) {
 		self.channel.observe_one(val);
 	}
@@ -610,10 +619,20 @@ where
 				self.ntt,
 				buffer.to_ref(),
 				&mut self.rng,
+				&self.alloc,
 			);
 			(codeword, Some(mask))
 		} else {
-			(fri::encode_interleaved(&self.fri_params, index, self.ntt, buffer.to_ref()), None)
+			(
+				fri::encode_interleaved(
+					&self.fri_params,
+					index,
+					self.ntt,
+					buffer.to_ref(),
+					&self.alloc,
+				),
+				None,
+			)
 		};
 
 		// Commit the codeword over the Merkle channel, with one interleaved coset per leaf.
@@ -764,6 +783,7 @@ mod tests {
 			.create_channel_from_transcript::<StdHashSuite, StdChallenger, _, _>(
 				&mut prover_transcript,
 				prover_rng,
+				GlobalAllocator,
 			);
 
 		let oracle = prover_channel.send_oracle(buffer.to_ref());
@@ -771,7 +791,7 @@ mod tests {
 
 		prover_channel.prove_oracle_relation(oracle, transparent_poly.clone(), eval_claim);
 		prover_channel.finalize_oracle(oracle, buffer);
-		prover_channel.finish(&GlobalAllocator);
+		prover_channel.finish();
 
 		// === VERIFIER SIDE ===
 		let mut verifier_transcript = prover_transcript.into_verifier();
@@ -832,6 +852,7 @@ mod tests {
 			.create_channel_from_transcript::<StdHashSuite, StdChallenger, _, _>(
 				&mut prover_transcript,
 				prover_rng,
+				GlobalAllocator,
 			);
 
 		let oracle_1 = prover_channel.send_oracle(buffer_1.to_ref());
@@ -841,7 +862,7 @@ mod tests {
 		prover_channel.prove_oracle_relation(oracle_2, transparent_poly_2.clone(), eval_claim_2);
 		prover_channel.finalize_oracle(oracle_1, buffer_1);
 		prover_channel.finalize_oracle(oracle_2, buffer_2);
-		prover_channel.finish(&GlobalAllocator);
+		prover_channel.finish();
 
 		// === VERIFIER SIDE ===
 		let mut verifier_transcript = prover_transcript.into_verifier();
@@ -917,6 +938,7 @@ mod tests {
 			.create_channel_from_transcript::<StdHashSuite, StdChallenger, _, _>(
 				&mut prover_transcript,
 				prover_rng,
+				GlobalAllocator,
 			);
 
 		let oracles: Vec<_> = data
@@ -927,7 +949,7 @@ mod tests {
 			prover_channel.prove_oracle_relation(oracle, transparent.clone(), *claim);
 			prover_channel.finalize_oracle(oracle, buffer.clone());
 		}
-		prover_channel.finish(&GlobalAllocator);
+		prover_channel.finish();
 
 		// === VERIFIER SIDE ===
 		let mut verifier_transcript = prover_transcript.into_verifier();
@@ -1005,6 +1027,7 @@ mod tests {
 			.create_channel_from_transcript::<StdHashSuite, StdChallenger, _, _>(
 				&mut prover_transcript,
 				prover_rng,
+				GlobalAllocator,
 			);
 
 		let oracles: Vec<_> = data
@@ -1015,7 +1038,7 @@ mod tests {
 			prover_channel.prove_oracle_relation(oracle, transparent.clone(), *claim);
 			prover_channel.finalize_oracle(oracle, buffer.clone());
 		}
-		prover_channel.finish(&GlobalAllocator);
+		prover_channel.finish();
 
 		let mut verifier_transcript = prover_transcript.into_verifier();
 		let mut verifier_channel = verifier_compiler
@@ -1256,6 +1279,7 @@ mod tests {
 			.create_channel_from_transcript::<StdHashSuite, StdChallenger, _, _>(
 				&mut prover_transcript,
 				prover_rng,
+				GlobalAllocator,
 			);
 
 		let oracles = data
@@ -1269,7 +1293,7 @@ mod tests {
 		for (oracle, (buffer, _)) in iter::zip(&oracles, &data) {
 			prover_channel.finalize_oracle(*oracle, buffer.clone());
 		}
-		prover_channel.finish(&GlobalAllocator);
+		prover_channel.finish();
 
 		// === VERIFIER SIDE ===
 		let mut verifier_transcript = prover_transcript.into_verifier();

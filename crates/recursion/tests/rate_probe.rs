@@ -97,10 +97,10 @@ fn recorded_leaf_cost_by_rate() {
 			)
 			.unwrap();
 			let inout = wrapped.observe_words(witness.inout());
-			zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+			let claim = zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+			wrapped.check_claim_in_gates(claim);
 			drop(inout);
-			let mut ch = wrapped.finish().unwrap();
-			ch.discard_delegated_claims();
+			let _ = wrapped.finish().unwrap();
 		}
 		let recorded: Recorded = recorder.build();
 		let record = t.elapsed();

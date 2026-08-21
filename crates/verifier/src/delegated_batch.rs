@@ -25,6 +25,14 @@
 //! a batching challenge `alpha` the N claims' weight tensors sum into one weight per operation,
 //! and the whole batch is `sum_op <basis_op, W_op>`.
 //!
+//! The widened reduction gives a term two shift slots, and a claim's point carries an eq run per
+//! slot. The argument still sumchecks one shift axis: it runs only over systems whose every term
+//! holds the identity in the outer slot ([`is_dischargeable`] refuses the rest), where the outer
+//! factor is the same for every term — the outer runs' eq weight at the identity,
+//! `eq_0(r_s_outer) * eq_0(r_v_outer)` — so it rides each claim's weight as a scalar coefficient
+//! instead of an axis. The terminal's basis pass fixes the outer runs at zero, whose eq tensor
+//! selects exactly the identity entry with weight one.
+//!
 //! ## The protocol
 //!
 //! 1. The verifier samples `alpha`. **The claims must already be bound to the channel's
@@ -73,7 +81,7 @@ use binius_ip::{
 	channel::IPVerifierChannel,
 	sumcheck::{SumcheckOutput, verify as verify_sumcheck},
 };
-use binius_math::multilinear::eq::{eq_ind, eq_ind_partial_eval_scalars};
+use binius_math::multilinear::eq::{eq_ind, eq_ind_partial_eval_scalars, eq_ind_zero};
 use binius_utils::checked_arithmetics::log2_ceil_usize;
 
 use crate::{
@@ -127,7 +135,7 @@ pub enum Error {
 /// The flat layout is the one [`MonsterEvalLayout`] fixes:
 ///
 /// ```text
-///   lambdas[4] | r_x' per operation.. | r_s | r_v | r_y | r_segment  ||  value
+///   lambdas[4] | r_x' per operation.. | r_s | r_v | r_s_outer | r_v_outer | r_y | r_segment  ||  value
 /// ```
 ///
 /// `r_w` keeps `r_y` and the trailing segment selector together, since every use here treats the
@@ -138,10 +146,15 @@ pub struct DelegatedClaim<F> {
 	pub lambdas: [F; 4],
 	/// Each operation's constraint point, same order.
 	pub r_x_primes: [Vec<F>; 4],
-	/// The shift-amount challenges.
+	/// The inner shift slot's amount challenges — the slot the batch sumchecks over.
 	pub r_s: Vec<F>,
-	/// The shift-variant challenges.
+	/// The inner shift slot's variant challenges.
 	pub r_v: Vec<F>,
+	/// The outer shift slot's amount challenges. A dischargeable system reads the outer slot only
+	/// at the identity, so these enter the weight as a scalar, not an axis.
+	pub r_s_outer: Vec<F>,
+	/// The outer shift slot's variant challenges.
+	pub r_v_outer: Vec<F>,
 	/// The word-index challenges with the segment selector on top: `r_y ++ [r_segment]`.
 	pub r_w: Vec<F>,
 	/// The claimed evaluation.
@@ -172,6 +185,8 @@ impl<F: Clone> DelegatedClaim<F> {
 		];
 		let r_s = take(layout.r_s_len);
 		let r_v = take(layout.r_v_len);
+		let r_s_outer = take(layout.r_s_len);
+		let r_v_outer = take(layout.r_v_len);
 		// `r_y` and the segment selector travel as one axis.
 		let r_w = take(layout.r_y_len + 1);
 		let value = take(1).pop()?;
@@ -181,6 +196,8 @@ impl<F: Clone> DelegatedClaim<F> {
 			r_x_primes,
 			r_s,
 			r_v,
+			r_s_outer,
+			r_v_outer,
 			r_w,
 			value,
 		})
@@ -323,10 +340,16 @@ impl<E: FieldOps> DelegatedClaim<E> {
 		inout: InoutSegment,
 	) -> BasisClaim<E> {
 		let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
+		// Every term of a dischargeable system holds the identity in its outer shift slot, so the
+		// claimed value factors as the outer runs' identity weight times the one-slot combination
+		// the batch proves. That factor is a function of the claim's own published point, so it
+		// rides the coefficient; a claim whose outer weight is zero can only claim zero.
+		let outer_identity =
+			eq_ind_zero(&self.r_s_outer) * eq_ind_zero(&self.r_v_outer);
 		let weights = live_operations(constraint_system, &layout)
 			.iter()
 			.map(|slot| OperationWeight {
-				coefficient: E::one(),
+				coefficient: outer_identity.clone(),
 				operand_scalars: powers(self.lambdas[slot.index].clone())
 					.skip(1)
 					.take(slot.arity)
@@ -501,12 +524,12 @@ pub fn validate_basis_claims<E>(
 ///   the caller absorbed) **before** this call samples the batching challenge.
 /// * `claims` is the full set for this constraint system at this level, in slot order — the same
 ///   order [`crate::delegated_claim::claims`] yields.
-pub fn verify_batched_discharge<F, C>(
-	constraint_system: &ConstraintSystem,
+pub fn verify_batched_discharge<'a, F, C>(
+	constraint_system: &'a ConstraintSystem,
 	inout: InoutSegment,
 	claims: &[DelegatedClaim<C::Elem>],
 	channel: &mut C,
-) -> Result<(), Error>
+) -> Result<CollapsedEvalClaim<'a, C::Elem>, Error>
 where
 	F: BinaryField,
 	C: IPVerifierChannel<F>,
@@ -523,9 +546,10 @@ where
 ///
 /// This is the whole argument: one batching challenge over every claim, one claimed sum per
 /// (group, live operation) pair whose total must equal the batched claim values, one degree-2
-/// sumcheck per pair, and one combined terminal — a single value through the channel's
-/// public-value seam covering every pair's basis evaluation, which is what a level publishes as
-/// its collapsed claim. Claims of different kinds and about different systems ride together;
+/// sumcheck per pair, and one combined terminal covering every pair's basis evaluation. The
+/// terminal is not checked here: it comes back as a [`CollapsedEvalClaim`] — the transcript's
+/// combined value with the function and inputs that recompute it — for the caller to discharge,
+/// or to publish as the level's own collapsed claim. Claims of different kinds and about different systems ride together;
 /// their lowerings ([`DelegatedClaim::to_basis_claim`], [`CollapsedClaim::to_basis_claim`]) said
 /// which groups each speaks for.
 ///
@@ -535,11 +559,11 @@ where
 ///   the caller's absorb, inherited ones by the observed statements that carry them, all before
 ///   the batching challenge is drawn.
 /// * `claims[i].groups` runs parallel to `groups`.
-pub fn verify_batched_basis_discharge<F, C>(
-	groups: &[(&ConstraintSystem, InoutSegment)],
+pub fn verify_batched_basis_discharge<'a, F, C>(
+	groups: &[(&'a ConstraintSystem, InoutSegment)],
 	claims: &[BasisClaim<C::Elem>],
 	channel: &mut C,
-) -> Result<(), Error>
+) -> Result<CollapsedEvalClaim<'a, C::Elem>, Error>
 where
 	F: BinaryField,
 	C: IPVerifierChannel<F>,
@@ -618,10 +642,11 @@ where
 		}
 	}
 
-	// The basis side, as ONE value: a fresh challenge combines the per-pair checks, and the
-	// combined basis evaluation goes through the channel's public-value seam — natively that is a
-	// monster-shaped pass per pair inside one call, in a circuit it is either constrained or left
-	// as this level's own collapsed claim, spanning every group.
+	// The basis side, as ONE claim: a fresh challenge combines the per-pair checks into a single
+	// value the transcript fixes, and tying that value to the groups' constraint systems — a
+	// monster-shaped pass per pair — is left to the holder. A native verifier checks it in the
+	// field; a recording either constrains it or publishes the pair as this level's own collapsed
+	// claim, spanning every group.
 	//
 	// The combining challenge must come AFTER every sumcheck: the per-pair terminal errors are
 	// fixed by then, so a random combination of them vanishing means each vanished. Summing the
@@ -639,13 +664,72 @@ where
 		inputs.push(weight_eval);
 		inputs.extend(point);
 	}
-	let combined_basis =
-		channel.compute_public_value(&inputs, BatchedBasisEvalFn::new(groups.to_vec()));
-	channel
-		.assert_zero(combined_eval - combined_basis)
-		.map_err(|_| Error::TerminalMismatch)?;
+	Ok(CollapsedEvalClaim {
+		eval_fn: BatchedBasisEvalFn::new(groups.to_vec()),
+		inputs,
+		claimed: combined_eval,
+	})
+}
 
-	Ok(())
+/// The batched terminal, still to be tied to the constraint systems.
+///
+/// [`verify_batched_basis_discharge`] closes every pair's sumcheck and leaves this behind: the
+/// combined terminal value its transcript fixed, with the function and inputs that recompute it
+/// from the groups' constraint systems. The sumchecks tie the claims to this one value;
+/// discharging this ties the value to the systems, so an undischarged claim leaves the whole
+/// batch unproven.
+///
+/// No prover message backs the value — it is the sumchecks' own combined terminal — so
+/// discharging is the check the old inline `assert_zero` performed, moved to where the holder
+/// can choose how to perform it: [`Self::check_native`] in the field, [`Self::check_symbolic`]
+/// in constraints, or publishing `inputs` and `claimed` as the level's own collapsed claim for
+/// [`discharge_collapsed`] to check one level up.
+///
+/// Dropping a claim drops a check, so it is `#[must_use]`.
+#[must_use]
+#[derive(Debug)]
+pub struct CollapsedEvalClaim<'a, E> {
+	/// Evaluates the combined basis from `inputs`.
+	pub eval_fn: BatchedBasisEvalFn<'a>,
+	/// The flat input `eval_fn` reads: the combining challenge, then each pair's weight
+	/// evaluation and terminal point — [`collapsed_input_len`] elements.
+	pub inputs: Vec<E>,
+	/// The combined terminal the sumchecks produced, which `eval_fn` must return.
+	pub claimed: E,
+}
+
+impl<F: BinaryField> CollapsedEvalClaim<'_, F> {
+	/// Discharges the claim in the field: evaluates the combined basis and compares.
+	pub fn check_native(self) -> Result<(), Error> {
+		if self.eval_fn.call_native(&self.inputs) == self.claimed {
+			Ok(())
+		} else {
+			Err(Error::TerminalMismatch)
+		}
+	}
+}
+
+impl<E> CollapsedEvalClaim<'_, E> {
+	/// Discharges the claim over `channel`'s elements: evaluates the combined basis there and
+	/// asserts it equals the claimed value — the discharge for a channel carrying elements as
+	/// wires, where the evaluation becomes a sub-circuit.
+	pub fn check_symbolic<F, C>(self, channel: &mut C) -> Result<(), Error>
+	where
+		F: BinaryField,
+		C: IPVerifierChannel<F, Elem = E>,
+		E: FieldOps<Scalar = F> + From<F>,
+	{
+		let Self {
+			eval_fn,
+			inputs,
+			claimed,
+		} = self;
+		let combined_basis = FieldFn::<F>::call::<E>(&eval_fn, &inputs);
+		channel
+			.assert_zero(combined_basis - claimed)
+			.map_err(|_| Error::TerminalMismatch)?;
+		Ok(())
+	}
 }
 
 /// Slot weights isolating one operation: the given weights there, zeros everywhere else.
@@ -804,6 +888,7 @@ fn words_to_elems(words: &[Word]) -> Vec<B128> {
 /// The weight evaluations ride as inputs rather than being recomputed so that the value is a
 /// function of this flat vector alone: a collapsed claim publishes exactly these inputs, and
 /// [`discharge_collapsed`] re-evaluates this function over them without needing the child claims.
+#[derive(Debug)]
 pub struct BatchedBasisEvalFn<'a> {
 	groups: Vec<(&'a ConstraintSystem, InoutSegment)>,
 }
@@ -848,7 +933,10 @@ impl<'a> BatchedBasisEvalFn<'a> {
 			};
 			let off_s = section_offsets[3] + layout.binmul_r_x_prime_len;
 			let off_v = off_s + layout.r_s_len;
-			let off_w = off_v + layout.r_v_len;
+			// The outer slot's runs stay at zero: a dischargeable system's terms all carry the
+			// identity outer shift, and the eq tensor at the zero point weights exactly that entry
+			// with one. `off_w` therefore skips both outer runs.
+			let off_w = off_v + layout.r_v_len + layout.r_s_len + layout.r_v_len;
 
 			for slot in live_operations(constraint_system, &layout) {
 				let rho_power = rho_powers.next().expect("powers are unbounded");

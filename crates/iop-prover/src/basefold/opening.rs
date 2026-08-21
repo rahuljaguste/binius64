@@ -3,6 +3,8 @@
 
 //! The core BaseFold opening protocol on the prover side.
 
+use std::ops::Deref;
+
 use binius_compute::Allocator;
 use binius_field::{BinaryField, PackedField};
 use binius_ip::mlecheck;
@@ -42,13 +44,13 @@ use crate::{fri::FRIFoldProver, merkle_channel::MerkleIPProverChannel};
 /// The final FRI value equals the final MLE-check value.
 /// The verifier asserts that equality when it runs the matching opening.
 #[allow(clippy::too_many_arguments)]
-pub fn prove_mlecheck_basefold<A, F, P, NTT, Channel>(
+pub fn prove_mlecheck_basefold<A, F, P, NTT, Channel, Data>(
 	witness: FieldVec<P, A>,
 	eval_point: &[F],
 	eval_claim: F,
 	batch_challenge: Option<F>,
 	outer_challenges: &[F],
-	mut fri_folder: FRIFoldProver<'_, F, P, NTT, Channel::Commitment>,
+	mut fri_folder: FRIFoldProver<'_, F, P, NTT, Channel::Commitment, Data>,
 	channel: &mut Channel,
 	alloc: &A,
 ) where
@@ -57,6 +59,7 @@ pub fn prove_mlecheck_basefold<A, F, P, NTT, Channel>(
 	P: PackedField<Scalar = F>,
 	NTT: AdditiveNTT<Field = F> + Sync,
 	Channel: MerkleIPProverChannel<F>,
+	Data: Deref<Target = [P]>,
 {
 	let _scope = tracing::debug_span!("Basefold MLE-check ZK (batched)").entered();
 
@@ -119,7 +122,7 @@ mod test {
 	use binius_math::{
 		FieldBuffer,
 		inner_product::inner_product_buffers,
-		line::extrapolate_line_packed,
+		line::extrapolate_line,
 		multilinear::eq::eq_ind_partial_eval,
 		ntt::{NeighborsLastSingleThread, domain_context::GaoMateerOnTheFly},
 		test_utils::{random_field_buffer, random_scalars},
@@ -175,8 +178,14 @@ mod test {
 		// Encode the interleaved (witness ‖ mask), generating the mask internally, and commit the
 		// codeword over the Merkle channel.
 		let mut commit_rng = StdRng::seed_from_u64(7);
-		let MaskedCodeword { codeword, mask } =
-			fri::encode_masked(&fri_params, 0, &ntt, witness.to_ref(), &mut commit_rng);
+		let MaskedCodeword { codeword, mask } = fri::encode_masked(
+			&fri_params,
+			0,
+			&ntt,
+			witness.to_ref(),
+			&mut commit_rng,
+			&GlobalAllocator,
+		);
 
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		let mut prover_channel =
@@ -193,7 +202,7 @@ mod test {
 		(witness_prime.as_mut(), mask.as_ref())
 			.into_par_iter()
 			.for_each(|(w, &m)| {
-				*w = extrapolate_line_packed(*w, m, gamma_broadcast);
+				*w = extrapolate_line(*w, m, gamma_broadcast);
 			});
 
 		let eval_point_eq = eq_ind_partial_eval::<P>(evaluation_point);

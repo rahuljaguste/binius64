@@ -110,10 +110,10 @@ mod timeline {
 	};
 
 	use binius_core::word::Word;
-	use binius_field::{BinaryField128bGhash as B128, util::FieldFn};
+	use binius_field::BinaryField128bGhash as B128;
 	use binius_iop::channel::{IOPVerifierChannel, OracleSpec, TransparentEvalFn};
 	use binius_ip::channel::{
-		IPVerifierChannel, WordIPVerifierChannel, pack_words_concrete, select_word, subset_sum_word,
+		IPVerifierChannel, WordIPVerifierChannel, n_packed_elems, select_word, subset_sum_word,
 	};
 	use binius_spartan_frontend::circuit_builder::{CircuitBuilder, ConstraintBuilder};
 	use binius_spartan_verifier::wrapper::circuit_elem::CircuitElem;
@@ -209,17 +209,11 @@ mod timeline {
 			}
 		}
 
-		fn compute_public_value(&mut self, inputs: &[Elem], f: impl FieldFn<B128>) -> Elem {
-			self.snap("cpv");
-			let out_wire = {
-				let mut builder = self.builder.borrow_mut();
-				let input_wires: Vec<_> = inputs
-					.iter()
-					.map(|elem| elem.to_wire(&mut builder))
-					.collect();
-				builder.hint_varsize(&input_wires, 1, move |vals| vec![f.call_native(vals)])[0]
-			};
-			CircuitElem::wire(&self.builder, out_wire)
+		fn recv_public_claim(&mut self) -> Result<Elem, binius_ip::channel::Error> {
+			self.snap("recv_public_claim");
+			// Mirror `IronSpartanBuilderChannel`: a claim arrives unencrypted, so it takes one
+			// inout wire and no precommit key.
+			Ok(self.alloc_inout_elem())
 		}
 	}
 
@@ -251,10 +245,12 @@ mod timeline {
 		}
 
 		fn pack_words(&mut self, words: &[Word]) -> Vec<Elem> {
-			let before = self.builder.borrow().probe_wire_counts().0;
-			let out = pack_words_concrete::<B128, Elem>(words);
-			self.derived_by_helper.2 += self.builder.borrow().probe_wire_counts().0 - before;
-			out
+			// Mirror `IronSpartanBuilderChannel`: the statement enters as inout wires, one per
+			// packed element, so the recorded system is not fixed to the statement it was built
+			// against. Nothing derived is allocated, so the helper tally stays untouched.
+			(0..n_packed_elems::<B128>(words.len()))
+				.map(|_| self.alloc_inout_elem())
+				.collect()
 		}
 	}
 
@@ -326,7 +322,9 @@ fn phase_timeline() {
 
 	let mut ch = timeline::TimelineChannel::new();
 	let inout = vec![Word::ZERO; n_inout];
-	verifier.verify(&inout, &mut ch).unwrap();
+	// The wiring claim is dropped: `ZKVerifier::verify` checks it natively over the public
+	// segment, so the outer system this probe measures carries nothing for it.
+	let _ = verifier.verify(&inout, &mut ch).unwrap();
 
 	let (final_mul, final_zero) = ch.final_counts();
 	let final_derived = ch.final_derived();
@@ -473,7 +471,8 @@ fn phase_probe() {
 			let verifier = IOPVerifier::new(cs, log_public_words);
 			record(&format!("{name} full inner verify"), move |ch| {
 				let inout = ch.observe_words(&vec![Word::ZERO; n_inout]);
-				verifier.verify(&inout, ch).unwrap();
+				// The wiring claim is checked outside the circuit; see `phase_timeline`.
+				let _ = verifier.verify(&inout, ch).unwrap();
 			})
 		};
 

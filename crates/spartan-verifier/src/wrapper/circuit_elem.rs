@@ -510,7 +510,7 @@ impl<F: Field, B: SquareTranspose<Field = F>> FieldOps for CircuitElem<F, B> {
 	where
 		Self::Scalar: ExtensionField<FSub>,
 	{
-		let degree = <F as ExtensionField<FSub>>::DEGREE;
+		let degree = F::DEGREE;
 		assert_eq!(elems.len(), degree);
 
 		if degree == 1 {

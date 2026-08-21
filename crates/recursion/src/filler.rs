@@ -5,7 +5,7 @@
 use std::{borrow::BorrowMut, marker::PhantomData};
 
 use binius_core::word::Word;
-use binius_field::{BinaryField128bGhash as B128, util::FieldFn};
+use binius_field::BinaryField128bGhash as B128;
 use binius_frontend::WitnessFiller;
 use binius_hash::binary_merkle_tree::HashSuite;
 use binius_iop::{
@@ -18,7 +18,6 @@ use binius_utils::{DeserializeBytes, FixedSizeSerializeBytes};
 use digest::Output;
 
 use crate::{
-	channel::PublicValuePolicy,
 	merkle_blake3::{DIGEST_WORDS, digest_words},
 	shared::Input,
 };
@@ -48,16 +47,6 @@ pub struct WitnessFillerChannel<'a, 'c, T, Challenger_, H: HashSuite> {
 	scheme: BinaryMerkleTreeScheme<B128, H>,
 	filler: &'a mut WitnessFiller<'c>,
 	wires: std::vec::IntoIter<Input>,
-	/// Must match the policy the build ran under, or the two disagree about which wires exist.
-	/// A mismatch is caught rather than silent: either a kind assertion fires or [`Self::finish`]
-	/// reports unfilled wires.
-	public_values: PublicValuePolicy,
-	/// The claims a delegating [`compute_public_value`] produced, as concrete values — the
-	/// counterpart of the builder channel's collection, for the replayer to hand to the native
-	/// batched-discharge prover.
-	///
-	/// [`compute_public_value`]: IPVerifierChannel::compute_public_value
-	delegated_claims: Vec<(Vec<B128>, B128)>,
 	_challenger_marker: PhantomData<Challenger_>,
 }
 
@@ -67,55 +56,28 @@ where
 {
 	/// Replays over a transcript, filling `wires` in the order the build recorded them.
 	pub fn new(transcript: T, filler: &'a mut WitnessFiller<'c>, wires: Vec<Input>) -> Self {
-		Self::with_public_value_policy(transcript, filler, wires, PublicValuePolicy::Constrain)
-	}
-
-	/// Replays against a build that took its computed public values as claims.
-	///
-	/// See [`PublicValuePolicy::Delegate`]; the circuit this fills is not sound on its own.
-	pub fn with_delegated_public_values(
-		transcript: T,
-		filler: &'a mut WitnessFiller<'c>,
-		wires: Vec<Input>,
-	) -> Self {
-		Self::with_public_value_policy(transcript, filler, wires, PublicValuePolicy::Delegate)
-	}
-
-	/// Replays against a build that kept its computed public values for an in-circuit batched
-	/// discharge.
-	///
-	/// See [`PublicValuePolicy::Collect`]; the claims come back from
-	/// [`Self::take_delegated_claims`] for the replayer to prove the batch over.
-	pub fn with_collected_public_values(
-		transcript: T,
-		filler: &'a mut WitnessFiller<'c>,
-		wires: Vec<Input>,
-	) -> Self {
-		Self::with_public_value_policy(transcript, filler, wires, PublicValuePolicy::Collect)
-	}
-
-	fn with_public_value_policy(
-		transcript: T,
-		filler: &'a mut WitnessFiller<'c>,
-		wires: Vec<Input>,
-		public_values: PublicValuePolicy,
-	) -> Self {
 		Self {
 			transcript,
 			scheme: BinaryMerkleTreeScheme::new(),
 			filler,
 			wires: wires.into_iter(),
-			public_values,
-			delegated_claims: Vec::new(),
 			_challenger_marker: PhantomData,
 		}
 	}
 
-	/// Hands over the claims the replay produced, as concrete values, in the order it reached
-	/// them — the filler-side counterpart of the builder channel's
-	/// [`take_delegated_claims`](crate::Binius64BuilderChannel::take_delegated_claims).
-	pub fn take_delegated_claims(&mut self) -> Vec<(Vec<B128>, B128)> {
-		std::mem::take(&mut self.delegated_claims)
+	/// Fills the inout wires a published claim occupies, in the order the build published them.
+	///
+	/// The counterpart of [`Binius64BuilderChannel::publish_claim`]: the build pinned inout
+	/// copies of the claim's point and value after its run, so a replay writes the concrete
+	/// values — from the `WiringEvalClaim` its own `verify` returned, or from a batched
+	/// discharge's collapsed claim — into those wires at the same point in the walk.
+	///
+	/// [`Binius64BuilderChannel::publish_claim`]: crate::Binius64BuilderChannel::publish_claim
+	pub fn fill_published_claim(&mut self, inputs: &[B128], value: B128) {
+		for &input in inputs {
+			self.fill_elem("public_value_input", input);
+		}
+		self.fill_elem("public_value", value);
 	}
 
 	/// Absorbs values into the transcript's Fiat-Shamir state without filling any wire.
@@ -225,30 +187,6 @@ where
 		// unsatisfiable circuit.
 		self.transcript.borrow_mut().assert_zero(val)
 	}
-
-	fn compute_public_value(&mut self, inputs: &[B128], f: impl FieldFn<B128>) -> B128 {
-		let value = self.transcript.borrow_mut().compute_public_value(inputs, f);
-		match self.public_values {
-			// The build evaluated this symbolically, so it recorded no wire and none is filled.
-			PublicValuePolicy::Constrain => {}
-			// The build took a claim. It named the point first and the value after, so fill in
-			// that order — the cursor is what keeps the two runs aligned.
-			PublicValuePolicy::Delegate => {
-				for &input in inputs {
-					self.fill_elem("public_value_input", input);
-				}
-				self.fill_elem("public_value", value);
-				self.delegated_claims.push((inputs.to_vec(), value));
-			}
-			// The build kept the claim internal: its point is the verifier's own wires, already
-			// filled wherever they came from, so only the free value wire is filled here.
-			PublicValuePolicy::Collect => {
-				self.fill_elem("public_value", value);
-				self.delegated_claims.push((inputs.to_vec(), value));
-			}
-		}
-		value
-	}
 }
 
 impl<T, Challenger_, H> WordIPVerifierChannel<B128>
@@ -298,17 +236,6 @@ where
 	B128: FixedSizeSerializeBytes,
 {
 	type Commitment = TranscriptMerkleCommitment<Output<H::LeafHash>>;
-
-	/// Fills the free value wires a collecting wrapped recording allocated, and keeps the claim.
-	///
-	/// The wrapped channel's own `compute_public_value` sites reach the filler through this hook
-	/// rather than the policy-gated `compute_public_value`, because the two kinds of site pair
-	/// with different recordings: this hook pairs with the WRAPPER's policy, the gated path with
-	/// the channel policy this filler was constructed with (the outer recording's).
-	fn collect_public_value(&mut self, inputs: &[B128], value: B128) {
-		self.fill_elem("public_value", value);
-		self.delegated_claims.push((inputs.to_vec(), value));
-	}
 
 	fn recv_merkle_commitment(
 		&mut self,

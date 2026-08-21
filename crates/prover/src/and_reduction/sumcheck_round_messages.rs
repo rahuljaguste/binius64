@@ -18,6 +18,19 @@ use itertools::izip;
 use super::ntt_lookup::NTTLookup;
 
 /// Number of big field zerocheck challenges whose equality indicator is expanded per window.
+///
+/// This value controls a memory-versus-parallelism trade-off.
+///
+/// Doubling it doubles the number of precomputed multiplication tables built for one call.
+/// Each table holds 256 field elements.
+/// That is real, measurable memory cost.
+///
+/// Doubling it also doubles the number of words handled together in one parallel chunk of the
+/// round message computation.
+/// That makes the parallel work coarser-grained.
+///
+/// Halving it shrinks both costs.
+/// The price is building more, smaller tables and chunks.
 const N_FIXED_LARGE_CHALLENGES: usize = 4;
 
 /// Generates a univariate polynomial for the sumcheck protocol in AND constraint reduction.
@@ -74,6 +87,13 @@ const N_FIXED_LARGE_CHALLENGES: usize = 4;
 /// # Type Parameters
 ///
 /// * `F` - The challenge field type (must be a binary field)
+///
+/// # Panics
+///
+/// Panics if any of the following don't hold:
+/// - `big_field_challenges.len() == log_words.saturating_sub(N_FIXED_SMALL_CHALLENGES)`
+/// - `a_words.len() == b_words.len()`
+/// - `a_words.len() <= 1 << log_words`
 pub fn univariate_round_message_extension_domain<F>(
 	log_words: usize,
 	a_words: &[Word],
@@ -87,6 +107,8 @@ where
 	const N_FIXED_SMALL_CHALLENGES: usize = PROVER_SMALL_FIELD_ZEROCHECK_CHALLENGES.len();
 
 	const LOG_CHUNK_SIZE: usize = N_FIXED_SMALL_CHALLENGES + N_FIXED_LARGE_CHALLENGES;
+
+	const CHUNK_SIZE: usize = 1 << LOG_CHUNK_SIZE;
 
 	assert_eq!(big_field_challenges.len(), log_words.saturating_sub(N_FIXED_SMALL_CHALLENGES));
 	assert_eq!(a_words.len(), b_words.len());
@@ -106,8 +128,6 @@ where
 	let (eq_ind_fixed_large, extra_challenges) = eq_ind_fixed_large(big_field_challenges);
 	let outer_weight_mul_maps = eq_ind_fixed_large.map(B8ToExtMulMap::new);
 	let eq_ind_extra = eq_ind_partial_eval::<F>(extra_challenges);
-
-	const CHUNK_SIZE: usize = 1 << LOG_CHUNK_SIZE;
 
 	let a_chunks_iter = padded_chunks::<CHUNK_SIZE>(a_words);
 	let b_chunks_iter = padded_chunks::<CHUNK_SIZE>(b_words);
@@ -250,7 +270,7 @@ fn padded_chunks<const CHUNK_SIZE: usize>(
 }
 
 /// Represents a precomputed multiplication map by an extension field constant for
-/// [`B8`].`
+/// [`B8`].
 ///
 /// Multiplication by a constant for a binary field is an $\mathbb{F}_2$-linear transform. For small
 /// inputs, such as $\mathbb{F}_{2^8}$ elements, this can be represented by a small lookup table.
@@ -357,7 +377,7 @@ mod test {
 
 		for n_words in windowing_shapes() {
 			let [a, b] = array::from_fn(|_| {
-				repeat_with(|| Word(rng.random::<u64>()))
+				repeat_with(|| Word(rng.random()))
 					.take(n_words)
 					.collect::<Vec<_>>()
 			});

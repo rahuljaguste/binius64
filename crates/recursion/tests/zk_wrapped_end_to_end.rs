@@ -15,9 +15,10 @@
 //! the values that fill the circuit come from a run that actually verified the proof, and the
 //! public vector the outer verification consumed is the one the outer proof was made against.
 //!
-//! The outer-level `compute_public_value` (the public wiring evaluation) runs under the
-//! `Constrain` policy here on purpose: it reads every element of the outer public vector in
-//! recorded gates, which is what makes a public vector assembled into the wrong slots fail
+//! The outer public wiring evaluation runs in recorded gates by construction — the Spartan
+//! verifier evaluates it inline over channel elements — and the inner wiring claim is discharged
+//! in gates too (`check_claim_in_gates`). Both read every element of the outer public vector in
+//! recorded arithmetic, which is what makes a public vector assembled into the wrong slots fail
 //! populate rather than pass silently. These tests are therefore sensitive to the exact
 //! misalignment failure the generators' silent-write behavior would otherwise hide.
 
@@ -124,10 +125,14 @@ fn record(fx: &ZkFixture, statement: &[Word]) -> Recorded {
 	)
 	.expect("the channel specs straddle exactly as the ZK verifier laid them out");
 	let inout = wrapped.observe_words(statement);
-	fx.zk
+	let claim = fx
+		.zk
 		.inner_iop_verifier()
 		.verify(&inout, &mut wrapped)
 		.expect("the symbolic run records rather than checks, so it cannot fail");
+	// The inner wiring claim, discharged in recorded gates — the constrained baseline this
+	// end-to-end pins.
+	wrapped.check_claim_in_gates(claim);
 	wrapped
 		.finish()
 		.expect("recording the outer verification cannot fail either")
@@ -161,10 +166,25 @@ fn replay(
 	)
 	.unwrap();
 	let inout = wrapped.observe_words(statement);
-	fx.zk
+	let claim = fx
+		.zk
 		.inner_iop_verifier()
 		.verify(&inout, &mut wrapped)
 		.unwrap();
+	// The native discharge, exactly as `ZKVerifier::verify` performs it: the claim and its
+	// inputs are public wires, so the equality is between values this replay already holds.
+	let public_value = |elem| {
+		wrapped
+			.public_value(elem)
+			.expect("a public claim and its inputs are public wires")
+	};
+	binius_verifier::protocols::shift::WiringEvalClaim {
+		inputs: claim.inputs.iter().map(public_value).collect(),
+		claimed: public_value(&claim.claimed),
+		eval_fn: claim.eval_fn,
+	}
+	.check_native()
+	.unwrap();
 	wrapped.finish().unwrap().finish();
 	transcript.finalize().unwrap();
 }

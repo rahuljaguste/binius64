@@ -166,7 +166,11 @@ fn record(proved: &Proved) -> Recorded {
 		.verifier
 		.iop_verifier()
 		.verify(&inout, &mut channel)
-		.expect("the symbolic run records rather than checks, so it cannot fail");
+		.expect("the symbolic run records rather than checks, so it cannot fail")
+		// Constrained: the wiring claim is discharged in recorded gates, which is what makes
+		// this the sound-but-inner-proportional baseline.
+		.check_symbolic(&mut channel)
+		.expect("recording the discharge cannot fail");
 	channel.finish().unwrap().build()
 }
 
@@ -187,6 +191,8 @@ fn replay(proved: &Proved, recorded: &Recorded, filler: &mut WitnessFiller) {
 		.verifier
 		.iop_verifier()
 		.verify(&inout, &mut channel)
+		.unwrap()
+		.check_symbolic(&mut channel)
 		.unwrap();
 	channel.finish().unwrap().finish();
 }
@@ -307,40 +313,44 @@ fn a_tampered_committed_vector_leaves_the_circuit_unsatisfied() {
 
 /// Records the verifier run with computed public values left as claims.
 fn record_delegated(proved: &Proved) -> Recorded {
-	let builder_channel = Binius64BuilderChannel::with_delegated_public_values();
+	let builder_channel = Binius64BuilderChannel::new();
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
 		.create_channel(builder_channel);
 	let inout = channel.observe_words(proved.witness.inout());
-	proved
+	let claim = proved
 		.verifier
 		.iop_verifier()
 		.verify(&inout, &mut channel)
 		.expect("the symbolic run records rather than checks, so it cannot fail");
-	channel.finish().unwrap().build()
+	let mut inner = channel.finish().unwrap();
+	inner.publish_claim(&claim.inputs, &claim.claimed);
+	drop(claim);
+	inner.build()
 }
 
 /// Replays against a delegated build, writing the claimed values into their wires.
 fn replay_delegated(proved: &Proved, recorded: &Recorded, filler: &mut WitnessFiller) {
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-	let filler_channel =
-		WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
-			&mut transcript,
-			filler,
-			recorded.inputs.clone(),
-		);
+	let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+		&mut transcript,
+		filler,
+		recorded.inputs.clone(),
+	);
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
 		.create_channel(filler_channel);
 	let inout = channel.observe_words(proved.witness.inout());
-	proved
+	let claim = proved
 		.verifier
 		.iop_verifier()
 		.verify(&inout, &mut channel)
 		.unwrap();
-	channel.finish().unwrap().finish();
+	let mut inner = channel.finish().unwrap();
+	inner.fill_published_claim(&claim.inputs, claim.claimed);
+	inner.finish();
 }
 
 /// Delegating the computed public values leaves a circuit the replay still satisfies, and shows
@@ -672,13 +682,21 @@ fn record_aggregate(proofs: &[Proved], delegate: bool) -> Recorded {
 			.iop_compiler()
 			.create_channel(recorder.channel());
 		let inout = channel.observe_words(proved.witness.inout());
-		proved
+		let claim = proved
 			.verifier
 			.iop_verifier()
 			.verify(&inout, &mut channel)
 			.expect("the symbolic run records rather than checks, so it cannot fail");
-		// Dropped here, so the builder is free by the time `build` reclaims it.
-		let _ = channel.finish().unwrap();
+		if delegate {
+			let mut inner = channel.finish().unwrap();
+			inner.publish_claim(&claim.inputs, &claim.claimed);
+		} else {
+			claim
+				.check_symbolic(&mut channel)
+				.expect("recording the discharge cannot fail");
+			// Dropped here, so the builder is free by the time `build` reclaims it.
+			let _ = channel.finish().unwrap();
+		}
 	}
 	recorder.build()
 }
@@ -693,30 +711,30 @@ fn replay_aggregate(
 	let mut remaining = recorded.inputs.clone();
 	for proved in proofs {
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
-		let filler_channel = if delegate {
-			WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::with_delegated_public_values(
-				&mut transcript,
-				filler,
-				remaining,
-			)
-		} else {
-			WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
-				&mut transcript,
-				filler,
-				remaining,
-			)
-		};
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3HashSuite>::new(
+			&mut transcript,
+			filler,
+			remaining,
+		);
 		let mut channel = proved
 			.verifier
 			.iop_compiler()
 			.create_channel(filler_channel);
 		let inout = channel.observe_words(proved.witness.inout());
-		proved
+		let claim = proved
 			.verifier
 			.iop_verifier()
 			.verify(&inout, &mut channel)
 			.unwrap();
-		remaining = channel.finish().unwrap().into_remaining();
+		let mut inner = channel.finish().unwrap();
+		if delegate {
+			inner.fill_published_claim(&claim.inputs, claim.claimed);
+		} else {
+			// The constrained build discharged the claim in gates; the replay's own values
+			// already satisfy them, and the equality holds natively too.
+			claim.check_native().unwrap();
+		}
+		remaining = inner.into_remaining();
 	}
 	assert!(remaining.is_empty(), "{} recorded wires went unfilled", remaining.len());
 }

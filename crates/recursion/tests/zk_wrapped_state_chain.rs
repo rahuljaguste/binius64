@@ -134,12 +134,15 @@ fn record_leaf(zk: &ZKVerifier<Blake3HashSuite>, recorder: &AggregationRecorder,
 		ZKWrappedBuilderChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
 			.expect("the channel specs straddle as the ZK verifier laid them out");
 	let inout = wrapped.observe_words(statement);
-	zk.inner_iop_verifier()
+	let claim = zk
+		.inner_iop_verifier()
 		.verify(&inout, &mut wrapped)
 		.expect("the symbolic run records rather than checks");
+	// The inner wiring claim, discharged in recorded gates: the chain binding under test sits on
+	// sound leaves.
+	wrapped.check_claim_in_gates(claim);
 	drop(inout);
-	let mut channel = wrapped.finish().expect("recording cannot fail");
-	channel.discard_delegated_claims();
+	let _ = wrapped.finish().expect("recording cannot fail");
 }
 
 fn replay_leaves(fx: &ZkFixture, leaves: &[&Leaf], recorded: &Recorded, filler: &mut WitnessFiller) {
@@ -159,9 +162,22 @@ fn replay_leaves(fx: &ZkFixture, leaves: &[&Leaf], recorded: &Recorded, filler: 
 		)
 		.unwrap();
 		let inout = wrapped.observe_words(leaf.witness.inout());
-		fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
-		let mut filler_channel = wrapped.finish().unwrap();
-		filler_channel.take_delegated_claims();
+		let claim = fx.zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+		// The native discharge, exactly as `ZKVerifier::verify` performs it: the claim and its
+		// inputs are public wires, so the equality is between values the replay already holds.
+		let public_value = |elem| {
+			wrapped
+				.public_value(elem)
+				.expect("a public claim and its inputs are public wires")
+		};
+		binius_verifier::protocols::shift::WiringEvalClaim {
+			inputs: claim.inputs.iter().map(public_value).collect(),
+			claimed: public_value(&claim.claimed),
+			eval_fn: claim.eval_fn,
+		}
+		.check_native()
+		.unwrap();
+		let filler_channel = wrapped.finish().unwrap();
 		remaining = filler_channel.into_remaining();
 		transcript.finalize().unwrap();
 	}

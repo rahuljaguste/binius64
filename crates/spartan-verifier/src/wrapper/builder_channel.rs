@@ -9,12 +9,14 @@ use std::{
 };
 
 use binius_core::word::Word;
-use binius_field::{BinaryField, BinaryField1b, ExtensionField, Field, util::FieldFn};
+use binius_field::{BinaryField, Field};
 use binius_iop::channel::{IOPVerifierChannel, OracleSpec, TransparentEvalFn};
-use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, subset_sum_word};
+use binius_ip::channel::{
+	IPVerifierChannel, WordIPVerifierChannel, n_packed_elems, select_word, subset_sum_word,
+};
 use binius_spartan_frontend::circuit_builder::{CircuitBuilder, ConstraintBuilder};
 
-use super::{circuit_elem::CircuitElem, word::WrapperWord};
+use super::circuit_elem::CircuitElem;
 
 /// A channel that symbolically executes a verifier, building up an IronSpartan constraint system.
 ///
@@ -76,6 +78,13 @@ impl<F: Field> IPVerifierChannel<F> for IronSpartanBuilderChannel<F> {
 		Ok(inout - key)
 	}
 
+	fn recv_public_claim(&mut self) -> Result<Self::Elem, binius_ip::channel::Error> {
+		// A claim is public, so the wrapped prover sends it unencrypted: one inout wire, no
+		// precommit key. What it leaves behind is a public-derivable wire, which is what the
+		// checks reading it need it to be.
+		Ok(self.alloc_inout_elem())
+	}
+
 	fn sample(&mut self) -> Self::Elem {
 		self.alloc_inout_elem()
 	}
@@ -105,79 +114,37 @@ impl<F: Field> IPVerifierChannel<F> for IronSpartanBuilderChannel<F> {
 			}
 		}
 	}
-
-	fn compute_public_value(&mut self, inputs: &[Self::Elem], f: impl FieldFn<F>) -> Self::Elem {
-		// The function is an arbitrary native computation the constraint system cannot replay, so
-		// its result enters as a single derived public wire (a one-output `hint_varsize`,
-		// computed from the public inputs, emitting no constraints) rather than a sub-circuit's
-		// worth of constraints. Symbolically we only allocate the wire; the value is filled
-		// concretely by the instance/witness channels, which recompute it via their own
-		// `hint_varsize`.
-		let out_wire = {
-			let mut builder = self.builder.borrow_mut();
-			let input_wires: Vec<_> = inputs
-				.iter()
-				.map(|elem| elem.to_wire(&mut builder))
-				.collect();
-			builder.hint_varsize(&input_wires, 1, move |vals| vec![f.call_native(vals)])[0]
-		};
-		CircuitElem::wire(&self.builder, out_wire)
-	}
 }
 
-impl<F: BinaryField + ExtensionField<BinaryField1b>> WordIPVerifierChannel<F>
-	for IronSpartanBuilderChannel<F>
-{
-	type Word = WrapperWord<F, ConstraintBuilder<F>>;
+impl<F: BinaryField> WordIPVerifierChannel<F> for IronSpartanBuilderChannel<F> {
+	type Word = Word;
 
-	/// Introduces the statement on wires.
-	///
-	/// The values are ignored: this runs once per constraint system, before any instance exists, so
-	/// what it is handed is a placeholder. Allocating here is what keeps the recorded circuit
-	/// independent of the statement — the trait's own description of the method, and what the
-	/// wrapper previously failed to do by handing the placeholder straight back.
-	///
-	/// The outer verifier rebinds the public inputs, so the wrapper records no Fiat-Shamir state.
-	fn observe_words(&mut self, words: &[Word]) -> Vec<Self::Word> {
-		words
-			.iter()
-			.map(|_| WrapperWord::Symbolic(self.alloc_inout_elem()))
+	// The outer verifier rebinds the public inputs, so the wrapper records no Fiat-Shamir state.
+	fn observe_words(&mut self, words: &[Word]) -> Vec<Word> {
+		words.to_vec()
+	}
+
+	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Word) -> Self::Elem {
+		// The word is concrete, so which elements the sum runs over is settled while building.
+		subset_sum_word(elems, *word)
+	}
+
+	fn select(&mut self, elems: &[Self::Elem], word: &Word) -> Self::Elem {
+		select_word(elems, *word)
+	}
+
+	fn sample_bits(&mut self, _bits: usize) -> Word {
+		Word::ZERO
+	}
+
+	fn pack_words(&mut self, words: &[Word]) -> Vec<Self::Elem> {
+		// The words are the statement, and this circuit is built once to be reused across every
+		// statement, so the packed elements cannot be settled here: a constant would fix the
+		// statement it was built against into the circuit. They enter as inout wires instead, which
+		// `ZKWrappedVerifierChannel` and `ReplayChannel` fill with the concrete packing.
+		(0..n_packed_elems::<F>(words.len()))
+			.map(|_| self.alloc_inout_elem())
 			.collect()
-	}
-
-	fn subset_sum(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
-		// The index is sampled, so which elements the sum runs over is settled while building.
-		subset_sum_word(elems, concrete(word, "subset_sum"))
-	}
-
-	fn select(&mut self, elems: &[Self::Elem], word: &Self::Word) -> Self::Elem {
-		select_word(elems, concrete(word, "select"))
-	}
-
-	fn sample_bits(&mut self, _bits: usize) -> Self::Word {
-		WrapperWord::Concrete(Word::ZERO)
-	}
-
-	fn pack_words(&mut self, words: &[Self::Word]) -> Vec<Self::Elem> {
-		super::word::pack_words(words)
-	}
-}
-
-/// The concrete value of a word the protocol fixes, for the operations that index by it.
-///
-/// Sampled indices are concrete on this channel, so this always succeeds. It is a named failure
-/// rather than a silent one because the alternative — reaching here with the statement — would
-/// otherwise index the circuit by per-instance data.
-fn concrete<F: Field, B: binius_spartan_frontend::circuit_builder::CircuitBuilder<Field = F>>(
-	word: &WrapperWord<F, B>,
-	method: &str,
-) -> Word {
-	match word {
-		WrapperWord::Concrete(word) => *word,
-		WrapperWord::Symbolic(_) => panic!(
-			"{method} indexes by a word, so the word must be one the protocol fixes; a statement \
-			 word here would make the recorded circuit depend on the instance"
-		),
 	}
 }
 

@@ -84,7 +84,9 @@ fn fingerprint(cs: &ConstraintSystem, statement: Word) -> (usize, usize, usize, 
 
 	let mut channel = IronSpartanBuilderChannel::<B128>::new();
 	let observed = channel.observe_words(&inout);
-	verifier
+	// The wiring claim is dropped: this fingerprints the recorded system, and the claim's check
+	// lives outside the circuit, so it contributes nothing to what is fingerprinted.
+	let _ = verifier
 		.verify(&observed, &mut channel)
 		.expect("a symbolic run records rather than checks, so it cannot fail");
 	let (outer, _layout) = compile(channel.finish());
