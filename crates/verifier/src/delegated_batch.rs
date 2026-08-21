@@ -26,12 +26,24 @@
 //! and the whole batch is `sum_op <basis_op, W_op>`.
 //!
 //! The widened reduction gives a term two shift slots, and a claim's point carries an eq run per
-//! slot. The argument still sumchecks one shift axis: it runs only over systems whose every term
-//! holds the identity in the outer slot ([`is_batch_dischargeable`] refuses the rest), where the
-//! outer factor is the same for every term — the outer runs' eq weight at the identity,
-//! `eq_0(r_s_outer) * eq_0(r_v_outer)` — so it rides each claim's weight as a scalar coefficient
-//! instead of an axis. The terminal's basis pass fixes the outer runs at zero, whose eq tensor
-//! selects exactly the identity entry with weight one.
+//! slot. **Both are axes here.** The argument used to sumcheck the inner slot alone and read the
+//! outer at its identity: the outer factor was then the same for every term — the outer runs' eq
+//! weight at the identity, `eq_0(r_s_outer) * eq_0(r_v_outer)` — so it could ride each claim's
+//! weight as a scalar, and the terminal's basis pass could fix the outer runs at zero, whose eq
+//! tensor selects that one entry with weight one.
+//!
+//! That factoring holds only when every term sits at the identity, and upstream's compiler emits
+//! `sar(shl(x, 63), 63)` as a single doubly-shifted term rather than materialising the
+//! intermediate. Measured, that is 30% of a plain CRC-64's terms and 15% of a BLAKE3 Merkle
+//! opening's, the latter across twelve distinct outer shifts — so the restriction excluded the
+//! circuits this exists to aggregate, and running the one-axis argument once per distinct outer
+//! shift would not have scaled either.
+//!
+//! So each operation's sumcheck runs `2 * LOG_SHIFT_COUNT` shift rounds instead of one slot's,
+//! binding the outer variant and amount before the inner ones. The prover's first phase pays for
+//! it in one place: its `(variant, amount)` marginal becomes a joint table over both slots,
+//! `SHIFT_COUNT^2` entries rather than `SHIFT_COUNT`, since a term's basis is not rank-one across
+//! the slots even though its *weight* is.
 //!
 //! ## The protocol
 //!
@@ -81,15 +93,12 @@ use binius_ip::{
 	channel::IPVerifierChannel,
 	sumcheck::{SumcheckOutput, verify as verify_sumcheck},
 };
-use binius_math::multilinear::eq::{eq_ind, eq_ind_partial_eval_scalars, eq_ind_zero};
+use binius_math::multilinear::eq::{eq_ind, eq_ind_partial_eval_scalars};
 use binius_utils::checked_arithmetics::log2_ceil_usize;
 
-use crate::{
-	delegated_claim::is_batch_dischargeable,
-	protocols::shift::{
-		BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, MonsterEvalLayout, MonsterOperandScalars,
-		ZERO_ARITY, evaluate_monster_basis, evaluate_monster_basis_in,
-	},
+use crate::protocols::shift::{
+	BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, MonsterEvalLayout, MonsterOperandScalars, ZERO_ARITY,
+	evaluate_monster_basis, evaluate_monster_basis_in,
 };
 
 /// Why a batched discharge was rejected, or could not run.
@@ -113,9 +122,6 @@ pub enum Error {
 	/// The channel ran dry or rejected an assertion outside the two named checks.
 	#[error("channel error: {0}")]
 	Channel(#[from] binius_ip::channel::Error),
-	/// The constraint system carries a term the terminal basis evaluation cannot read.
-	#[error("the constraint system holds a doubly-shifted term, which discharging cannot evaluate")]
-	Unsupported,
 	/// A collapsed claim is not the length this constraint system's terminal layout calls for.
 	#[error("the collapsed claim does not fit this constraint system's terminal layout")]
 	MalformedCollapsedClaim,
@@ -225,10 +231,19 @@ impl OperationSlot {
 	/// The slot's total sumcheck variable count.
 	///
 	/// The axes are, from the low index positions up: the operand slot, the constraint index, the
-	/// word index with its segment selector, the shift amount, and the shift variant. The rounds
-	/// bind them in the opposite order.
+	/// word index with its segment selector, then a shift run per slot — the inner amount and
+	/// variant, then the outer amount and variant. The rounds bind them in the opposite order, so
+	/// the outer variant goes first and the operand slot last.
+	///
+	/// Both shift slots are genuine axes. They were not always: the argument used to run over the
+	/// inner slot alone and read the outer at its identity, which is sound only for a system whose
+	/// every term is singly shifted. Upstream's compiler emits `sar(shl(x, 63), 63)` as one
+	/// doubly-shifted term, so that restriction excluded a plain CRC-64.
 	pub const fn n_vars(&self, layout: &MonsterEvalLayout) -> usize {
-		self.log_arity + self.r_x_prime_len + (layout.r_y_len + 1) + layout.r_s_len + layout.r_v_len
+		self.log_arity
+			+ self.r_x_prime_len
+			+ (layout.r_y_len + 1)
+			+ 2 * (layout.r_s_len + layout.r_v_len)
 	}
 }
 
@@ -283,10 +298,14 @@ pub struct OperationWeight<E> {
 	pub x: Vec<E>,
 	/// The word-and-segment-axis point.
 	pub w: Vec<E>,
-	/// The shift-amount-axis point.
+	/// The inner slot's shift-amount-axis point.
 	pub s: Vec<E>,
-	/// The shift-variant-axis point.
+	/// The inner slot's shift-variant-axis point.
 	pub v: Vec<E>,
+	/// The outer slot's shift-amount-axis point.
+	pub s_outer: Vec<E>,
+	/// The outer slot's shift-variant-axis point.
+	pub v_outer: Vec<E>,
 }
 
 impl<E: FieldOps> OperationWeight<E> {
@@ -295,7 +314,17 @@ impl<E: FieldOps> OperationWeight<E> {
 	/// `eq_kk` is the expansion of the terminal's operand-axis section; the operand scalars dot
 	/// against it, which is the small vector's multilinear extension there — for lambda powers,
 	/// the power map's MLE, which is where the monster's non-linearity in lambda lives.
-	fn eval_at(&self, eq_kk: &[E], x_star: &[E], w_star: &[E], s_star: &[E], v_star: &[E]) -> E {
+	#[allow(clippy::too_many_arguments)]
+	fn eval_at(
+		&self,
+		eq_kk: &[E],
+		x_star: &[E],
+		w_star: &[E],
+		s_star: &[E],
+		v_star: &[E],
+		s_outer_star: &[E],
+		v_outer_star: &[E],
+	) -> E {
 		let operand_mle = self
 			.operand_scalars
 			.iter()
@@ -307,6 +336,8 @@ impl<E: FieldOps> OperationWeight<E> {
 			* eq_ind(&self.x, x_star)
 			* eq_ind(&self.s, s_star)
 			* eq_ind(&self.v, v_star)
+			* eq_ind(&self.s_outer, s_outer_star)
+			* eq_ind(&self.v_outer, v_outer_star)
 			* eq_ind(&self.w, w_star)
 	}
 }
@@ -340,15 +371,14 @@ impl<E: FieldOps> DelegatedClaim<E> {
 		inout: InoutSegment,
 	) -> BasisClaim<E> {
 		let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
-		// Every term of a dischargeable system holds the identity in its outer shift slot, so the
-		// claimed value factors as the outer runs' identity weight times the one-slot combination
-		// the batch proves. That factor is a function of the claim's own published point, so it
-		// rides the coefficient; a claim whose outer weight is zero can only claim zero.
-		let outer_identity = eq_ind_zero(&self.r_s_outer) * eq_ind_zero(&self.r_v_outer);
+		// Both shift slots are axes, so the claim's outer runs are equality points like its inner
+		// ones and the coefficient carries nothing. This used to be the other way round: the outer
+		// runs collapsed to the scalar `eq_0(r_s_outer) * eq_0(r_v_outer)`, which is the identity
+		// entry's weight and is correct only when every term sits at that entry.
 		let weights = live_operations(constraint_system, &layout)
 			.iter()
 			.map(|slot| OperationWeight {
-				coefficient: outer_identity.clone(),
+				coefficient: E::one(),
 				operand_scalars: powers(self.lambdas[slot.index].clone())
 					.skip(1)
 					.take(slot.arity)
@@ -357,6 +387,8 @@ impl<E: FieldOps> DelegatedClaim<E> {
 				w: self.r_w.clone(),
 				s: self.r_s.clone(),
 				v: self.r_v.clone(),
+				s_outer: self.r_s_outer.clone(),
+				v_outer: self.r_v_outer.clone(),
 			})
 			.collect();
 		let mut groups = vec![Vec::new(); n_groups];
@@ -450,7 +482,9 @@ impl<E: FieldOps> CollapsedClaim<E> {
 					let (kk, rest) = point.split_at(slot.log_arity);
 					let (x, rest) = rest.split_at(slot.r_x_prime_len);
 					let (w, rest) = rest.split_at(layout.r_y_len + 1);
-					let (s, v) = rest.split_at(layout.r_s_len);
+					let (s, rest) = rest.split_at(layout.r_s_len);
+					let (v, rest) = rest.split_at(layout.r_v_len);
+					let (s_outer, v_outer) = rest.split_at(layout.r_s_len);
 					OperationWeight {
 						coefficient: rho_power * weight_eval,
 						operand_scalars: eq_ind_partial_eval_scalars(kk)[..slot.arity].to_vec(),
@@ -458,6 +492,8 @@ impl<E: FieldOps> CollapsedClaim<E> {
 						w: w.to_vec(),
 						s: s.to_vec(),
 						v: v.to_vec(),
+						s_outer: s_outer.to_vec(),
+						v_outer: v_outer.to_vec(),
 					}
 				})
 				.collect();
@@ -568,15 +604,6 @@ where
 	C: IPVerifierChannel<F>,
 	C::Elem: FieldOps<Scalar = F> + From<F>,
 {
-	// The same guard the one-by-one discharge applies, for the same reason: the terminal basis
-	// evaluation asserts on a doubly-shifted term, and a library entry point taking the
-	// constraint systems as parameters must error rather than abort. Checked before anything
-	// touches the channel.
-	for &(constraint_system, _) in groups {
-		if !is_batch_dischargeable(constraint_system) {
-			return Err(Error::Unsupported);
-		}
-	}
 	if claims.is_empty() || groups.is_empty() {
 		return Err(Error::NoClaims);
 	}
@@ -623,7 +650,9 @@ where
 				let (kk_star, rest) = point.split_at(slot.log_arity);
 				let (x_star, rest) = rest.split_at(slot.r_x_prime_len);
 				let (w_star, rest) = rest.split_at(layout.r_y_len + 1);
-				let (s_star, v_star) = rest.split_at(layout.r_s_len);
+				let (s_star, rest) = rest.split_at(layout.r_s_len);
+				let (v_star, rest) = rest.split_at(layout.r_v_len);
+				let (s_outer_star, v_outer_star) = rest.split_at(layout.r_s_len);
 
 				// The claims' side: one equality-indicator product per claim speaking for this
 				// group, silence contributing zero.
@@ -631,9 +660,15 @@ where
 				std::iter::zip(claims, &alpha_powers)
 					.filter(|(claim, _)| !claim.groups[group].is_empty())
 					.map(|(claim, alpha_power)| {
-						claim.groups[group][position]
-							.eval_at(&eq_kk, x_star, w_star, s_star, v_star)
-							* alpha_power
+						claim.groups[group][position].eval_at(
+							&eq_kk,
+							x_star,
+							w_star,
+							s_star,
+							v_star,
+							s_outer_star,
+							v_outer_star,
+						) * alpha_power
 					})
 					.sum::<C::Elem>()
 			};
@@ -797,11 +832,6 @@ pub fn discharge_collapsed(
 	groups: &[(&ConstraintSystem, InoutSegment)],
 	elems: &[B128],
 ) -> Result<(), Error> {
-	for &(constraint_system, _) in groups {
-		if !is_batch_dischargeable(constraint_system) {
-			return Err(Error::Unsupported);
-		}
-	}
 	if elems.len() != collapsed_input_len(groups) + 1 {
 		return Err(Error::MalformedCollapsedClaim);
 	}
@@ -933,10 +963,12 @@ impl<'a> BatchedBasisEvalFn<'a> {
 			};
 			let off_s = section_offsets[3] + layout.binmul_r_x_prime_len;
 			let off_v = off_s + layout.r_s_len;
-			// The outer slot's runs stay at zero: a dischargeable system's terms all carry the
-			// identity outer shift, and the eq tensor at the zero point weights exactly that entry
-			// with one. `off_w` therefore skips both outer runs.
-			let off_w = off_v + layout.r_v_len + layout.r_s_len + layout.r_v_len;
+			// The outer slot's runs are filled from the terminal like the inner ones. They used to
+			// stay at zero, whose eq tensor selects the identity entry with weight one — right
+			// only for a system with no doubly-shifted term in it.
+			let off_s_outer = off_v + layout.r_v_len;
+			let off_v_outer = off_s_outer + layout.r_s_len;
+			let off_w = off_v_outer + layout.r_v_len;
 
 			for slot in live_operations(constraint_system, &layout) {
 				let rho_power = rho_powers.next().expect("powers are unbounded");
@@ -948,7 +980,9 @@ impl<'a> BatchedBasisEvalFn<'a> {
 				let (kk_star, rest) = point.split_at(slot.log_arity);
 				let (x_star, rest) = rest.split_at(slot.r_x_prime_len);
 				let (w_star, rest) = rest.split_at(layout.r_y_len + 1);
-				let (s_star, v_star) = rest.split_at(layout.r_s_len);
+				let (s_star, rest) = rest.split_at(layout.r_s_len);
+				let (v_star, rest) = rest.split_at(layout.r_v_len);
+				let (s_outer_star, v_outer_star) = rest.split_at(layout.r_s_len);
 
 				// The pair's basis at its terminal point: the flat monster point with this
 				// operation's sections filled, the lambda slots dead, and the group's other
@@ -958,6 +992,8 @@ impl<'a> BatchedBasisEvalFn<'a> {
 					.clone_from_slice(x_star);
 				flat[off_s..off_s + layout.r_s_len].clone_from_slice(s_star);
 				flat[off_v..off_v + layout.r_v_len].clone_from_slice(v_star);
+				flat[off_s_outer..off_s_outer + layout.r_s_len].clone_from_slice(s_outer_star);
+				flat[off_v_outer..off_v_outer + layout.r_v_len].clone_from_slice(v_outer_star);
 				flat[off_w..off_w + layout.r_y_len + 1].clone_from_slice(w_star);
 				let eq_kk = eq_ind_partial_eval_scalars(kk_star);
 
@@ -1022,39 +1058,37 @@ mod tests {
 		}
 	}
 
-	/// A system the *batch* cannot read is refused with an error, never an abort — and the
-	/// per-claim walk reads the same system rather than refusing it.
+	/// A genuine shift pair is read by BOTH dischargers, not refused by either.
 	///
-	/// The two domains differ on purpose. The batch factors the outer slot's weight out as one
-	/// scalar, which a genuine pair breaks; the per-claim walk evaluates both slots directly. That
-	/// difference is load-bearing: upstream's compiler emits `Sll(63) then Sar(63)` for the
-	/// broadcast-LSB idiom, so a shared pair-free domain would leave a plain CRC-64 dischargeable
-	/// by neither path. `batched_discharge.rs` pins the working end of it on a real aggregate.
+	/// It used to be refused by both, then — once the per-claim walk's guard came off — by the
+	/// batch alone. Neither is true now: the batch sumchecks the outer slot as an axis, so a
+	/// doubly-shifted system is inside what it proves and it runs on into its shape checks.
 	///
-	/// Such a system is not malformed, so the batch must return rather than kill the process — it
-	/// takes the system as a deployment parameter, and a wrong one is an error, not a panic.
+	/// What those checks then say is all this can assert from the verifier crate, which has no
+	/// prover: an empty claim set is `NoClaims`, and a walk with an empty statement is `TooShort`.
+	/// Both are the *shape* refusals, reached only by getting past a guard that is no longer
+	/// there. The load-bearing evidence is `batched_discharge.rs`, which proves and discharges a
+	/// real CRC-64 aggregate whose terms are 30% `Sll(63) then Sar(63)`.
 	#[test]
-	fn the_batch_refuses_a_shift_pair_and_the_per_claim_walk_does_not() {
+	fn a_shift_pair_is_read_by_both_dischargers() {
 		let cs = doubly_shifted_system();
 		cs.validate()
 			.expect("a genuine shift pair is a well-formed system");
 		assert!(
-			!is_batch_dischargeable(&cs),
+			cs.and_constraints[0].0[0][0].is_doubly_shifted(),
 			"the fixture must carry a pair, or neither half below says anything"
 		);
 
-		// The batched discharge refuses before touching the channel, so an empty transcript and an
-		// empty claim set suffice.
+		// The batched discharge reaches its own shape check rather than refusing on the pair.
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), Vec::new());
 		let claims: [DelegatedClaim<B128>; 0] = [];
 		assert!(matches!(
 			verify_batched_discharge(&cs, InoutSegment::Public, &claims, &mut transcript),
-			Err(Error::Unsupported)
+			Err(Error::NoClaims)
 		));
 
-		// The one-by-one walk reaches its shape checks instead of refusing on the pair. An empty
-		// statement cannot hold the claim this system calls for, so `TooShort` is what a walk that
-		// got past the guard reports — and it is what proves the guard is no longer there.
+		// The one-by-one walk likewise: an empty statement cannot hold the claim this system
+		// calls for, which is what a walk that got past a guard reports.
 		assert!(matches!(
 			discharge_tree(
 				&[Level {

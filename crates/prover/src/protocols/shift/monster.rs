@@ -8,9 +8,7 @@ use binius_core::{ShiftVariant, constraint_system::Shift, word::Word};
 use binius_field::{BinaryField, Field, PackedField, WideMul};
 use binius_math::{FieldBuffer, FieldVec, multilinear::eq::eq_ind_partial_eval};
 use binius_utils::{checked_arithmetics::log2_ceil_usize, rayon::prelude::*};
-use binius_verifier::protocols::shift::{
-	BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, LOG_SHIFT_VARIANT_COUNT, ZERO_ARITY,
-};
+use binius_verifier::protocols::shift::{BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, ZERO_ARITY};
 use tracing::instrument;
 
 use super::{
@@ -53,20 +51,6 @@ impl<F: Field> OuterSlotWeights<F> {
 		Self {
 			variant: eq_ind_partial_eval::<F>(&outer.variant),
 			amount: eq_ind_partial_eval::<F>(&outer.amount),
-		}
-	}
-
-
-	/// The weights that select the identity and reject every other outer shift.
-	///
-	/// This is the equality indicator at the all-zero point, where no challenges were drawn over
-	/// the outer axes.
-	/// Every key's outer slot holds [`Shift::IDENTITY`], spelled `(Sll, 0)`.
-	/// So a well-formed key weighs one, and the scalars match what a single-shift reduction builds.
-	fn identity_selecting() -> Self {
-		Self {
-			variant: eq_ind_partial_eval::<F>(&[F::ZERO; LOG_SHIFT_VARIANT_COUNT]),
-			amount: eq_ind_partial_eval::<F>(&[F::ZERO; Word::LOG_BITS]),
 		}
 	}
 
@@ -503,6 +487,8 @@ impl<P: PackedField, A: Allocator> MonsterMultilinear<P, A> {
 		scale: F,
 		r_s: &[F],
 		r_v: &[F],
+		r_s_outer: &[F],
+		r_v_outer: &[F],
 	) -> Self
 	where
 		F: BinaryField,
@@ -523,9 +509,15 @@ impl<P: PackedField, A: Allocator> MonsterMultilinear<P, A> {
 		//
 		// So one table per slot suffices, at `2 * SHIFT_COUNT` entries instead of `SHIFT_COUNT^2`.
 		//
-		// Challenges are drawn over the inner axes only, so the outer slot sits at the all-zero
-		// point. There the indicator selects the identity, the only outer shift a key may carry.
-		let outer = OuterSlotWeights::<F>::identity_selecting();
+		// The outer slot carries its own challenge point. It used to sit at the all-zero point,
+		// where the indicator selects the identity — right only while every key's outer slot held
+		// `Shift::IDENTITY`. Passing the run's own outer challenges is what lets a doubly-shifted
+		// key be weighed rather than excluded. An all-zero point still reproduces the old
+		// behaviour exactly, so a caller with no outer axis loses nothing.
+		let outer = OuterSlotWeights::<F>::new(&ShiftChallenge::new(
+			r_s_outer.to_vec(),
+			r_v_outer.to_vec(),
+		));
 
 		// The scalars of one operation, laid out with the operand index innermost so that the
 		// `arity` weights for one `key.dense_shift_idx` form a contiguous chunk that
@@ -675,8 +667,8 @@ impl<P: PackedField, A: Allocator> MonsterMultilinear<P, A> {
 mod tests {
 	use binius_compute::GlobalAllocator;
 	use binius_core::constraint_system::{
-		AndConstraint, BmulConstraint, ConstraintSystem, ImulConstraint, InoutSegment, Operand,
-		ShiftedValueIndex, ValueIndex, ZeroConstraint,
+		AndConstraint, BmulConstraint, Composition, ConstraintSystem, ImulConstraint, InoutSegment,
+		Operand, ShiftedValueIndex, ValueIndex, ZeroConstraint,
 	};
 	use binius_field::{
 		AESTowerField8b, BinaryField128bGhash, PackedBinaryGhash2x128b, Random, util::powers,
@@ -685,6 +677,7 @@ mod tests {
 		BinarySubspace, inner_product::inner_product_buffers, multilinear::eq::eq_ind_partial_eval,
 		test_utils::random_scalars, univariate::lagrange_evals,
 	};
+	use binius_verifier::protocols::shift::LOG_SHIFT_VARIANT_COUNT;
 	use binius_verifier::protocols::shift::{MonsterEvalLayout, evaluate_monster};
 	use proptest::prelude::*;
 	use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -875,9 +868,31 @@ mod tests {
 					}
 					// A genuine shift: the amount starts at one, since a zero amount spells the
 					// identity and only `plain` is its canonical form.
-					let variant = ShiftVariant::ALL[rng.random_range(0..ShiftVariant::ALL.len())];
-					let amount = rng.random_range(1..variant.max_amount()) as u8;
-					ShiftedValueIndex::single(value, Shift { variant, amount })
+					let shift = |rng: &mut StdRng| {
+						let variant =
+							ShiftVariant::ALL[rng.random_range(0..ShiftVariant::ALL.len())];
+						let amount = rng.random_range(1..variant.max_amount()) as u8;
+						Shift { variant, amount }
+					};
+					let inner = shift(rng);
+					if rng.random_range(0..3) == 0 {
+						// A genuine pair, the shape upstream's compiler emits for
+						// `sar(shl(x, 63), 63)`. Without these the outer slot is only ever read at
+						// its identity entry, and a build that indexed the outer axis wrongly
+						// would still match.
+						//
+						// Not every pair is one: two shifts that compose into a single shift, or
+						// into zero, are not canonical and `validate` rejects them. `compose` is
+						// the validator's own predicate, so ask it rather than guess, and fall
+						// back to the lone shift if a few draws do not find a genuine pair.
+						for _ in 0..16 {
+							let outer = shift(rng);
+							if Shift::compose(inner, outer) == Composition::Pair {
+								return ShiftedValueIndex::new(value, [inner, outer]);
+							}
+						}
+					}
+					ShiftedValueIndex::single(value, inner)
 				})
 				.collect()
 		};
@@ -934,6 +949,21 @@ mod tests {
 
 		for cs in [&full, &no_muls] {
 			for inout in [InoutSegment::Public, InoutSegment::Hidden] {
+				// Non-vacuity: the outer axis is only exercised past its identity entry if the
+				// fixture carries a genuine pair. `random_operand` gives up after a few draws when
+				// none composes, so this is a real possibility rather than a formality.
+				let pairs = cs
+					.and_constraints
+					.iter()
+					.flat_map(|constraint| constraint.0.iter())
+					.flat_map(|operand| operand.iter())
+					.filter(|svi| svi.is_doubly_shifted())
+					.count();
+				assert!(
+					pairs > 0,
+					"the fixture must carry a shift pair, or the outer axis is untested"
+				);
+
 				let key_collection = build_key_collection(cs, inout);
 				let layout = MonsterEvalLayout::for_constraint_system(cs, inout);
 
@@ -946,6 +976,8 @@ mod tests {
 				];
 				let r_s = random_scalars::<F>(&mut rng, layout.r_s_len);
 				let r_v = random_scalars::<F>(&mut rng, layout.r_v_len);
+				let r_s_outer = random_scalars::<F>(&mut rng, layout.r_s_len);
+				let r_v_outer = random_scalars::<F>(&mut rng, layout.r_v_len);
 				let r_y = random_scalars::<F>(&mut rng, layout.r_y_len);
 				let r_segment = F::random(&mut rng);
 
@@ -977,6 +1009,8 @@ mod tests {
 						scale,
 						&r_s,
 						&r_v,
+						&r_s_outer,
+						&r_v_outer,
 					)
 				};
 				let combined = build(F::ONE).into_combined(&GlobalAllocator);
@@ -987,11 +1021,12 @@ mod tests {
 				let w_tensor = eq_ind_partial_eval::<P>(&w_point);
 				let got = inner_product_buffers(&combined, &w_tensor);
 
-				// The verifier's function of the flat published point. The decoupled build weighs
-				// the outer slot at the identity, which is the eq weight the all-zero outer runs
-				// give — the batched terminal's convention for a dischargeable system.
-				let zero_outer_s = vec![F::ZERO; layout.r_s_len];
-				let zero_outer_v = vec![F::ZERO; layout.r_v_len];
+				// The verifier's function of the flat published point, at the SAME outer
+				// challenges the build was given. Those used to be all-zero on both sides, which
+				// weighs the outer slot at its identity — the only entry a singly-shifted system
+				// occupies. Drawing them at random is what makes this a cross-check over both
+				// slots: the fixture carries genuine pairs, so an outer axis indexed wrongly on
+				// either side moves one of these and not the other.
 				let point = [
 					&lambdas[..],
 					&r_x_primes[0],
@@ -1000,8 +1035,8 @@ mod tests {
 					&r_x_primes[3],
 					&r_s,
 					&r_v,
-					&zero_outer_s,
-					&zero_outer_v,
+					&r_s_outer,
+					&r_v_outer,
 					&r_y,
 					&[r_segment],
 				]

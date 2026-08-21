@@ -86,8 +86,12 @@ const OPERATIONS: [Operation; 4] = [
 	Operation::BinMul,
 ];
 
-/// The number of variables the first phase binds: the shift variant, then the shift amount.
-const VS_ROUNDS: usize = LOG_SHIFT_VARIANT_COUNT + Word::LOG_BITS;
+/// The variables one shift slot contributes: its variant above its amount.
+const SLOT_ROUNDS: usize = LOG_SHIFT_VARIANT_COUNT + Word::LOG_BITS;
+
+/// The number of variables the first phase binds: both slots' variant-and-amount runs, the outer
+/// slot's above the inner's, so the rounds bind the outer variant first and the inner amount last.
+const VS_ROUNDS: usize = 2 * SLOT_ROUNDS;
 
 /// One claim's expansions for one operation of one group.
 struct PreparedWeight<F: Field> {
@@ -100,14 +104,20 @@ struct PreparedWeight<F: Field> {
 	/// The word-and-segment tensor: public words addressed at the base of the low half, hidden at
 	/// the base of the high half.
 	eq_w: Vec<F>,
-	/// The shift-amount tensor.
+	/// The inner slot's shift-amount tensor.
 	eq_s: Vec<F>,
-	/// The shift-variant tensor.
+	/// The inner slot's shift-variant tensor.
 	eq_v: Vec<F>,
+	/// The outer slot's shift-amount tensor.
+	eq_s_outer: Vec<F>,
+	/// The outer slot's shift-variant tensor.
+	eq_v_outer: Vec<F>,
 	/// The unexpanded points, for the transitions' equality-indicator evaluations at the bound
 	/// challenges.
 	s: Vec<F>,
 	v: Vec<F>,
+	s_outer: Vec<F>,
+	v_outer: Vec<F>,
 	w: Vec<F>,
 }
 
@@ -120,8 +130,12 @@ impl<F: BinaryField> PreparedWeight<F> {
 			eq_w: eq_ind_partial_eval_scalars(&weight.w),
 			eq_s: eq_ind_partial_eval_scalars(&weight.s),
 			eq_v: eq_ind_partial_eval_scalars(&weight.v),
+			eq_s_outer: eq_ind_partial_eval_scalars(&weight.s_outer),
+			eq_v_outer: eq_ind_partial_eval_scalars(&weight.v_outer),
 			s: weight.s.clone(),
 			v: weight.v.clone(),
+			s_outer: weight.s_outer.clone(),
+			v_outer: weight.v_outer.clone(),
 			w: weight.w.clone(),
 		}
 	}
@@ -243,10 +257,7 @@ pub fn prove_batched_basis_discharge<F, Channel>(
 		}
 	}
 
-	let sums = states
-		.iter()
-		.map(|(.., sum)| *sum)
-		.collect::<Vec<_>>();
+	let sums = states.iter().map(|(.., sum)| *sum).collect::<Vec<_>>();
 	channel.send_many(&sums);
 
 	for (group, position, slot, included, pairs, sum) in states {
@@ -293,6 +304,17 @@ fn variant_amount_pair<F: BinaryField>(
 ) -> [Buffer<F>; 2] {
 	let operation = OPERATIONS[slot.index];
 	let scale = alpha_power * weight.coefficient;
+
+	/// One slot's cell index: the amount in the low six variables, the variant above, matching
+	/// the shift reduction's own shift-scalar indexing.
+	const fn slot_cell(variant: usize, amount: usize) -> usize {
+		variant * Word::BITS + amount
+	}
+
+	// The joint table over both slots, the outer slot's run above the inner's. A term's basis is
+	// NOT rank-one across the slots — each key lands in one `(inner, outer)` cell and different
+	// keys land in different ones — so unlike the weight side this cannot be kept as two tables.
+	// That is the whole price of the second axis: `SHIFT_COUNT^2` cells instead of `SHIFT_COUNT`.
 	let mut marginal = vec![F::ZERO; 1 << VS_ROUNDS];
 	for (segment, base) in segments_with_bases(key_collection, layout) {
 		for (word, range) in segment.key_ranges.iter().enumerate() {
@@ -300,19 +322,18 @@ fn variant_amount_pair<F: BinaryField>(
 				if key.operation != operation {
 					continue;
 				}
+				// Every key is read, doubly shifted or not. This used to drop the ones whose outer
+				// slot was not the identity, which is what confined the argument to one axis.
 				let [inner, outer] = segment.dense_shift_enc.decode(key.dense_shift_idx as usize);
-				// The reduction reads only the inner shift; a doubly-shifted key's outer weight
-				// is zero in the monster, so it contributes nothing here either.
-				if !outer.is_identity() {
-					continue;
-				}
 				let acc = key.accumulate(
 					&segment.constraint_indices,
 					&weight.eq_x,
 					&weight.operand_scalars,
 				);
-				marginal[(inner.variant as usize) * Word::BITS + inner.amount as usize] +=
-					weight.eq_w[base + word] * acc;
+				let cell = slot_cell(outer.variant as usize, outer.amount as usize)
+					* (1 << SLOT_ROUNDS)
+					+ slot_cell(inner.variant as usize, inner.amount as usize);
+				marginal[cell] += weight.eq_w[base + word] * acc;
 			}
 		}
 	}
@@ -320,12 +341,19 @@ fn variant_amount_pair<F: BinaryField>(
 		*cell *= scale;
 	}
 
-	// The weight table shares the marginal's layout: the amount in the low six variables, the
-	// variant above, matching the shift reduction's own shift-scalar indexing.
-	let weights = weight
-		.eq_v
+	// The weight side shares the marginal's layout. It *is* rank-one across the slots — a key's
+	// sequence weight factorizes — so this is the outer product of the four runs, in the same
+	// order the cells are indexed.
+	let slot_table = |eq_v: &[F], eq_s: &[F]| {
+		eq_v.iter()
+			.flat_map(|&v| eq_s.iter().map(move |&s| v * s))
+			.collect::<Vec<_>>()
+	};
+	let inner_table = slot_table(&weight.eq_v, &weight.eq_s);
+	let outer_table = slot_table(&weight.eq_v_outer, &weight.eq_s_outer);
+	let weights = outer_table
 		.iter()
-		.flat_map(|&eq_v| weight.eq_s.iter().map(move |&eq_s| eq_v * eq_s))
+		.flat_map(|&outer| inner_table.iter().map(move |&inner| outer * inner))
 		.collect::<Vec<_>>();
 
 	[
@@ -368,6 +396,18 @@ struct OpBatchProver<'a, F: BinaryField> {
 	stage: Option<Stage<F>>,
 }
 
+/// The first phase's bound challenges, split into the four runs the later phases evaluate at.
+struct ShiftPoint<F> {
+	/// The inner slot's amount run.
+	s: Vec<F>,
+	/// The inner slot's variant run.
+	v: Vec<F>,
+	/// The outer slot's amount run.
+	s_outer: Vec<F>,
+	/// The outer slot's variant run.
+	v_outer: Vec<F>,
+}
+
 /// Which phase the prover is in.
 enum Stage<F: BinaryField> {
 	/// Phases 1 and 2: one `(marginal, weight)` pair per claim, round messages summed.
@@ -389,23 +429,35 @@ impl<F: BinaryField> OpBatchProver<'_, F> {
 	///
 	/// The rounds bound the variant first, so reversing each run turns binding order into
 	/// coordinate order.
-	fn vs_point(&self) -> (Vec<F>, Vec<F>) {
-		let v_star = self.challenges[..LOG_SHIFT_VARIANT_COUNT]
-			.iter()
-			.rev()
-			.copied()
-			.collect::<Vec<_>>();
-		let s_star = self.challenges[LOG_SHIFT_VARIANT_COUNT..VS_ROUNDS]
-			.iter()
-			.rev()
-			.copied()
-			.collect::<Vec<_>>();
-		(s_star, v_star)
+	fn vs_point(&self) -> ShiftPoint<F> {
+		// Binding order is highest variable first, and the cells run
+		// `[outer variant | outer amount | inner variant | inner amount]` from the top, so the
+		// challenges arrive in exactly that order. Reversing each run turns it into coordinate
+		// order.
+		let run = |range: std::ops::Range<usize>| {
+			self.challenges[range]
+				.iter()
+				.rev()
+				.copied()
+				.collect::<Vec<_>>()
+		};
+		let v_len = LOG_SHIFT_VARIANT_COUNT;
+		ShiftPoint {
+			v_outer: run(0..v_len),
+			s_outer: run(v_len..SLOT_ROUNDS),
+			v: run(SLOT_ROUNDS..SLOT_ROUNDS + v_len),
+			s: run(SLOT_ROUNDS + v_len..VS_ROUNDS),
+		}
 	}
 
 	/// Enters phase 2: the word-and-segment rounds, over per-claim monster multilinears.
 	fn word_stage(&self, claim: F) -> Stage<F> {
-		let (s_star, v_star) = self.vs_point();
+		let ShiftPoint {
+			s: s_star,
+			v: v_star,
+			s_outer: s_outer_star,
+			v_outer: v_outer_star,
+		} = self.vs_point();
 		let zero_scalars = OPERATIONS.map(|operation| vec![F::ZERO; operation_arity(operation)]);
 		let one = [F::ONE];
 
@@ -419,7 +471,9 @@ impl<F: BinaryField> OpBatchProver<'_, F> {
 				let scale = alpha_power
 					* weight.coefficient
 					* eq_ind(&weight.s, &s_star)
-					* eq_ind(&weight.v, &v_star);
+					* eq_ind(&weight.v, &v_star)
+					* eq_ind(&weight.s_outer, &s_outer_star)
+					* eq_ind(&weight.v_outer, &v_outer_star);
 				// The decoupled monster, isolated to this pair's operation by zero operand weights
 				// on the others. The group's other live operations lend their constraint tensors —
 				// a key of another operation reads its tensor before its zero weight annihilates
@@ -457,6 +511,8 @@ impl<F: BinaryField> OpBatchProver<'_, F> {
 					scale,
 					&s_star,
 					&v_star,
+					&s_outer_star,
+					&v_outer_star,
 				)
 				.into_combined(&GLOBAL);
 				let eq_w = FieldBuffer::from_values_in(&GLOBAL, &weight.eq_w);
@@ -485,7 +541,12 @@ impl<F: BinaryField> OpBatchProver<'_, F> {
 	/// Enters phase 3: the basis folded to a dense `(slot, constraint)` table, the claim weights
 	/// collapsed into the one combined table, and the shared prover over their product.
 	fn final_stage(&self, claim: F) -> Stage<F> {
-		let (s_star, v_star) = self.vs_point();
+		let ShiftPoint {
+			s: s_star,
+			v: v_star,
+			s_outer: s_outer_star,
+			v_outer: v_outer_star,
+		} = self.vs_point();
 		let w_star = self.challenges[VS_ROUNDS..VS_ROUNDS + self.layout.r_y_len + 1]
 			.iter()
 			.rev()
@@ -494,6 +555,8 @@ impl<F: BinaryField> OpBatchProver<'_, F> {
 
 		let eq_s_star = eq_ind_partial_eval_scalars(&s_star);
 		let eq_v_star = eq_ind_partial_eval_scalars(&v_star);
+		let eq_s_outer_star = eq_ind_partial_eval_scalars(&s_outer_star);
+		let eq_v_outer_star = eq_ind_partial_eval_scalars(&v_outer_star);
 		let eq_w_star = eq_ind_partial_eval_scalars(&w_star);
 
 		// The basis, folded at every bound axis: each key scatters its challenge weight over its
@@ -506,13 +569,15 @@ impl<F: BinaryField> OpBatchProver<'_, F> {
 					if key.operation != self.operation {
 						continue;
 					}
+					// Both slots weigh the key, so a doubly-shifted one is folded rather than
+					// dropped. The sequence weight factorizes across the slots, which is why two
+					// tables suffice here even though the phase-1 marginal needed their product.
 					let [inner, outer] =
 						segment.dense_shift_enc.decode(key.dense_shift_idx as usize);
-					if !outer.is_identity() {
-						continue;
-					}
 					let key_weight = eq_v_star[inner.variant as usize]
 						* eq_s_star[inner.amount as usize]
+						* eq_v_outer_star[outer.variant as usize]
+						* eq_s_outer_star[outer.amount as usize]
 						* eq_w_star[base + word];
 					for entry in &segment.constraint_indices
 						[key.range.start as usize..key.range.end as usize]
@@ -533,6 +598,8 @@ impl<F: BinaryField> OpBatchProver<'_, F> {
 				* weight.coefficient
 				* eq_ind(&weight.s, &s_star)
 				* eq_ind(&weight.v, &v_star)
+				* eq_ind(&weight.s_outer, &s_outer_star)
+				* eq_ind(&weight.v_outer, &v_outer_star)
 				* eq_ind(&weight.w, &w_star);
 			for (x, &eq_x_entry) in weight.eq_x.iter().enumerate() {
 				let row = coefficient * eq_x_entry;
@@ -564,7 +631,6 @@ const fn operation_arity(operation: Operation) -> usize {
 		Operation::BinMul => BINMUL_ARITY,
 	}
 }
-
 
 impl<F: BinaryField> SumcheckProver<F> for OpBatchProver<'_, F> {
 	fn n_vars(&self) -> usize {

@@ -491,10 +491,18 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	let recorded = recorder.build();
 
 	// --- replay: the three proofs, then the batch over its own native proof ---
-	let replay_all = |tamper_batch_proof: bool| -> (binius_frontend::WitnessFiller<'_>, Vec<u8>) {
+	// Each child's slice of the recorded input list, as the replay consumes it. The corruption
+	// cases below need to reach inside one child's run, and the list itself carries no boundary.
+	let mut child_spans: Vec<std::ops::Range<usize>> = Vec::new();
+	let replay_all = |tamper_batch_proof: bool,
+	                  spans: Option<&mut Vec<std::ops::Range<usize>>>|
+	 -> (binius_frontend::WitnessFiller<'_>, Vec<u8>) {
 		let mut filler = recorded.circuit.new_witness_filler();
 		let mut remaining = recorded.inputs.clone();
 		let mut claims: Vec<(Vec<B128>, B128)> = Vec::new();
+		let total = recorded.inputs.len();
+		let mut spans = spans;
+		let mut consumed = 0usize;
 		for proved in &proofs {
 			let mut transcript =
 				VerifierTranscript::new(StdChallenger::default(), proved.proof.clone());
@@ -515,6 +523,11 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 				.unwrap();
 			claims.push((claim.inputs, claim.claimed));
 			remaining = channel.finish().unwrap().into_remaining();
+			let now = total - remaining.len();
+			if let Some(spans) = spans.as_deref_mut() {
+				spans.push(consumed..now);
+			}
+			consumed = now;
 		}
 		assert_eq!(claims.len(), proofs.len());
 
@@ -561,7 +574,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 		(filler, batch_proof)
 	};
 
-	let (mut filler, _batch_proof) = replay_all(false);
+	let (mut filler, _batch_proof) = replay_all(false, Some(&mut child_spans));
 	recorded
 		.circuit
 		.populate_wire_witness(&mut filler)
@@ -675,26 +688,54 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	// dishonest proof for the corrupted set, and `two_level_chain.rs` fails under the same
 	// gate-deletion. Both flip when the gate goes, so the coverage exists — it is just not here.
 	//
-	// The children's claim values are the first `public_value` wires (two per claim, low half
-	// first); the batch section's collapsed value comes after them.
+	// Under `Collect` a child publishes NOTHING, so its claim value is not on a `public_value`
+	// wire — there are exactly two of those, and they are this level's own collapsed value. This
+	// block asserted otherwise for as long as it was unreachable, the batched discharge having
+	// refused the constraint system before the test got here.
+	//
+	// What a child's claim value is, is the last element its run received: `recv_public_claim` is
+	// the final read of a verify, so it is the last `recv_one` pair of that child's span. The
+	// spans come from the replay, which consumes the recorded inputs child by child.
 	let claim_value_wires: Vec<_> = recorded
 		.inputs
 		.iter()
 		.filter(|input| input.kind == "public_value")
 		.collect();
-	assert!(claim_value_wires.len() >= 2 * proofs.len() + 2);
-	for child in 0..proofs.len() {
-		let (mut filler, _) = replay_all(false);
-		let wire = claim_value_wires[2 * child].wire;
+	assert_eq!(
+		claim_value_wires.len(),
+		2,
+		"a Collect level publishes one claim: its own collapsed value"
+	);
+
+	// This level's own published claim, moved.
+	{
+		let (mut filler, _) = replay_all(false, None);
+		let wire = claim_value_wires[0].wire;
 		filler[wire] = Word(filler[wire].0 ^ 1);
 		recorded
 			.circuit
 			.populate_wire_witness(&mut filler)
-			.expect_err("a corrupted child claim must leave the circuit unsatisfiable");
+			.expect_err("a moved collapsed claim must leave the circuit unsatisfiable");
+	}
+
+	// And each child's own claim value, inside its span.
+	assert_eq!(child_spans.len(), proofs.len(), "one span per child");
+	for (child, span) in child_spans.iter().enumerate() {
+		let claim = recorded.inputs[span.clone()]
+			.iter()
+			.filter(|input| input.kind == "recv_one")
+			.next_back()
+			.expect("a child's run receives its wiring claim last");
+		let (mut filler, _) = replay_all(false, None);
+		filler[claim.wire] = Word(filler[claim.wire].0 ^ 1);
+		assert!(
+			recorded.circuit.populate_wire_witness(&mut filler).is_err(),
+			"child {child}'s corrupted claim must leave the circuit unsatisfiable"
+		);
 	}
 
 	// --- and so does a corrupted batch message, past the claims themselves ---
-	let (mut filler, _) = replay_all(true);
+	let (mut filler, _) = replay_all(true, None);
 	recorded
 		.circuit
 		.populate_wire_witness(&mut filler)
