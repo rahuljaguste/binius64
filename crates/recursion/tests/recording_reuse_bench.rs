@@ -63,9 +63,22 @@ fn ms(d: std::time::Duration) -> f64 {
 	d.as_secs_f64() * 1000.0
 }
 
+/// What profile this binary was built with.
+///
+/// The header used to say "release profile" as a constant string, which is a lie whenever someone
+/// runs the bench without `--release` — and the numbers differ by about sevenfold, so it is the
+/// kind of lie that gets quoted. `debug_assertions` is off in release and on otherwise.
+fn profile() -> &'static str {
+	if cfg!(debug_assertions) {
+		"DEBUG profile — NOT a throughput figure, rebuild with --release"
+	} else {
+		"release profile"
+	}
+}
+
 #[test]
 fn one_recording_serves_many_batches() {
-	println!("\nRecording reuse — release profile\n");
+	println!("\nRecording reuse — {}\n", profile());
 	let (circuit, wires) = inner_circuit();
 	let zk =
 		ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)

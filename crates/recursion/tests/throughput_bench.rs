@@ -219,9 +219,22 @@ fn bench_k(k: usize) {
 	);
 }
 
+/// What profile this binary was built with.
+///
+/// The header used to say "release profile" as a constant string, which is a lie whenever someone
+/// runs the bench without `--release` — and the numbers differ by about sevenfold, so it is the
+/// kind of lie that gets quoted. `debug_assertions` is off in release and on otherwise.
+fn profile() -> &'static str {
+	if cfg!(debug_assertions) {
+		"DEBUG profile — NOT a throughput figure, rebuild with --release"
+	} else {
+		"release profile"
+	}
+}
+
 #[test]
 fn throughput() {
-	println!("\nBinius64 aggregation throughput — release profile");
+	println!("\nBinius64 aggregation throughput — {}", profile());
 	println!("The aggregator pipeline is the bound; client proving parallelises across users.");
 	for k in [1usize, 2, 4] {
 		bench_k(k);
