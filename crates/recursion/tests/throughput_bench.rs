@@ -16,7 +16,7 @@
 use std::time::Instant;
 
 use binius_core::{
-	constraint_system::{InoutSegment, ValueVec},
+	constraint_system::{ConstraintSystem, InoutSegment, ValueVec},
 	word::Word,
 };
 use binius_field::arch::OptimalPackedB128;
@@ -334,4 +334,113 @@ fn throughput() {
 			bench_k(k, policy);
 		}
 	}
+}
+
+/// An inner circuit with `n_extra` additional private AND constraints and the SAME statement.
+///
+/// The sweep below needs one variable moving, and the recorded leaf's cost moves with two things:
+/// the inner constraint count, which is what `Constrain`'s monster evaluation is proportional to,
+/// and the inner statement width, which the outer system's shape follows. Growing the existing
+/// `inner_circuit` would move both at once and the crossover would mean nothing.
+///
+/// So the statement stays at `N_INOUT` triples and the extra constraints are a private chain,
+/// anchored by an assertion so nothing eliminates it as dead, with witness masks rather than
+/// constants so nothing folds it either.
+fn inner_circuit_sized(n_extra: usize) -> Circuit {
+	let builder = CircuitBuilder::new();
+	for _ in 0..N_INOUT {
+		let a = builder.add_witness();
+		let b = builder.add_witness();
+		let out = builder.add_inout();
+		builder.assert_eq("and", builder.band(a, b), out);
+	}
+	let head = builder.add_witness();
+	let mut acc = head;
+	for _ in 0..n_extra {
+		let mask = builder.add_witness();
+		acc = builder.band(acc, mask);
+	}
+	// With every mask all-ones the chain is the identity, so this holds; its purpose is to keep
+	// the chain reachable, not to say anything.
+	builder.assert_eq("chain", acc, head);
+	builder.build()
+}
+
+/// Records `k` leaves under `policy` and returns the recorded circuit's constraint count.
+///
+/// Recording needs no proof — it is symbolic, and `observe_words` reads only the length of what it
+/// is handed — so the sweep costs no client proving.
+fn record_only(
+	zk: &ZKVerifier<Blake3HashSuite>,
+	inner_cs: &ConstraintSystem,
+	k: usize,
+	policy: Policy,
+) -> usize {
+	let recorder = AggregationRecorder::new();
+	let mut claim_wires = Vec::new();
+	for _ in 0..k {
+		let channel = recorder.channel();
+		let basefold = zk.basefold_compiler().create_channel(channel);
+		let mut wrapped =
+			ZKWrappedBuilderChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
+				.unwrap();
+		let inout = wrapped.observe_words(&vec![Word::ZERO; inner_cs.n_inout]);
+		let claim = zk
+			.inner_iop_verifier()
+			.verify(&inout, &mut wrapped)
+			.unwrap();
+		match policy {
+			Policy::Constrain => wrapped.check_claim_in_gates(claim),
+			Policy::Collect => {
+				claim_wires.push(wrapped.claim_wires(&claim));
+				drop(claim);
+			}
+		}
+		drop(inout);
+		let _ = wrapped.finish().unwrap();
+	}
+	if policy == Policy::Collect {
+		let mut discharge = recorder.discharge_channel();
+		record_batched_discharge(&mut discharge, inner_cs, InoutSegment::Public, &claim_wires)
+			.unwrap();
+	}
+	drop(claim_wires);
+	let recorded: Recorded = recorder.build();
+	let stat = CircuitStat::collect(&recorded.circuit);
+	stat.n_and_constraints + stat.n_bmul_constraints + stat.n_zero_constraints
+}
+
+/// Where `Collect` starts being worth its discharge.
+///
+/// `Constrain` evaluates the inner monster in gates, at a cost proportional to the INNER
+/// constraint count. `Collect` replaces that with one batched discharge: a fixed circuit plus a
+/// small per-leaf term, independent of the inner system. So one has a slope in `n_inner` and the
+/// other essentially does not, and they cross somewhere.
+///
+/// Everything reported is a constraint count, which is deterministic. The timings in `throughput`
+/// cannot resolve a difference this size on this machine.
+#[test]
+fn policy_crossover() {
+	println!("\nWhere Collect overtakes Constrain — {}", profile());
+	println!(
+		"Statement width is FIXED at {N_INOUT} words; only the inner constraint count moves.\n"
+	);
+	const K: usize = 2;
+	println!("  {:>10}  {:>12}  {:>12}  {:>10}", "inner", "Constrain", "Collect", "delta");
+	for n_extra in [0usize, 512, 2048, 8192, 32768] {
+		let circuit = inner_circuit_sized(n_extra);
+		let inner_cs = circuit.constraint_system().clone();
+		let inner_stat = CircuitStat::collect(&circuit);
+		let inner = inner_stat.n_and_constraints
+			+ inner_stat.n_bmul_constraints
+			+ inner_stat.n_zero_constraints;
+		let zk = ZKVerifier::<Blake3HashSuite>::setup(inner_cs.clone(), LOG_INV_RATE).unwrap();
+		let constrain = record_only(&zk, &inner_cs, K, Policy::Constrain);
+		let collect = record_only(&zk, &inner_cs, K, Policy::Collect);
+		println!(
+			"  {inner:>10}  {constrain:>12}  {collect:>12}  {:>+10}",
+			collect as i64 - constrain as i64
+		);
+	}
+	println!("\n  delta < 0 is where Collect has paid for its discharge.");
 }
