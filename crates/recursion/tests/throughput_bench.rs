@@ -15,19 +15,32 @@
 
 use std::time::Instant;
 
-use binius_core::{constraint_system::ValueVec, word::Word};
+use binius_core::{
+	constraint_system::{InoutSegment, ValueVec},
+	word::Word,
+};
 use binius_field::arch::OptimalPackedB128;
 use binius_frontend::{Circuit, CircuitBuilder, CircuitStat, Wire};
 use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
-use binius_prover::{Prover, zk_config::ZKProver};
+use binius_prover::{
+	Prover, delegated_batch::prove_batched_discharge, protocols::shift::build_key_collection,
+	zk_config::ZKProver,
+};
 use binius_recursion::{
 	AggregationRecorder, Recorded, WitnessFillerChannel, ZKWrappedBuilderChannel,
+	batch::{claim_elems_flat, record_batched_discharge, replay_batched_discharge},
 	merkle_gadget::Blake3Merkle,
 };
 use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript};
-use binius_verifier::{Verifier, config::StdChallenger, zk_config::ZKVerifier};
+use binius_verifier::{
+	Verifier,
+	config::{B128, StdChallenger},
+	delegated_batch::{ClaimsBound, DelegatedClaim},
+	protocols::shift::MonsterEvalLayout,
+	zk_config::ZKVerifier,
+};
 use rand::{SeedableRng, rngs::StdRng};
 
 /// Rate 2, not 1: measured 1.37x fewer constraints in the recorded leaf (9,820,589 -> 7,155,330),
@@ -60,9 +73,22 @@ fn ms(d: std::time::Duration) -> f64 {
 	d.as_secs_f64() * 1000.0
 }
 
+/// Which policy the inner monster claim is settled under.
+///
+/// This is the difference between measuring the path that exists to be cheap and the path that
+/// exists to be simple, and every number this bench produced before today was the latter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Policy {
+	/// The claim is evaluated in gates. Sound alone, and the reason the circuit does not nest.
+	Constrain,
+	/// The claim is kept and settled by the level's own batched discharge, which publishes one
+	/// collapsed claim however many leaves went in. The deployable path.
+	Collect,
+}
+
 /// One batch of `k` leaves, timed phase by phase.
-fn bench_k(k: usize) {
-	println!("\n=== k = {k} ===");
+fn bench_k(k: usize, policy: Policy) {
+	println!("\n=== k = {k}, {policy:?} ===");
 	let (circuit, wires) = inner_circuit();
 	let zk =
 		ZKVerifier::<Blake3HashSuite>::setup(circuit.constraint_system().clone(), LOG_INV_RATE)
@@ -105,6 +131,7 @@ fn bench_k(k: usize) {
 	// --- aggregator phase 1: record ---
 	let t = Instant::now();
 	let recorder = AggregationRecorder::new();
+	let mut claim_wires = Vec::new();
 	for leaf in &leaves {
 		let channel = recorder.channel();
 		let basefold = zk.basefold_compiler().create_channel(channel);
@@ -116,10 +143,29 @@ fn bench_k(k: usize) {
 			.inner_iop_verifier()
 			.verify(&inout, &mut wrapped)
 			.unwrap();
-		wrapped.check_claim_in_gates(claim);
+		match policy {
+			Policy::Constrain => wrapped.check_claim_in_gates(claim),
+			Policy::Collect => {
+				claim_wires.push(wrapped.claim_wires(&claim));
+				drop(claim);
+			}
+		}
 		drop(inout);
 		let _ = wrapped.finish().unwrap();
 	}
+	if policy == Policy::Collect {
+		// The level's own batched discharge over every collected claim, which is what stops the
+		// public statement growing by one claim per leaf.
+		let mut discharge = recorder.discharge_channel();
+		record_batched_discharge(
+			&mut discharge,
+			circuit.constraint_system(),
+			InoutSegment::Public,
+			&claim_wires,
+		)
+		.unwrap();
+	}
+	drop(claim_wires);
 	let recorded: Recorded = recorder.build();
 	let record = t.elapsed();
 
@@ -131,6 +177,7 @@ fn bench_k(k: usize) {
 	let t = Instant::now();
 	let mut filler = recorded.circuit.new_witness_filler();
 	let mut remaining = recorded.inputs.clone();
+	let mut claims: Vec<(Vec<B128>, B128)> = Vec::new();
 	for leaf in &leaves {
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), leaf.proof.clone());
 		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
@@ -147,23 +194,69 @@ fn bench_k(k: usize) {
 			.inner_iop_verifier()
 			.verify(&inout, &mut wrapped)
 			.unwrap();
-		// The native discharge, exactly as `ZKVerifier::verify` performs it: the claim and its
-		// inputs are public wires, so the equality is between values the replay already holds.
+		// The claim and its inputs are public wires, so the replay already holds their values.
 		let public_value = |elem| {
 			wrapped
 				.public_value(elem)
 				.expect("a public claim and its inputs are public wires")
 		};
-		binius_verifier::protocols::shift::WiringEvalClaim {
-			inputs: claim.inputs.iter().map(public_value).collect(),
-			claimed: public_value(&claim.claimed),
-			eval_fn: claim.eval_fn,
+		match policy {
+			// The native discharge, exactly as `ZKVerifier::verify` performs it.
+			Policy::Constrain => binius_verifier::protocols::shift::WiringEvalClaim {
+				inputs: claim.inputs.iter().map(public_value).collect(),
+				claimed: public_value(&claim.claimed),
+				eval_fn: claim.eval_fn,
+			}
+			.check_native()
+			.unwrap(),
+			// Handed to the level's own batch prover below instead.
+			Policy::Collect => claims.push((
+				claim.inputs.iter().map(public_value).collect::<Vec<_>>(),
+				public_value(&claim.claimed),
+			)),
 		}
-		.check_native()
-		.unwrap();
 		let fc = wrapped.finish().unwrap();
 		remaining = fc.into_remaining();
 		transcript.finalize().unwrap();
+	}
+	if policy == Policy::Collect {
+		// The batch proof the recorded discharge replays against. This is the aggregator's own
+		// native proving work, on top of the leaves' replays.
+		let inner_cs = circuit.constraint_system();
+		let layout = MonsterEvalLayout::for_constraint_system(inner_cs, InoutSegment::Public);
+		let parsed: Vec<DelegatedClaim<B128>> = claims
+			.iter()
+			.map(|(inputs, value)| {
+				let mut elems = inputs.clone();
+				elems.push(*value);
+				DelegatedClaim::parse(&layout, &elems).expect("a collected claim fits its layout")
+			})
+			.collect();
+		let key_collection = build_key_collection(inner_cs, InoutSegment::Public);
+		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
+		prover_transcript
+			.observe()
+			.write_scalar_slice(&claim_elems_flat(&claims));
+		prove_batched_discharge(
+			inner_cs,
+			InoutSegment::Public,
+			&key_collection,
+			&parsed,
+			&mut prover_transcript,
+			ClaimsBound::after_absorbing(),
+		);
+		let batch_proof = prover_transcript.finalize();
+
+		let mut transcript = VerifierTranscript::new(StdChallenger::default(), batch_proof);
+		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
+			&mut transcript,
+			&mut filler,
+			remaining,
+		);
+		let channel =
+			replay_batched_discharge(filler_channel, inner_cs, InoutSegment::Public, &claims)
+				.unwrap();
+		remaining = channel.into_remaining();
 	}
 	assert!(remaining.is_empty());
 	let replay = t.elapsed();
@@ -237,6 +330,8 @@ fn throughput() {
 	println!("\nBinius64 aggregation throughput — {}", profile());
 	println!("The aggregator pipeline is the bound; client proving parallelises across users.");
 	for k in [1usize, 2, 4] {
-		bench_k(k);
+		for policy in [Policy::Constrain, Policy::Collect] {
+			bench_k(k, policy);
+		}
 	}
 }
