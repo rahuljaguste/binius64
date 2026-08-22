@@ -185,6 +185,31 @@ mod tests {
 		assert_eq!(constraint_system_id(&system([0, 2])), constraint_system_id(&system([0, 2])));
 	}
 
+	/// The round trip a deployment actually performs: compute the identity, store it, read it
+	/// back, pin against it.
+	///
+	/// `as_bytes` and `from_bytes` exist for exactly this and nothing else calls them, so without
+	/// this they would be untested API — a `from_bytes` that disagreed with `as_bytes` would break
+	/// every deployment and no test would notice.
+	#[test]
+	fn an_identity_survives_a_trip_through_configuration() {
+		let cs = system([0, 2]);
+		let stored: [u8; 32] = *constraint_system_id(&cs).as_bytes();
+
+		// What a configuration file would hold, and what it parses back to.
+		let recovered = ConstraintSystemId::from_bytes(stored);
+		assert_eq!(recovered, constraint_system_id(&cs));
+		assert!(PinnedConstraintSystem::pin(&cs, recovered).is_ok());
+
+		// And it refuses a different system, so the round trip did not quietly lose the identity.
+		assert!(PinnedConstraintSystem::pin(&system([2, 0]), recovered).is_err());
+
+		// The `Display` form is what a human pastes into that file: 32 bytes as 64 hex digits.
+		let shown = constraint_system_id(&cs).to_string();
+		assert_eq!(shown.len(), 64);
+		assert!(shown.chars().all(|c| c.is_ascii_hexdigit()));
+	}
+
 	#[test]
 	fn pinning_accepts_the_expected_system_and_refuses_another() {
 		let expected = constraint_system_id(&system([0, 2]));
