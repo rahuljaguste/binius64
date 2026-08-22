@@ -39,6 +39,7 @@ use binius_verifier::{
 	delegated_claim::{
 		Error as DischargeError, Level, claim_words, discharge_all, discharge_tree, runs,
 	},
+	deployment::PinnedConstraintSystem,
 	protocols::shift::evaluate_monster,
 };
 
@@ -572,7 +573,12 @@ fn a_delegated_claim_discharges_and_a_wrong_one_does_not() {
 	// The claim the honest replay published is the evaluation at the point it published.
 	let n_statement = proved.witness.inout().len();
 	assert_eq!(
-		discharge_all(inner_cs, InoutSegment::Public, public, n_statement),
+		discharge_all(
+			PinnedConstraintSystem::in_process(inner_cs),
+			InoutSegment::Public,
+			public,
+			n_statement
+		),
 		Ok(1),
 		"an honestly filled claim must discharge"
 	);
@@ -583,7 +589,12 @@ fn a_delegated_claim_discharges_and_a_wrong_one_does_not() {
 	let value_lo = tampered.len() - 2;
 	tampered[value_lo] = Word(tampered[value_lo].0 ^ 1);
 	assert_eq!(
-		discharge_all(inner_cs, InoutSegment::Public, &tampered, n_statement),
+		discharge_all(
+			PinnedConstraintSystem::in_process(inner_cs),
+			InoutSegment::Public,
+			&tampered,
+			n_statement
+		),
 		Err(DischargeError::Mismatch),
 		"a claim that is not the evaluation must be rejected"
 	);
@@ -593,7 +604,12 @@ fn a_delegated_claim_discharges_and_a_wrong_one_does_not() {
 	let point_start = moved.len() - claim_words(inner_cs, InoutSegment::Public);
 	moved[point_start] = Word(moved[point_start].0 ^ 1);
 	assert_eq!(
-		discharge_all(inner_cs, InoutSegment::Public, &moved, n_statement),
+		discharge_all(
+			PinnedConstraintSystem::in_process(inner_cs),
+			InoutSegment::Public,
+			&moved,
+			n_statement
+		),
 		Err(DischargeError::Mismatch),
 		"a value must be claimed at the point it was evaluated at"
 	);
@@ -650,7 +666,12 @@ fn a_delegated_claim_is_pinned_to_the_point_the_circuit_derived() {
 	forged[value_lo + 1] = Word::from_u64((moved_value >> 64) as u64);
 
 	assert_eq!(
-		discharge_all(inner_cs, InoutSegment::Public, &forged, n_statement),
+		discharge_all(
+			PinnedConstraintSystem::in_process(inner_cs),
+			InoutSegment::Public,
+			&forged,
+			n_statement
+		),
 		Ok(1),
 		"the forgery must satisfy native discharging, or it is not the attack this pins"
 	);
@@ -855,7 +876,12 @@ fn every_aggregated_claim_is_discharged() {
 
 	// All three discharge, and the count is what says all three were looked at.
 	assert_eq!(
-		discharge_all(inner_cs, InoutSegment::Public, public, n_statement),
+		discharge_all(
+			PinnedConstraintSystem::in_process(inner_cs),
+			InoutSegment::Public,
+			public,
+			n_statement
+		),
 		Ok(proofs.len()),
 		"every aggregated claim must be checked"
 	);
@@ -878,7 +904,12 @@ fn every_aggregated_claim_is_discharged() {
 	let mut tampered = public.to_vec();
 	tampered[first_value_lo] = Word(tampered[first_value_lo].0 ^ 1);
 	assert_eq!(
-		discharge_all(inner_cs, InoutSegment::Public, &tampered, n_statement),
+		discharge_all(
+			PinnedConstraintSystem::in_process(inner_cs),
+			InoutSegment::Public,
+			&tampered,
+			n_statement
+		),
 		Err(DischargeError::Mismatch),
 		"a bad claim on the first proof must be caught, not passed over"
 	);
@@ -1110,7 +1141,12 @@ fn a_nested_chain_discharges_every_level() {
 	// A one-level discharge sees only the outer one. Kept as a live demonstration of why the
 	// nested walk exists rather than a comment claiming it.
 	assert_eq!(
-		discharge_all(cs1, InoutSegment::Public, public, level1_statement),
+		discharge_all(
+			PinnedConstraintSystem::in_process(cs1),
+			InoutSegment::Public,
+			public,
+			level1_statement
+		),
 		Ok(1),
 		"one level checks one claim"
 	);
@@ -1125,7 +1161,12 @@ fn a_nested_chain_discharges_every_level() {
 		"a corrupted level-one claim must be caught"
 	);
 	assert_eq!(
-		discharge_all(cs1, InoutSegment::Public, &tampered, level1_statement),
+		discharge_all(
+			PinnedConstraintSystem::in_process(cs1),
+			InoutSegment::Public,
+			&tampered,
+			level1_statement
+		),
 		Ok(1),
 		"and a one-level discharge must be seen not to catch it"
 	);

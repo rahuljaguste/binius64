@@ -32,6 +32,7 @@ use binius_verifier::{
 	Verifier,
 	config::StdChallenger,
 	delegated_claim::{Error as DischargeError, claim_words, discharge_all},
+	deployment::PinnedConstraintSystem,
 	zk_config::ZKVerifier,
 };
 use rand::{SeedableRng, rngs::StdRng};
@@ -309,7 +310,12 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	let public_2 = level_2_witness.inout();
 	let n_statement_2 = level_1_witness.inout().len();
 	assert_eq!(
-		discharge_all(level_1_cs, InoutSegment::Public, public_2, n_statement_2),
+		discharge_all(
+			PinnedConstraintSystem::in_process(level_1_cs),
+			InoutSegment::Public,
+			public_2,
+			n_statement_2
+		),
 		Ok(1),
 		"the claim level 2 published must be the evaluation it says it is"
 	);
@@ -320,7 +326,12 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	let value_lo = tampered.len() - 2;
 	tampered[value_lo] = Word(tampered[value_lo].0 ^ 1);
 	assert_eq!(
-		discharge_all(level_1_cs, InoutSegment::Public, &tampered, n_statement_2),
+		discharge_all(
+			PinnedConstraintSystem::in_process(level_1_cs),
+			InoutSegment::Public,
+			&tampered,
+			n_statement_2
+		),
 		Err(DischargeError::Mismatch),
 		"a claimed value that is not the evaluation must be rejected"
 	);
@@ -329,7 +340,12 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	let point_start = moved.len() - claim_words(level_1_cs, InoutSegment::Public);
 	moved[point_start] = Word(moved[point_start].0 ^ 1);
 	assert_eq!(
-		discharge_all(level_1_cs, InoutSegment::Public, &moved, n_statement_2),
+		discharge_all(
+			PinnedConstraintSystem::in_process(level_1_cs),
+			InoutSegment::Public,
+			&moved,
+			n_statement_2
+		),
 		Err(DischargeError::Mismatch),
 		"an honest value claimed at a point it was not evaluated at must be rejected"
 	);

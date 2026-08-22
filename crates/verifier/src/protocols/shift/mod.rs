@@ -50,6 +50,5 @@ pub use shift_ind::evaluate_shift_inds;
 pub use verify::{
 	MonsterEvalLayout, MonsterOperandScalars, OperatorData, VerifyOutput, WiringEvalClaim,
 	WiringEvalFn, check_eval, evaluate_monster, evaluate_monster_basis, evaluate_monster_basis_in,
-	evaluate_words_mle,
-	verify,
+	evaluate_words_mle, verify,
 };

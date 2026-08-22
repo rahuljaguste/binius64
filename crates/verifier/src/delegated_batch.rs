@@ -96,9 +96,12 @@ use binius_ip::{
 use binius_math::multilinear::eq::{eq_ind, eq_ind_partial_eval_scalars};
 use binius_utils::checked_arithmetics::log2_ceil_usize;
 
-use crate::protocols::shift::{
-	BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, MonsterEvalLayout, MonsterOperandScalars, ZERO_ARITY,
-	evaluate_monster_basis, evaluate_monster_basis_in,
+use crate::{
+	deployment::PinnedConstraintSystem,
+	protocols::shift::{
+		BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, MonsterEvalLayout, MonsterOperandScalars,
+		ZERO_ARITY, evaluate_monster_basis, evaluate_monster_basis_in,
+	},
 };
 
 /// Evidence that every claim was bound to the channel's Fiat-Shamir state before the batching
@@ -900,10 +903,15 @@ pub fn discharge_collapsed(
 /// proofs: the slots are independent sub-statements by construction, so a prover may put one valid
 /// proof in every slot. Distinctness is the application's business.
 pub fn discharge_collapsed_all(
-	groups: &[(&ConstraintSystem, InoutSegment)],
+	pinned: &[(PinnedConstraintSystem<'_>, InoutSegment)],
 	public: &[Word],
 	statement_words: usize,
 ) -> Result<usize, Error> {
+	let groups = pinned
+		.iter()
+		.map(|(system, inout)| (system.get(), *inout))
+		.collect::<Vec<_>>();
+	let groups = groups.as_slice();
 	let claim = collapsed_claim_words(groups);
 	let stride = statement_words + claim;
 	if stride == 0 || public.len() < stride {

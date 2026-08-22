@@ -32,6 +32,7 @@ use binius_verifier::{
 	config::{B128, StdChallenger},
 	delegated_batch::{ClaimsBound, DelegatedClaim, Error as BatchError, verify_batched_discharge},
 	delegated_claim::{claims, discharge_all},
+	deployment::PinnedConstraintSystem,
 	protocols::shift::{MonsterEvalLayout, evaluate_monster},
 };
 use rand::{SeedableRng, rngs::StdRng};
@@ -191,7 +192,12 @@ fn fixture() -> Fixture {
 
 	// The one-by-one discharge accepts, so the batched one is judged against honest claims.
 	assert_eq!(
-		discharge_all(inner_cs, InoutSegment::Public, witness.inout(), n_statement),
+		discharge_all(
+			PinnedConstraintSystem::in_process(inner_cs),
+			InoutSegment::Public,
+			witness.inout(),
+			n_statement
+		),
 		Ok(proofs.len()),
 	);
 
@@ -650,13 +656,15 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	// belongs to the library. The forgery below is in the FIRST slot, where a tail slice cannot see
 	// it.
 	let groups = [(&inner_cs, InoutSegment::Public)];
+	// The deployment-facing discharger takes a pinned system; this one was built in this process.
+	let pinned = [(PinnedConstraintSystem::in_process(&inner_cs), InoutSegment::Public)];
 	let claim_words = collapsed_claim_words(&groups);
 	let stride = n_statements + claim_words;
 	assert_eq!(public.len(), stride, "one run, as this circuit aggregates one proof");
 
 	let two_runs = [public, public].concat();
 	assert_eq!(
-		discharge_collapsed_all(&groups, &two_runs, n_statements)
+		discharge_collapsed_all(&pinned, &two_runs, n_statements)
 			.expect("two honest runs must both discharge"),
 		2
 	);
@@ -665,7 +673,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	let value_lo = stride - 2;
 	forged_first[value_lo] = Word(forged_first[value_lo].0 ^ 1);
 	assert!(
-		discharge_collapsed_all(&groups, &forged_first, n_statements).is_err(),
+		discharge_collapsed_all(&pinned, &forged_first, n_statements).is_err(),
 		"a forged claim in the first slot must be caught"
 	);
 	// The point of the helper: the hand-slice a caller would otherwise write sees nothing wrong,
@@ -677,8 +685,8 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	);
 
 	// Shape errors rather than a silent wrong answer.
-	assert!(discharge_collapsed_all(&groups, &two_runs[..stride - 1], n_statements).is_err());
-	assert!(discharge_collapsed_all(&groups, &[], n_statements).is_err());
+	assert!(discharge_collapsed_all(&pinned, &two_runs[..stride - 1], n_statements).is_err());
+	assert!(discharge_collapsed_all(&pinned, &[], n_statements).is_err());
 
 	// --- corrupting any one CHILD's claim leaves the circuit unsatisfiable ---
 	//

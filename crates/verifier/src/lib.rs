@@ -36,6 +36,7 @@
 pub mod config;
 pub mod delegated_batch;
 pub mod delegated_claim;
+pub mod deployment;
 mod error;
 pub mod protocols;
 pub mod reduction;

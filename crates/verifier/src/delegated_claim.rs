@@ -28,7 +28,10 @@ use binius_core::{
 };
 use binius_field::BinaryField128bGhash as B128;
 
-use crate::protocols::shift::{MonsterEvalLayout, evaluate_monster};
+use crate::{
+	deployment::PinnedConstraintSystem,
+	protocols::shift::{MonsterEvalLayout, evaluate_monster},
+};
 
 /// Why a delegated claim was not discharged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -82,11 +85,12 @@ pub const fn claim_words(constraint_system: &ConstraintSystem, inout: InoutSegme
 /// and usually falls out of statements carrying a nonce. Use [`runs`] to read each slot's statement
 /// and check whatever distinctness your protocol needs.
 pub fn discharge_all(
-	constraint_system: &ConstraintSystem,
+	constraint_system: PinnedConstraintSystem<'_>,
 	inout: InoutSegment,
 	public: &[Word],
 	statement_words: usize,
 ) -> Result<usize, Error> {
+	let constraint_system = constraint_system.get();
 	discharge_tree(
 		&[Level {
 			constraint_system,
