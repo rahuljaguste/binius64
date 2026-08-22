@@ -44,7 +44,9 @@ type Digest<M> = Output<<<M as MerkleGadget>::Suite as HashSuite>::LeafHash>;
 /// A circuit needs them on wires, so they are read here instead.
 pub struct WitnessFillerChannel<'a, 'c, T, Challenger_, M: MerkleGadget> {
 	transcript: T,
-	/// Reproduces the layer depth and the native checks the builder's scheme also picks.
+	/// Picks the same decommitment layer depth the builder's scheme picks, so the replay reads
+	/// the advice in the shape the recording laid down. Nothing is verified with it: the native
+	/// checks this once also ran left with #2147, since the circuit constrains each of them.
 	scheme: BinaryMerkleTreeScheme<B128, M::Suite>,
 	filler: &'a mut WitnessFiller<'c>,
 	wires: std::vec::IntoIter<Input>,
@@ -88,6 +90,8 @@ where
 	/// absorbed existing wires and allocated nothing, so the replay must advance the native state
 	/// the same way and fill nothing. One call for the whole slice, exactly as the build turned
 	/// its challenger once.
+	///
+	/// Returns the [`ClaimsBound`] the discharge demands; see the builder channel's counterpart.
 	pub fn absorb_claim_elems(&mut self, elems: &[B128]) -> ClaimsBound
 	where
 		T: BorrowMut<VerifierTranscript<Challenger_>>,

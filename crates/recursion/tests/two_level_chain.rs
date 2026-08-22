@@ -348,10 +348,7 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		}
 
 		let bound = bound_of(&child_claims);
-		let lowered = child_claims
-			.iter()
-			.flat_map(|child| lower(child))
-			.collect::<Vec<_>>();
+		let lowered = child_claims.iter().flat_map(&lower).collect::<Vec<_>>();
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		prover_transcript.observe().write_scalar_slice(&bound);
 		prove_batched_basis_discharge(
@@ -436,7 +433,7 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		.collect::<Vec<_>>();
 	discharge_collapsed(&groups, &collapsed_elems)
 		.expect("the chain's collapsed claim must discharge");
-	let mut tampered = collapsed_elems.clone();
+	let mut tampered = collapsed_elems;
 	let last = tampered.len() - 1;
 	tampered[last] += B128::ONE;
 	assert!(matches!(discharge_collapsed(&groups, &tampered), Err(BatchError::CollapsedMismatch)));

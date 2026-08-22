@@ -1117,7 +1117,7 @@ mod tests {
 			_ => ValueIndex::private(i % 3),
 		};
 		let term = |i: u32| {
-			if i % 2 == 0 {
+			if i.is_multiple_of(2) {
 				ShiftedValueIndex::plain(value(i))
 			} else {
 				ShiftedValueIndex::srl(value(i), 1 + (i as usize % 60))

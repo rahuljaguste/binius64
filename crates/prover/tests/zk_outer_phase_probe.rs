@@ -361,7 +361,7 @@ fn phase_timeline() {
 		}
 		prev = (m, z, d);
 	}
-	derived_blocks.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+	derived_blocks.sort_unstable_by_key(|&(dd, ..)| std::cmp::Reverse(dd));
 	println!("TIMELINE derived-wire blocks over 10k, largest first:");
 	for (dd, kind, i) in derived_blocks.iter().take(12) {
 		println!(
@@ -420,7 +420,7 @@ fn phase_timeline() {
 		entry.1 += 1;
 	}
 	let mut rows: Vec<_> = by_kind.into_iter().collect();
-	rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+	rows.sort_by_key(|&(_, (mul, _))| std::cmp::Reverse(mul));
 	println!("TIMELINE outside-mul by event kind:");
 	for (kind, (mul, n)) in &rows {
 		println!("  {kind:>20}: {mul:>6} mul over {n:>4} events");
@@ -497,7 +497,7 @@ fn phase_probe() {
 				let statement = ch.observe_words(&vec![Word::ZERO; n_inout]);
 				let public = constants
 					.iter()
-					.map(|&word| <_ as From<Word>>::from(word))
+					.copied()
 					.chain(statement)
 					.collect::<Vec<_>>();
 				let _ =

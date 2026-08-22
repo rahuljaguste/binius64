@@ -201,7 +201,7 @@ fn bench_k(k: usize) {
 
 	// --- verification, the thing the chain actually does ---
 	let t = Instant::now();
-	let mut check = VerifierTranscript::new(StdChallenger::default(), proof.clone());
+	let mut check = VerifierTranscript::new(StdChallenger::default(), proof);
 	verifier.verify(agg_witness.inout(), &mut check).unwrap();
 	check.finalize().unwrap();
 	let verify = t.elapsed();
@@ -224,7 +224,7 @@ fn bench_k(k: usize) {
 /// The header used to say "release profile" as a constant string, which is a lie whenever someone
 /// runs the bench without `--release` — and the numbers differ by about sevenfold, so it is the
 /// kind of lie that gets quoted. `debug_assertions` is off in release and on otherwise.
-fn profile() -> &'static str {
+const fn profile() -> &'static str {
 	if cfg!(debug_assertions) {
 		"DEBUG profile — NOT a throughput figure, rebuild with --release"
 	} else {

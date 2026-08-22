@@ -289,7 +289,7 @@ fn a_batched_discharge_accepts_honest_claims_and_rejects_any_corrupt_one() {
 	let mut swapped = fixture.claim_elems.clone();
 	*swapped[0].last_mut().unwrap() += B128::ONE;
 	assert!(
-		verify_batch(&fixture, &swapped, proof.clone()).is_err(),
+		verify_batch(&fixture, &swapped, proof).is_err(),
 		"an honest proof must not verify claims it was not bound to"
 	);
 
@@ -349,7 +349,7 @@ fn a_forged_per_operation_sum_is_caught_past_the_sum_check() {
 	// ...then add the same element to two sums. Their total is unchanged — characteristic two —
 	// so the first gate passes and the corruption must be caught later, by a sumcheck whose
 	// claimed sum its rounds cannot explain.
-	let mut forged = proof.clone();
+	let mut forged = proof;
 	forged[0] ^= 1;
 	forged[16] ^= 1;
 	match verify_batch(&fixture, &fixture.claim_elems, forged) {
@@ -641,7 +641,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 		Err(CollapsedError::CollapsedMismatch)
 	));
 	// A corrupted input in the collapsed claim's point likewise.
-	let mut tampered = collapsed_elems.clone();
+	let mut tampered = collapsed_elems;
 	tampered[0] += B128::ONE;
 	assert!(
 		discharge_collapsed(&[(&inner_cs, InoutSegment::Public)], &tampered).is_err(),
@@ -737,8 +737,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	for (child, span) in child_spans.iter().enumerate() {
 		let claim = recorded.inputs[span.clone()]
 			.iter()
-			.filter(|input| input.kind == "recv_one")
-			.next_back()
+			.rfind(|input| input.kind == "recv_one")
 			.expect("a child's run receives its wiring claim last");
 		let (mut filler, _) = replay_all(false, None);
 		filler[claim.wire] = Word(filler[claim.wire].0 ^ 1);
@@ -884,7 +883,7 @@ fn a_replay_filling_an_unpublished_claim_is_loud() {
 #[test]
 fn the_claims_reach_the_batching_challenge() {
 	let fixture = fixture();
-	let honest = fixture.claim_elems.clone();
+	let honest = fixture.claim_elems;
 
 	// One element moved, in the claim's point rather than its value, so this cannot pass by
 	// accident through the value gate alone.

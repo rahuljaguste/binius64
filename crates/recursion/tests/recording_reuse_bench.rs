@@ -68,7 +68,7 @@ fn ms(d: std::time::Duration) -> f64 {
 /// The header used to say "release profile" as a constant string, which is a lie whenever someone
 /// runs the bench without `--release` — and the numbers differ by about sevenfold, so it is the
 /// kind of lie that gets quoted. `debug_assertions` is off in release and on otherwise.
-fn profile() -> &'static str {
+const fn profile() -> &'static str {
 	if cfg!(debug_assertions) {
 		"DEBUG profile — NOT a throughput figure, rebuild with --release"
 	} else {
@@ -95,7 +95,7 @@ fn one_recording_serves_many_batches() {
 		let mut wrapped =
 			ZKWrappedBuilderChannel::new(basefold, zk.outer_iop_verifier(), zk.outer_layout_arc())
 				.unwrap();
-		let inout = wrapped.observe_words(&vec![Word::ZERO; N_INOUT]);
+		let inout = wrapped.observe_words(&[Word::ZERO; N_INOUT]);
 		let claim = zk
 			.inner_iop_verifier()
 			.verify(&inout, &mut wrapped)

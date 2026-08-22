@@ -269,10 +269,7 @@ impl OperationSlot {
 	/// variant, then the outer amount and variant. The rounds bind them in the opposite order, so
 	/// the outer variant goes first and the operand slot last.
 	///
-	/// Both shift slots are genuine axes. They were not always: the argument used to run over the
-	/// inner slot alone and read the outer at its identity, which is sound only for a system whose
-	/// every term is singly shifted. Upstream's compiler emits `sar(shl(x, 63), 63)` as one
-	/// doubly-shifted term, so that restriction excluded a plain CRC-64.
+	/// Both shift slots are axes; the module doc says why that has to be so.
 	pub const fn n_vars(&self, layout: &MonsterEvalLayout) -> usize {
 		self.log_arity
 			+ self.r_x_prime_len
@@ -629,6 +626,10 @@ where
 ///   caller's absorb, inherited ones by the observed statements that carry them, all before the
 ///   batching challenge is drawn.
 /// * `claims[i].groups` runs parallel to `groups`.
+// `bound` is taken by value on purpose and clippy cannot see why: giving it up is the whole
+// mechanism, so one token authorises one batch. Its suggestion to derive `Copy` would let a single
+// absorb stand for any number of discharges, which is the property being bought.
+#[allow(clippy::needless_pass_by_value)]
 pub fn verify_batched_basis_discharge<'a, F, C>(
 	groups: &[(&'a ConstraintSystem, InoutSegment)],
 	claims: &[BasisClaim<C::Elem>],

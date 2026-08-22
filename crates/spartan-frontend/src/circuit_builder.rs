@@ -296,7 +296,7 @@ impl<F: Field> ConstraintBuilder<F> {
 	/// event attributes constraints to the verifier phase that emitted them (see binius-prover's
 	/// `zk_outer_phase_probe` test). Counts are of the raw IR, before finalization folds zero
 	/// constraints into mul constraints.
-	pub fn probe_counts(&self) -> (usize, usize) {
+	pub const fn probe_counts(&self) -> (usize, usize) {
 		(self.ir.mul_constraints.len(), self.ir.zero_constraints.len())
 	}
 

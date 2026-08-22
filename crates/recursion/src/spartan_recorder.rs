@@ -51,7 +51,7 @@ pub struct RecordedWire(u32);
 
 /// Records a Spartan verifier run as Binius64 gates.
 ///
-/// Built over the same [`Shared`] the rest of a recursion recording uses, so the Spartan
+/// Built over the same `Shared` state the rest of a recursion recording uses, so the Spartan
 /// verification lands in the same circuit as the Binius64 verification that precedes it.
 pub struct SpartanRecorder {
 	shared: Rc<Shared>,
@@ -63,7 +63,7 @@ pub struct SpartanRecorder {
 
 impl SpartanRecorder {
 	/// Records into the circuit `shared` builds.
-	pub fn new(shared: Rc<Shared>) -> Self {
+	pub const fn new(shared: Rc<Shared>) -> Self {
 		Self {
 			shared,
 			elems: Vec::new(),
@@ -234,16 +234,16 @@ mod tests {
 		rec.assert_zero(difference);
 
 		drop(rec);
-		let stat = CircuitStat::collect(
-			&{
-				// `build()` now consumes the builder and demands sole ownership, so the `Shared`
-				// holding the original must be released before the clone is built.
-				let shared = Rc::try_unwrap(shared).ok().expect("the recorder was dropped");
-				let owned = shared.builder().clone();
-				drop(shared);
-				owned.build()
-			},
-		);
+		let stat = CircuitStat::collect(&{
+			// `build()` now consumes the builder and demands sole ownership, so the `Shared`
+			// holding the original must be released before the clone is built.
+			let shared = Rc::try_unwrap(shared)
+				.ok()
+				.expect("the recorder was dropped");
+			let owned = shared.builder().clone();
+			drop(shared);
+			owned.build()
+		});
 		println!(
 			"recorded {} gates, {} AND, {} BMUL",
 			stat.n_gates, stat.n_and_constraints, stat.n_bmul_constraints
@@ -287,16 +287,16 @@ mod tests {
 		rec.assert_zero(difference);
 
 		drop(rec);
-		let stat = CircuitStat::collect(
-			&{
-				// `build()` now consumes the builder and demands sole ownership, so the `Shared`
-				// holding the original must be released before the clone is built.
-				let shared = Rc::try_unwrap(shared).ok().expect("the recorder was dropped");
-				let owned = shared.builder().clone();
-				drop(shared);
-				owned.build()
-			},
-		);
+		let stat = CircuitStat::collect(&{
+			// `build()` now consumes the builder and demands sole ownership, so the `Shared`
+			// holding the original must be released before the clone is built.
+			let shared = Rc::try_unwrap(shared)
+				.ok()
+				.expect("the recorder was dropped");
+			let owned = shared.builder().clone();
+			drop(shared);
+			owned.build()
+		});
 		assert_eq!(
 			stat.n_bmul_constraints, 0,
 			"a constant zero or one factor settles while building, so neither should record a BMUL"

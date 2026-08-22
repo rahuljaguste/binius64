@@ -248,6 +248,10 @@ impl<'a> ZKWrappedBuilderChannel<'a> {
 	/// For the inner wiring multilinear the evaluation is linear in the inner circuit, which is
 	/// what stops recursion nesting; [`Self::claim_wires`] with a batched discharge is the way
 	/// around that.
+	// The claim is taken by value on purpose and clippy cannot see why: `WiringEvalClaim` is
+	// `#[must_use]` because dropping one drops a check, so discharging it has to consume it.
+	// Borrowing instead would let a caller discharge and go on holding a live claim.
+	#[allow(clippy::needless_pass_by_value)]
 	pub fn check_claim_in_gates(&mut self, claim: WiringEvalClaim<'_, RecordingElem>) {
 		let lowered = self.claim_wires(&claim);
 		let eval = FieldFn::<B128>::call::<SymbolicElem>(&claim.eval_fn, &lowered.inputs);
@@ -380,7 +384,6 @@ impl IPVerifierChannel<B128> for ZKWrappedBuilderChannel<'_> {
 			CircuitElem::Wire { .. } => Ok(()),
 		}
 	}
-
 }
 
 impl WordIPVerifierChannel<B128> for ZKWrappedBuilderChannel<'_> {

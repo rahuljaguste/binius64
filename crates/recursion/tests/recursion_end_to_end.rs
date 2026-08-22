@@ -940,8 +940,7 @@ fn an_unsatisfied_aggregate_names_the_proof_that_failed() {
 	let target = recorded
 		.inputs
 		.iter()
-		.filter(|input| input.kind == "merkle_layer")
-		.next_back()
+		.rfind(|input| input.kind == "merkle_layer")
 		.expect("the query phase must record layer digests");
 	filler[target.wire] = Word(filler[target.wire].0 ^ 1);
 
@@ -972,8 +971,7 @@ fn an_unsatisfied_aggregate_names_the_proof_that_failed() {
 	let opened = recorded
 		.inputs
 		.iter()
-		.filter(|input| input.kind == "opening")
-		.next_back()
+		.rfind(|input| input.kind == "opening")
 		.expect("the query phase must record opened values");
 	filler[opened.wire] = Word(filler[opened.wire].0 ^ 1);
 	let PopulateError { failures, .. } = recorded
@@ -1004,8 +1002,7 @@ fn an_unsatisfied_aggregate_names_the_proof_that_failed() {
 	let claim = recorded
 		.inputs
 		.iter()
-		.filter(|input| input.kind == "public_value")
-		.next_back()
+		.rfind(|input| input.kind == "public_value")
 		.expect("a delegated run must record a claim");
 	filler[claim.wire] = Word(filler[claim.wire].0 ^ 1);
 	let PopulateError { failures, .. } = recorded

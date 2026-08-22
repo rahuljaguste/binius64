@@ -485,10 +485,8 @@ impl<P: PackedField, A: Allocator> MonsterMultilinear<P, A> {
 		key_collection: &KeyCollection,
 		weights: &MonsterWeights<'_, F>,
 		scale: F,
-		r_s: &[F],
-		r_v: &[F],
-		r_s_outer: &[F],
-		r_v_outer: &[F],
+		inner: &ShiftChallenge<F>,
+		outer: &ShiftChallenge<F>,
 	) -> Self
 	where
 		F: BinaryField,
@@ -499,8 +497,8 @@ impl<P: PackedField, A: Allocator> MonsterMultilinear<P, A> {
 		assert_eq!(weights.intmul.operand_scalars.len(), INTMUL_ARITY);
 		assert_eq!(weights.binmul.operand_scalars.len(), BINMUL_ARITY);
 
-		let r_v_tensor = eq_ind_partial_eval::<F>(r_v);
-		let r_s_tensor = eq_ind_partial_eval::<F>(r_s);
+		let r_v_tensor = eq_ind_partial_eval::<F>(&inner.variant);
+		let r_s_tensor = eq_ind_partial_eval::<F>(&inner.amount);
 
 		// Invariant: a key's sequence weight factorizes across its two slots.
 		//
@@ -514,10 +512,7 @@ impl<P: PackedField, A: Allocator> MonsterMultilinear<P, A> {
 		// `Shift::IDENTITY`. Passing the run's own outer challenges is what lets a doubly-shifted
 		// key be weighed rather than excluded. An all-zero point still reproduces the old
 		// behaviour exactly, so a caller with no outer axis loses nothing.
-		let outer = OuterSlotWeights::<F>::new(&ShiftChallenge::new(
-			r_s_outer.to_vec(),
-			r_v_outer.to_vec(),
-		));
+		let outer = OuterSlotWeights::<F>::new(outer);
 
 		// The scalars of one operation, laid out with the operand index innermost so that the
 		// `arity` weights for one `key.dense_shift_idx` form a contiguous chunk that
@@ -1007,10 +1002,8 @@ mod tests {
 						&key_collection,
 						&weights,
 						scale,
-						&r_s,
-						&r_v,
-						&r_s_outer,
-						&r_v_outer,
+						&ShiftChallenge::new(r_s.clone(), r_v.clone()),
+						&ShiftChallenge::new(r_s_outer.clone(), r_v_outer.clone()),
 					)
 				};
 				let combined = build(F::ONE).into_combined(&GlobalAllocator);

@@ -322,7 +322,7 @@ fn two_zk_leaves_aggregate_under_constrain() {
 	let statement_wires = census(&recorded, "observe_words");
 	assert_eq!(statement_wires, 2 * leaves[0].witness.inout().len());
 	let recv_wires = census(&recorded, "recv_one");
-	assert!(recv_wires > 0 && recv_wires % 2 == 0, "two identical leaf shapes");
+	assert!(recv_wires > 0 && recv_wires.is_multiple_of(2), "two identical leaf shapes");
 	assert_eq!(census(&recorded, "spartan_hint"), 0);
 	assert_eq!(census(&recorded, "public_value"), 0);
 	assert_eq!(recorded.inputs.len() % 2, 0, "identical leaves must lay down identical halves");
@@ -690,7 +690,7 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 		.collect();
 	discharge_collapsed(&groups, &collapsed_elems)
 		.expect("an honest collapsed claim must discharge");
-	let mut tampered = collapsed_elems.clone();
+	let mut tampered = collapsed_elems;
 	let last = tampered.len() - 1;
 	tampered[last] += B128::ONE;
 	assert!(

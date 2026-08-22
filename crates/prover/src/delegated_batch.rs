@@ -66,7 +66,7 @@ use binius_verifier::{
 
 use crate::protocols::shift::{
 	KeyCollection, KeySegment, MonsterMultilinear, MonsterOperatorWeights, MonsterWeights,
-	Operation,
+	Operation, ShiftChallenge,
 };
 
 /// The allocator every internal buffer of this prover uses.
@@ -520,10 +520,8 @@ impl<F: BinaryField> OpBatchProver<'_, F> {
 					self.key_collection,
 					&weights,
 					scale,
-					&s_star,
-					&v_star,
-					&s_outer_star,
-					&v_outer_star,
+					&ShiftChallenge::new(s_star.clone(), v_star.clone()),
+					&ShiftChallenge::new(s_outer_star.clone(), v_outer_star.clone()),
 				)
 				.into_combined(&GLOBAL);
 				let eq_w = FieldBuffer::from_values_in(&GLOBAL, &weight.eq_w);

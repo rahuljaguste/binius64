@@ -151,7 +151,7 @@ impl From<binius_verifier::protocols::shift::WiringEvalClaim<'_, SymbolicElem>>
 	fn from(claim: binius_verifier::protocols::shift::WiringEvalClaim<'_, SymbolicElem>) -> Self {
 		Self {
 			inputs: claim.inputs.clone(),
-			value: claim.claimed.clone(),
+			value: claim.claimed,
 		}
 	}
 }
@@ -381,15 +381,18 @@ pub enum PublicValuePolicy {
 	/// So a delegated recording is a statement about a program *of that shape*, and the constraint
 	/// system a discharger is handed is what picks out *which* program. That parameter is part of
 	/// the verification's configuration, like a verifying key: fix it at deployment, and never
-	/// derive it from anything the prover influences. There is no digest that would tighten this —
-	/// absorbing one would make the circuit's challenger diverge from the native verifier's, and an
-	/// unconstrained public one is a label a prover chooses.
+	/// derive it from anything the prover influences. No digest *inside* the protocol would tighten
+	/// this — absorbing one would make the circuit's challenger diverge from the native verifier's,
+	/// and an unconstrained public one is a label a prover chooses. Outside it, one does:
+	/// [`binius_verifier::deployment`] pins the system against an identity the configuration
+	/// records, which is what the dischargers now take.
 	///
 	/// **A circuit built this way is not sound on its own.** Nothing ties the wire to the function
-	/// it is supposed to be the value of, so a prover chooses it freely. It is usable only with an
-	/// accumulation that carries the claim to a verifier able to check it — see
-	/// `docs/superpowers/specs/2026-08-17-monster-eval-delegation-design.md`. That machinery does
-	/// not exist yet, so this exists to measure what it would buy, not to be deployed.
+	/// it is supposed to be the value of, so a prover chooses it freely. It is sound only once
+	/// something carries the claim to a verifier able to check it —
+	/// [`binius_verifier::delegated_claim::discharge_all`] does that natively, and
+	/// [`crate::batch::record_batched_discharge`] does it in circuit for a whole level at once. A
+	/// recording whose claims nobody discharges proves strictly less than it appears to.
 	Delegate,
 	/// Keep each claim ([`DelegatedClaimWires::from`]) for this circuit's own batched discharge
 	/// to consume.
@@ -565,6 +568,9 @@ impl<M: MerkleGadget> Binius64BuilderChannel<M> {
 	/// it. One call absorbs the whole slice, turning the challenger exactly once, which is what
 	/// the native side's single scalar-slice observe does; recording, replay and the native prover
 	/// must all absorb the same flat run.
+	///
+	/// Returns the [`ClaimsBound`] the discharge demands, so binding is what produces the right to
+	/// run rather than something a caller has to remember alongside it.
 	pub fn absorb_claim_elems(&mut self, elems: &[SymbolicElem]) -> ClaimsBound {
 		let builder = &self.builder;
 		let words = elems

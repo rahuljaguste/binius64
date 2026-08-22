@@ -162,7 +162,7 @@ fn one_setup_serves_every_statement() {
 
 			let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 			zk_prover
-				.prove(&witness, &mut StdRng::seed_from_u64(0), &mut prover_transcript)
+				.prove(&witness, StdRng::seed_from_u64(0), &mut prover_transcript)
 				.unwrap_or_else(|e| panic!("n={n} statement {raw:#x}: proving failed: {e}"));
 
 			let mut verifier_transcript = prover_transcript.into_verifier();

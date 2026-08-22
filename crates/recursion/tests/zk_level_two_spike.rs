@@ -124,7 +124,7 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	// Fill it by replaying the same verification over the real transcript.
 	let mut filler = recorded.circuit.new_witness_filler();
 	{
-		let mut transcript = VerifierTranscript::new(StdChallenger::default(), leaf_proof.clone());
+		let mut transcript = VerifierTranscript::new(StdChallenger::default(), leaf_proof);
 		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 			&mut transcript,
 			&mut filler,
@@ -245,7 +245,7 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 
 	let mut filler_2 = recorded_2.circuit.new_witness_filler();
 	{
-		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof_1.clone());
+		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof_1);
 		let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(
 			&mut transcript,
 			&mut filler_2,

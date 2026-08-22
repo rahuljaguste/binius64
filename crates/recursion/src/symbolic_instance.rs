@@ -136,7 +136,7 @@ impl SymbolicInstanceGenerator {
 	}
 
 	/// The recorder underneath, for a caller that needs to emit gates outside the public segment.
-	pub fn recorder_mut(&mut self) -> &mut SpartanRecorder {
+	pub const fn recorder_mut(&mut self) -> &mut SpartanRecorder {
 		&mut self.recorder
 	}
 }
@@ -627,7 +627,7 @@ mod tests {
 		// Vacuity guard on the output slots themselves: the field's own transpose of the inputs
 		// must appear among the compared IG slots, or the outputs were pruned and the comparison
 		// above never saw them.
-		let mut expected = values.clone();
+		let mut expected = values;
 		<B128 as ExtensionField<B1>>::square_transpose(&mut expected);
 		for (j, want) in expected.iter().enumerate() {
 			assert!(
