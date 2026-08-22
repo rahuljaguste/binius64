@@ -51,12 +51,36 @@ where
 	}
 }
 
+impl<H> HasherChallenger<H>
+where
+	H: Digest + BlockSizeUser + FixedOutputReset,
+{
+	/// Constructs a challenger whose Fiat-Shamir state is seeded with a domain separation tag.
+	///
+	/// Challengers built with different tags produce independent transcript spaces, so a proof
+	/// for one protocol cannot be reinterpreted as a proof for another that happens to share this
+	/// hash. Pass a tag that names the protocol and its version, e.g. `b"BINIUS64 v1"`.
+	///
+	/// An empty tag reproduces [`Default`] byte for byte -- `H([])` is the seed either way -- so
+	/// adopting this is free until a caller chooses a real tag. Choosing one is a breaking change
+	/// for that protocol alone: every previously produced proof was bound to the old seed.
+	pub fn with_domain(domain: &[u8]) -> Self {
+		Self::new(H::digest(domain))
+	}
+}
+
 impl<H> Default for HasherChallenger<H>
 where
 	H: Digest + BlockSizeUser + FixedOutputReset,
 {
+	/// Seeds the Fiat-Shamir state from `H("")`, with no domain separation.
+	///
+	/// `H("")` is the convention any protocol reaches for by default, so a transcript produced
+	/// here shares its space with every other system that seeds the same way with the same hash.
+	/// Prefer [`Self::with_domain`], which makes the choice explicit; pass an empty tag there to
+	/// keep this seed deliberately.
 	fn default() -> Self {
-		Self::new(H::digest([]))
+		Self::with_domain(&[])
 	}
 }
 
@@ -305,5 +329,40 @@ mod tests {
 
 		let final_hasher_out = hasher.finalize_reset();
 		assert_eq!(final_hasher_out[..7], out_again);
+	}
+
+	/// An empty tag must reproduce `Default` exactly, or adopting `with_domain` would silently
+	/// invalidate every previously produced proof.
+	#[test]
+	fn empty_domain_matches_default() {
+		let mut tagged = HasherChallenger::<Sha256>::with_domain(&[]);
+		let mut untagged = HasherChallenger::<Sha256>::default();
+
+		let mut a = [0u8; 32];
+		let mut b = [0u8; 32];
+		tagged.sampler().copy_to_slice(&mut a);
+		untagged.sampler().copy_to_slice(&mut b);
+
+		assert_eq!(a, b, "an empty domain must leave the Fiat-Shamir seed unchanged");
+	}
+
+	/// The point of the tag: two protocols that share a hash must not share a transcript space.
+	/// Without this the constructor would be decoration.
+	#[test]
+	fn distinct_domains_give_distinct_challenges() {
+		let sample = |domain: &[u8]| {
+			let mut c = HasherChallenger::<Sha256>::with_domain(domain);
+			let mut out = [0u8; 32];
+			c.sampler().copy_to_slice(&mut out);
+			out
+		};
+
+		let untagged = sample(&[]);
+		let first = sample(b"BINIUS64 v1");
+		let second = sample(b"IRON SPARTAN v1");
+
+		assert_ne!(first, second, "different tags must not collide");
+		assert_ne!(first, untagged, "a tag must not collide with the untagged seed");
+		assert_ne!(second, untagged, "a tag must not collide with the untagged seed");
 	}
 }
