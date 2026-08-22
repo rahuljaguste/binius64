@@ -254,6 +254,10 @@ where
 		constraint_system: ConstraintSystem<F>,
 		log_inv_rate: usize,
 	) -> Result<Self, Error> {
+		if log_inv_rate == 0 {
+			return Err(Error::ZeroLogInvRate);
+		}
+
 		// Modify the constraint system for zero-knowledge.
 		let n_test_queries = fri::calculate_n_test_queries(SECURITY_BITS, log_inv_rate);
 		let blinding_info = BlindingInfo {
@@ -387,6 +391,12 @@ fn mask_transparent<F: Field, E: FieldOps + 'static>(
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+	/// A rate-1 code makes the per-query error exactly 1, so the query count saturates to zero and
+	/// the verifier runs no query phase. Returned rather than left to the precondition assert in
+	/// [`binius_iop::fri::calculate_n_test_queries`], so that a constructor declaring `Result` in
+	/// its signature reports the failure through it.
+	#[error("log_inv_rate must be non-zero; a rate-1 code yields no FRI test queries")]
+	ZeroLogInvRate,
 	#[error("FRI error: {0}")]
 	FRI(#[from] fri::Error),
 	#[error("Sumcheck error: {0}")]

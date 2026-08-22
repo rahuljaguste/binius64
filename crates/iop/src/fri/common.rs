@@ -502,8 +502,26 @@ where
 /// sets the proximity parameter for FRI to the code's unique decoding radius. See [DP24],
 /// Section 5.2, for concrete soundness analysis.
 ///
+/// # Preconditions
+///
+/// Both arguments must be non-zero. Either zero silently yields **zero queries**: a verifier whose
+/// query phase binds nothing, with no consistency check tying the earlier commitments to the
+/// terminal codeword.
+///
+/// `log_inv_rate = 0` is the subtle one. It makes the code rate 1, so `per_query_err` is exactly 1
+/// and `-log2(1)` is *negative* zero; the division gives `-inf` and the cast saturates to 0 rather
+/// than overflowing.
+///
+/// These are setup parameters, so per the error-handling policy in `CONTRIBUTING.md` they are
+/// asserted here rather than returned as errors. Callers that take `log_inv_rate` from untrusted
+/// bytes must reject it themselves before reaching this point, so that a malformed payload is a
+/// verification failure rather than a panic — see `ZKVerifier::setup`, which is the one such
+/// caller today.
+///
 /// [DP24]: <https://eprint.iacr.org/2024/504>
 pub fn calculate_n_test_queries(security_bits: usize, log_inv_rate: usize) -> usize {
+	assert!(security_bits > 0, "security_bits must be non-zero; 0 yields no FRI queries");
+	assert!(log_inv_rate > 0, "log_inv_rate must be non-zero; a rate-1 code yields no FRI queries");
 	let rate = 2.0f64.powi(-(log_inv_rate as i32));
 	let per_query_err = 0.5 * (1f64 + rate);
 	(security_bits as f64 / -per_query_err.log2()).ceil() as usize
@@ -875,6 +893,23 @@ mod tests {
 
 		let n_test_queries = calculate_n_test_queries(security_bits, 2);
 		assert_eq!(n_test_queries, 142);
+	}
+
+	/// A rate-1 code makes `per_query_err` exactly 1, so `-log2(1)` is negative zero, the division
+	/// gives `-inf`, and the `as usize` cast saturates to zero rather than overflowing. The result
+	/// is a verifier with no query phase at all, which is why this is a contract rather than a
+	/// value any caller may pass.
+	#[test]
+	#[should_panic(expected = "log_inv_rate must be non-zero")]
+	fn a_zero_log_inv_rate_is_rejected() {
+		calculate_n_test_queries(96, 0);
+	}
+
+	/// Zero security bits reaches zero queries the direct way.
+	#[test]
+	#[should_panic(expected = "security_bits must be non-zero")]
+	fn zero_security_bits_are_rejected() {
+		calculate_n_test_queries(0, 1);
 	}
 
 	#[test]

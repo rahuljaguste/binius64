@@ -47,6 +47,55 @@ use crate::{
 	verify::{IOPVerifier, SECURITY_BITS},
 };
 
+/// The largest `log_inv_rate` a *serialized* [`ZKVerifier`] may declare.
+///
+/// The rate is never used alone: it is added to the witness length to form `log_code_len`, and it
+/// is that sum which breaks things. Left unchecked, a crafted payload reaches three distinct
+/// failures, in ascending order of how quietly they fail:
+///
+/// - `log_code_len >= 64`: the `F::BYTE_SIZE << log_code_len` shift in `fri::common` has a shift
+///   amount at or past the word width — a panic in debug, a wrap in release.
+/// - `log_code_len` in `60..64`: the shift amount is legal, so *neither* profile complains, but
+///   `F::BYTE_SIZE` is `2^4` and the result overflows `usize` silently. Setup returns `Ok` with
+///   corrupt FRI parameters. This is the worst band: no diagnostic in any profile.
+/// - `log_inv_rate >= 2^31`: the `as i32` negation in
+///   [`binius_iop::fri::calculate_n_test_queries`] overflows.
+///
+/// So the quantity to stay under is 60, not `F::DEGREE`. What keeps the sum there on this path is
+/// that `usize` deserializes from four bytes (see `binius_utils::serialization`), capping the
+/// declared witness length at `2^32 - 1` and its log at 32. With the rate held at 16 the sum
+/// cannot exceed 48, which clears 60 by twelve bits.
+///
+/// **That margin depends on the serialized width of `usize`.** Widening it to eight bytes would
+/// let the witness length alone reach the overflow band, and this ceiling would no longer save it.
+/// The robust fix is to bound `log_code_len` where it is formed rather than bounding one summand
+/// here; this constant is the boundary check, not that.
+///
+/// Sixteen is otherwise a policy choice, not a protocol limit: it bounds what an untrusted payload
+/// may ask for, while [`ZKVerifier::setup`] still accepts any rate from a caller choosing its own
+/// parameters. Real configurations use 1 or 2 and the examples never exceed 2, so 16 — a 65536x
+/// redundancy — is already past anything a prover would pay for.
+pub const MAX_DESERIALIZED_LOG_INV_RATE: usize = 16;
+
+/// Checks a `log_inv_rate` read from an untrusted payload against
+/// [`MAX_DESERIALIZED_LOG_INV_RATE`].
+///
+/// Shared rather than inlined because there are two trust boundaries onto this one parameter:
+/// [`ZKVerifier::deserialize`] and `ZKProver::deserialize`. The latter reads its own copy and calls
+/// [`ZKVerifier::setup`] directly, so it never passes through the former — guarding one alone
+/// leaves the other open. The prover is the more dangerous of the two, since it materializes state
+/// sized by the FRI parameters rather than merely computing them.
+pub const fn validate_deserialized_log_inv_rate(
+	log_inv_rate: usize,
+	name: &'static str,
+) -> Result<(), SerializationError> {
+	if 1 <= log_inv_rate && log_inv_rate <= MAX_DESERIALIZED_LOG_INV_RATE {
+		Ok(())
+	} else {
+		Err(SerializationError::InvalidConstruction { name })
+	}
+}
+
 /// Zero-knowledge verifier for Binius64 constraint systems.
 ///
 /// Wraps the Binius64 IOP verifier with a Spartan-based ZK wrapper. Call [`Self::setup`] with
@@ -69,6 +118,10 @@ where
 	/// Constructs a ZK verifier for a constraint system.
 	pub fn setup(constraint_system: ConstraintSystem, log_inv_rate: usize) -> Result<Self, Error> {
 		let _setup_guard = tracing::debug_span!("Setup ZK verifier").entered();
+
+		if log_inv_rate == 0 {
+			return Err(Error::ZeroLogInvRate);
+		}
 
 		constraint_system.validate()?;
 
@@ -300,6 +353,7 @@ where
 		}
 		let constraint_system = ConstraintSystem::deserialize(&mut read_buf)?;
 		let log_inv_rate = usize::deserialize(&mut read_buf)?;
+		validate_deserialized_log_inv_rate(log_inv_rate, "ZKVerifier::log_inv_rate")?;
 		Self::setup(constraint_system, log_inv_rate)
 			.map_err(|_| SerializationError::InvalidConstruction { name: "ZKVerifier" })
 	}
@@ -308,6 +362,12 @@ where
 /// Error type for ZK verification.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+	/// A rate-1 code makes the per-query error exactly 1, so the query count saturates to zero and
+	/// the verifier runs no query phase. Rejected here rather than asserted in
+	/// [`binius_iop::fri::calculate_n_test_queries`] because `log_inv_rate` reaches this
+	/// constructor straight off an untrusted buffer, where a panic would be a denial of service.
+	#[error("log_inv_rate must be non-zero; a rate-1 code yields no FRI test queries")]
+	ZeroLogInvRate,
 	#[error("inner verification error: {0}")]
 	InnerVerification(#[from] crate::error::Error),
 	#[error("outer verification error: {0}")]

@@ -28,6 +28,12 @@ pub enum Error {
 	Sumcheck(#[from] sumcheck::Error),
 	#[error("incorrect public inputs length: expected {expected}, got {actual}")]
 	IncorrectPublicInputLength { expected: usize, actual: usize },
+	/// A rate-1 code makes the per-query error exactly 1, so the query count saturates to zero and
+	/// the verifier runs no query phase. Returned rather than left to the precondition assert in
+	/// [`binius_iop::fri::calculate_n_test_queries`], so that a constructor declaring `Result` in
+	/// its signature reports the failure through it.
+	#[error("log_inv_rate must be non-zero; a rate-1 code yields no FRI test queries")]
+	ZeroLogInvRate,
 	#[error("constraint system error: {0}")]
 	ConstraintSystem(#[from] ConstraintSystemError),
 	#[error("invalid proof: {0}")]

@@ -24,7 +24,11 @@ use binius_hash::StdHashSuite;
 use binius_prover::{Prover, zk_config::ZKProver};
 use binius_transcript::ProverTranscript;
 use binius_utils::{DeserializeBytes, SerializeBytes};
-use binius_verifier::{Verifier, config::StdChallenger, zk_config::ZKVerifier};
+use binius_verifier::{
+	Verifier,
+	config::StdChallenger,
+	zk_config::{MAX_DESERIALIZED_LOG_INV_RATE, ZKVerifier},
+};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 fn prove_verify(cs: ConstraintSystem, witness: &ValueVec) {
@@ -565,6 +569,103 @@ fn test_zk_prove_verify_serialized() {
 	prove_verify_zk_serialized(cs, &witness);
 }
 
+/// A `ZKVerifier` payload declaring `log_inv_rate = 0` must be rejected at deserialization.
+///
+/// At rate 1 the per-query error is exactly 1, so `-log2(1)` is negative zero, the query-count
+/// division gives `-inf`, and the `as usize` cast saturates to 0 rather than overflowing. The
+/// resulting verifier runs no query phase at all: nothing ties the earlier commitments to the
+/// terminal codeword. `log_inv_rate` is read straight off an untrusted buffer, so this is a
+/// reachable configuration, not a hypothetical one.
+#[test]
+fn zk_verifier_deserialize_rejects_a_zero_log_inv_rate() {
+	let (cs, _) = sha256_preimage_circuit();
+
+	// Built field by field in the order `ZKVerifier::serialize` writes them, so the payload is
+	// well-formed everywhere except the rate. Tampering a real serialization would work too, but
+	// this pins which field is under test.
+	let mut bytes = Vec::new();
+	1u32.serialize(&mut bytes).unwrap();
+	cs.serialize(&mut bytes).unwrap();
+	0usize.serialize(&mut bytes).unwrap();
+
+	assert!(ZKVerifier::<StdHashSuite>::deserialize(bytes.as_slice()).is_err());
+}
+
+/// A `ZKVerifier` payload declaring an out-of-range `log_inv_rate` must be rejected, not panic.
+///
+/// `BaseFoldVerifierCompiler::new` forms `longest_oracle_message + log_inv_rate` and hands that to
+/// `BinarySubspace::with_dim`, so a rate well below the field degree still overflows once the
+/// message length is added. Each of these values is a distinct failure mode reachable from a
+/// crafted payload.
+#[test]
+fn zk_verifier_deserialize_rejects_an_out_of_range_log_inv_rate() {
+	let (cs, _) = sha256_preimage_circuit();
+
+	for log_inv_rate in [17usize, 64, 100, 120, 1 << 31] {
+		let mut bytes = Vec::new();
+		1u32.serialize(&mut bytes).unwrap();
+		cs.serialize(&mut bytes).unwrap();
+		log_inv_rate.serialize(&mut bytes).unwrap();
+
+		assert!(
+			ZKVerifier::<StdHashSuite>::deserialize(bytes.as_slice()).is_err(),
+			"log_inv_rate = {log_inv_rate} was accepted"
+		);
+	}
+}
+
+/// The bound is inclusive, so a payload sitting exactly on the ceiling still deserializes. Pinned
+/// separately because an off-by-one here would reject a legitimate configuration rather than only
+/// crafted ones.
+#[test]
+fn zk_verifier_deserialize_accepts_the_log_inv_rate_ceiling() {
+	let (cs, _) = sha256_preimage_circuit();
+
+	let mut bytes = Vec::new();
+	1u32.serialize(&mut bytes).unwrap();
+	cs.serialize(&mut bytes).unwrap();
+	MAX_DESERIALIZED_LOG_INV_RATE.serialize(&mut bytes).unwrap();
+
+	assert!(ZKVerifier::<StdHashSuite>::deserialize(bytes.as_slice()).is_ok());
+}
+
+/// `ZKProver::deserialize` reads its own `log_inv_rate` and calls `ZKVerifier::setup` directly,
+/// never passing through `ZKVerifier::deserialize`. It is a second trust boundary onto the same
+/// parameter and must reject the same band, or bounding only the verifier leaves the hole open.
+#[test]
+fn zk_prover_deserialize_rejects_an_out_of_range_log_inv_rate() {
+	const LOG_INV_RATE: usize = 1;
+	let (cs, _) = sha256_preimage_circuit();
+
+	// The key collection is expensive to build and impossible to hand-write, so a real payload is
+	// serialized and its tail reused verbatim. Only the rate differs, which pins the field under
+	// test: a garbage tail would fail at `KeyCollection::deserialize` and pass for the wrong reason.
+	let zk_verifier = ZKVerifier::<StdHashSuite>::setup(cs.clone(), LOG_INV_RATE).unwrap();
+	let zk_prover = ZKProver::<OptimalPackedB128, StdHashSuite>::setup(&zk_verifier).unwrap();
+	let mut valid = Vec::new();
+	zk_prover.serialize(&mut valid).unwrap();
+
+	let mut prefix = Vec::new();
+	1u32.serialize(&mut prefix).unwrap();
+	cs.serialize(&mut prefix).unwrap();
+	LOG_INV_RATE.serialize(&mut prefix).unwrap();
+	assert_eq!(valid[..prefix.len()], prefix[..], "prover payload prefix is not as assumed");
+	let key_collection = &valid[prefix.len()..];
+
+	for log_inv_rate in [17usize, 64, 100, 120, 1 << 31] {
+		let mut bytes = Vec::new();
+		1u32.serialize(&mut bytes).unwrap();
+		cs.serialize(&mut bytes).unwrap();
+		log_inv_rate.serialize(&mut bytes).unwrap();
+		bytes.extend_from_slice(key_collection);
+
+		assert!(
+			ZKProver::<OptimalPackedB128, StdHashSuite>::deserialize(bytes.as_slice()).is_err(),
+			"log_inv_rate = {log_inv_rate} was accepted"
+		);
+	}
+}
+
 /// Produces a ZK signature-of-knowledge proof over `sign_message`, then verifies it against
 /// `verify_message`. Returns whether verification (including transcript finalization) succeeded.
 ///
@@ -703,4 +804,13 @@ fn test_zk_prove_verify_aggregate_public_segment_over_power_of_two() {
 	assert_eq!(cs.n_public_words(InoutSegment::Public), 513);
 	prove_verify(cs.clone(), &witness);
 	prove_verify_zk(cs, &witness);
+}
+
+/// `Verifier::setup` returns a `Result`, so a rate of zero must come back as an error rather than
+/// tripping the precondition assert in `calculate_n_test_queries`. The ZK constructor already
+/// rejects it; without the same check here the two constructors disagree on how they fail.
+#[test]
+fn verifier_setup_rejects_a_zero_log_inv_rate() {
+	let (cs, _) = sha256_preimage_circuit();
+	assert!(Verifier::<StdHashSuite>::setup(cs, 0).is_err());
 }
