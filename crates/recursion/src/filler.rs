@@ -15,6 +15,7 @@ use binius_iop::{
 use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel};
 use binius_transcript::{VerifierTranscript, fiat_shamir::Challenger};
 use binius_utils::{DeserializeBytes, FixedSizeSerializeBytes};
+use binius_verifier::delegated_batch::ClaimsBound;
 use digest::Output;
 
 use crate::{merkle::DIGEST_WORDS, merkle_gadget::MerkleGadget, shared::Input};
@@ -87,12 +88,13 @@ where
 	/// absorbed existing wires and allocated nothing, so the replay must advance the native state
 	/// the same way and fill nothing. One call for the whole slice, exactly as the build turned
 	/// its challenger once.
-	pub fn absorb_claim_elems(&mut self, elems: &[B128])
+	pub fn absorb_claim_elems(&mut self, elems: &[B128]) -> ClaimsBound
 	where
 		T: BorrowMut<VerifierTranscript<Challenger_>>,
 		Challenger_: Challenger,
 	{
 		IPVerifierChannel::<B128>::observe_many(self.transcript.borrow_mut(), elems);
+		ClaimsBound::after_absorbing()
 	}
 
 	/// Checks that the replay consumed exactly the wires the build recorded.

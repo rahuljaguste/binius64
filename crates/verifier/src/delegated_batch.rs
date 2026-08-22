@@ -101,6 +101,37 @@ use crate::protocols::shift::{
 	evaluate_monster_basis, evaluate_monster_basis_in,
 };
 
+/// Evidence that every claim was bound to the channel's Fiat-Shamir state before the batching
+/// challenge was drawn.
+///
+/// The batch's soundness rests on the prover not being able to choose claims after seeing `alpha`.
+/// Nothing inside [`verify_batched_basis_discharge`] can arrange that: the absorb is
+/// channel-specific — a recording binds claim *wires*, a replay advances the native state without
+/// filling any, a native prover writes the flat elements to its transcript — so the function has to
+/// take it on trust from its caller.
+///
+/// It used to take it on trust silently, as a sentence in the doc comment. Every in-tree caller
+/// honoured it, but a new one could skip the absorb and get an argument that is vacuous against
+/// adaptive claim choice, with nothing to say so. The failure is quiet in the worst way: if only
+/// ONE side skips it the two challengers diverge and the proof fails loudly, so the case that
+/// survives testing is the one where prover and verifier both skip it and agree with each other.
+///
+/// Requiring this value makes the obligation impossible to forget. It does not make it impossible
+/// to lie about — minting one is an explicit, greppable act, not a proof that the right claims were
+/// absorbed. That is the honest limit of a token: it converts a silent omission into a deliberate
+/// misstatement.
+#[must_use = "the batch must not be run without binding its claims first"]
+#[derive(Debug)]
+pub struct ClaimsBound(());
+
+impl ClaimsBound {
+	/// Mints the evidence. Call this ONLY from a channel-specific absorb that has just bound every
+	/// claim of the batch, in [`crate::delegated_batch`]'s flat order, to the channel.
+	pub const fn after_absorbing() -> Self {
+		Self(())
+	}
+}
+
 /// Why a batched discharge was rejected, or could not run.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -564,6 +595,7 @@ pub fn verify_batched_discharge<'a, F, C>(
 	inout: InoutSegment,
 	claims: &[DelegatedClaim<C::Elem>],
 	channel: &mut C,
+	bound: ClaimsBound,
 ) -> Result<CollapsedEvalClaim<'a, C::Elem>, Error>
 where
 	F: BinaryField,
@@ -574,7 +606,7 @@ where
 		.iter()
 		.map(|claim| claim.to_basis_claim(0, 1, constraint_system, inout))
 		.collect::<Vec<_>>();
-	verify_batched_basis_discharge(&[(constraint_system, inout)], &lowered, channel)
+	verify_batched_basis_discharge(&[(constraint_system, inout)], &lowered, channel, bound)
 }
 
 /// Verifies one batched discharge across constraint-system groups.
@@ -598,6 +630,7 @@ pub fn verify_batched_basis_discharge<'a, F, C>(
 	groups: &[(&'a ConstraintSystem, InoutSegment)],
 	claims: &[BasisClaim<C::Elem>],
 	channel: &mut C,
+	bound: ClaimsBound,
 ) -> Result<CollapsedEvalClaim<'a, C::Elem>, Error>
 where
 	F: BinaryField,
@@ -612,6 +645,9 @@ where
 	// The batching challenge, and the value the claimed sums must explain. A claim's value counts
 	// once however many groups it spans; the sums it must match are spread over those groups'
 	// sumchecks, which is what lets one collapsed claim ride into several batches.
+	//
+	// The caller's evidence is consumed exactly here, at the draw it is evidence about.
+	let ClaimsBound(()) = bound;
 	let alpha = channel.sample();
 	let alpha_powers = powers(alpha).take(claims.len()).collect::<Vec<_>>();
 	let batched_value = std::iter::zip(claims, &alpha_powers)
@@ -1083,7 +1119,13 @@ mod tests {
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), Vec::new());
 		let claims: [DelegatedClaim<B128>; 0] = [];
 		assert!(matches!(
-			verify_batched_discharge(&cs, InoutSegment::Public, &claims, &mut transcript),
+			verify_batched_discharge(
+				&cs,
+				InoutSegment::Public,
+				&claims,
+				&mut transcript,
+				ClaimsBound::after_absorbing(),
+			),
 			Err(Error::NoClaims)
 		));
 

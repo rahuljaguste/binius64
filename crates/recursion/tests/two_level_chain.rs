@@ -42,6 +42,7 @@ use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	Verifier,
 	config::{B128, StdChallenger},
+	delegated_batch::ClaimsBound,
 	delegated_batch::{
 		BasisClaim, CollapsedClaim, DelegatedClaim, Error as BatchError, collapsed_claim_words,
 		discharge_collapsed,
@@ -190,6 +191,7 @@ fn fill_level_1(recorded: &Recorded, leaf: &Proved) -> ValueVec {
 		&key_collection,
 		&parsed,
 		&mut prover_transcript,
+		ClaimsBound::after_absorbing(),
 	);
 	let batch_proof = prover_transcript.finalize();
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), batch_proof);
@@ -359,6 +361,7 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 			],
 			&lowered,
 			&mut prover_transcript,
+			ClaimsBound::after_absorbing(),
 		);
 		let batch_proof = prover_transcript.finalize();
 
@@ -511,6 +514,7 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 			],
 			&claims,
 			&mut prover_transcript,
+			ClaimsBound::after_absorbing(),
 		);
 		let proof = prover_transcript.finalize();
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
@@ -521,6 +525,7 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 					&groups,
 					&claims,
 					&mut transcript,
+					ClaimsBound::after_absorbing(),
 				),
 				Err(BatchError::ClaimSumMismatch)
 			),

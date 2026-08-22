@@ -84,7 +84,7 @@ pub fn record_batched_discharge(
 		.iter()
 		.flat_map(|claim| claim.inputs.iter().cloned().chain([claim.value.clone()]))
 		.collect::<Vec<_>>();
-	channel.absorb_claim_elems(&flat);
+	let bound = channel.absorb_claim_elems(&flat);
 	let parsed = parse_claims(
 		&layout,
 		claims.iter().map(|claim| {
@@ -93,7 +93,7 @@ pub fn record_batched_discharge(
 			elems
 		}),
 	)?;
-	let collapsed = verify_batched_discharge(constraint_system, inout, &parsed, channel)?;
+	let collapsed = verify_batched_discharge(constraint_system, inout, &parsed, channel, bound)?;
 	// The terminal comes back as this level's own claim; publishing it is what turns k child
 	// claims into one, so the statement carries the k child statements and this single pair.
 	channel.publish_claim(&collapsed.inputs, &collapsed.claimed);
@@ -120,7 +120,7 @@ where
 	M: MerkleGadget,
 {
 	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
-	channel.absorb_claim_elems(&claim_elems_flat(claims));
+	let bound = channel.absorb_claim_elems(&claim_elems_flat(claims));
 	let parsed = parse_claims(
 		&layout,
 		claims.iter().map(|(inputs, value)| {
@@ -129,7 +129,8 @@ where
 			elems
 		}),
 	)?;
-	let collapsed = verify_batched_discharge(constraint_system, inout, &parsed, &mut channel)?;
+	let collapsed =
+		verify_batched_discharge(constraint_system, inout, &parsed, &mut channel, bound)?;
 	// Fill the inout wires the recording published for the collapsed claim.
 	channel.fill_published_claim(&collapsed.inputs, collapsed.claimed);
 	Ok(channel)
@@ -150,8 +151,8 @@ pub fn record_batched_basis_discharge(
 	bound: &[crate::SymbolicElem],
 	claims: &[BasisClaim<crate::SymbolicElem>],
 ) -> Result<(), BatchError> {
-	channel.absorb_claim_elems(bound);
-	let collapsed = verify_batched_basis_discharge(groups, claims, channel)?;
+	let claims_bound = channel.absorb_claim_elems(bound);
+	let collapsed = verify_batched_basis_discharge(groups, claims, channel, claims_bound)?;
 	channel.publish_claim(&collapsed.inputs, &collapsed.claimed);
 	Ok(())
 }
@@ -172,8 +173,8 @@ where
 	Challenger_: Challenger,
 	M: MerkleGadget,
 {
-	channel.absorb_claim_elems(bound);
-	let collapsed = verify_batched_basis_discharge(groups, claims, &mut channel)?;
+	let claims_bound = channel.absorb_claim_elems(bound);
+	let collapsed = verify_batched_basis_discharge(groups, claims, &mut channel, claims_bound)?;
 	channel.fill_published_claim(&collapsed.inputs, collapsed.claimed);
 	Ok(channel)
 }

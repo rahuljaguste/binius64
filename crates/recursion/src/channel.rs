@@ -15,6 +15,8 @@ use binius_iop::{
 };
 use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, subset_sum_word};
 
+use binius_verifier::delegated_batch::ClaimsBound;
+
 use crate::{
 	challenger::Sha256Challenger,
 	merkle::{Digest, ELEMENT_WORDS, Element},
@@ -146,9 +148,7 @@ pub struct DelegatedClaimWires {
 impl From<binius_verifier::protocols::shift::WiringEvalClaim<'_, SymbolicElem>>
 	for DelegatedClaimWires
 {
-	fn from(
-		claim: binius_verifier::protocols::shift::WiringEvalClaim<'_, SymbolicElem>,
-	) -> Self {
+	fn from(claim: binius_verifier::protocols::shift::WiringEvalClaim<'_, SymbolicElem>) -> Self {
 		Self {
 			inputs: claim.inputs.clone(),
 			value: claim.claimed.clone(),
@@ -251,7 +251,10 @@ impl AggregationRecorder {
 			1,
 			"the previous run's channel must be dropped before the discharge is recorded"
 		);
-		Binius64BuilderChannel::joining(Rc::clone(&self.shared), Some("batched_discharge".to_string()))
+		Binius64BuilderChannel::joining(
+			Rc::clone(&self.shared),
+			Some("batched_discharge".to_string()),
+		)
 	}
 
 	/// Binds the recorded leaves into an ordered chain of state transitions.
@@ -538,11 +541,7 @@ impl<M: MerkleGadget> Binius64BuilderChannel<M> {
 	///
 	/// Returns the published wire pairs, point coordinates first and the value pair last, so a
 	/// test can name the exact wires a forgery must move.
-	pub fn publish_claim(
-		&mut self,
-		inputs: &[SymbolicElem],
-		value: &SymbolicElem,
-	) -> Vec<Element> {
+	pub fn publish_claim(&mut self, inputs: &[SymbolicElem], value: &SymbolicElem) -> Vec<Element> {
 		let builder = &self.builder;
 		let mut published = Vec::with_capacity(inputs.len() + 1);
 		for (i, input) in inputs.iter().enumerate() {
@@ -566,7 +565,7 @@ impl<M: MerkleGadget> Binius64BuilderChannel<M> {
 	/// it. One call absorbs the whole slice, turning the challenger exactly once, which is what
 	/// the native side's single scalar-slice observe does; recording, replay and the native prover
 	/// must all absorb the same flat run.
-	pub fn absorb_claim_elems(&mut self, elems: &[SymbolicElem]) {
+	pub fn absorb_claim_elems(&mut self, elems: &[SymbolicElem]) -> ClaimsBound {
 		let builder = &self.builder;
 		let words = elems
 			.iter()
@@ -576,6 +575,7 @@ impl<M: MerkleGadget> Binius64BuilderChannel<M> {
 			})
 			.collect::<Vec<_>>();
 		self.challenger.observe_words(&words);
+		ClaimsBound::after_absorbing()
 	}
 
 	/// The shared circuit this channel records into.
@@ -703,7 +703,6 @@ impl<M: MerkleGadget> IPVerifierChannel<B128> for Binius64BuilderChannel<M> {
 			}
 		}
 	}
-
 }
 
 impl<M: MerkleGadget> WordIPVerifierChannel<B128> for Binius64BuilderChannel<M> {
@@ -909,19 +908,8 @@ impl<M: MerkleGadget> MerkleIPVerifierChannel<B128> for Binius64BuilderChannel<M
 			// assertion per opening against a leaf of millions, and it turns a silent wrong answer
 			// into an unsatisfiable circuit. Tracking the width in `SymbolicWord` instead would
 			// carry provenance through every word in the channel to prove the same thing.
-			builder.assert_zero(
-				"index_fits_tree_depth",
-				builder.shr(index, tree_depth as u32),
-			);
-			M::verify_opening(
-				&builder,
-				index,
-				&leaf,
-				layer_depth,
-				tree_depth,
-				&layer,
-				&branch,
-			);
+			builder.assert_zero("index_fits_tree_depth", builder.shr(index, tree_depth as u32));
+			M::verify_opening(&builder, index, &leaf, layer_depth, tree_depth, &layer, &branch);
 			values.extend(leaf.into_iter().map(|element| self.elem(element)));
 		}
 		Ok(values)

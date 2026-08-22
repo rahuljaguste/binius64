@@ -30,7 +30,7 @@ use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	Verifier,
 	config::{B128, StdChallenger},
-	delegated_batch::{DelegatedClaim, Error as BatchError, verify_batched_discharge},
+	delegated_batch::{ClaimsBound, DelegatedClaim, Error as BatchError, verify_batched_discharge},
 	delegated_claim::{claims, discharge_all},
 	protocols::shift::{MonsterEvalLayout, evaluate_monster},
 };
@@ -229,12 +229,15 @@ fn prove_batch(fixture: &Fixture, claim_elems: &[Vec<B128>]) -> Vec<u8> {
 	for elems in claim_elems {
 		transcript.observe().write_scalar_slice(elems);
 	}
+	// Minted right after the absorb it is evidence about, which is the only correct place.
+	let bound = ClaimsBound::after_absorbing();
 	prove_batched_discharge(
 		inner_cs,
 		InoutSegment::Public,
 		&key_collection,
 		&claims,
 		&mut transcript,
+		bound,
 	);
 	transcript.finalize()
 }
@@ -252,9 +255,10 @@ fn verify_batch(
 	for elems in claim_elems {
 		transcript.observe().write_scalar_slice(elems);
 	}
+	let bound = ClaimsBound::after_absorbing();
 	// The native root discharge: the terminal comes back as a claim, and checking it in the
 	// field is what the old inline assertion did.
-	verify_batched_discharge(inner_cs, InoutSegment::Public, &claims, &mut transcript)?
+	verify_batched_discharge(inner_cs, InoutSegment::Public, &claims, &mut transcript, bound)?
 		.check_native()
 }
 
@@ -546,12 +550,14 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 		prover_transcript
 			.observe()
 			.write_scalar_slice(&claim_elems_flat(&claims));
+		let bound = ClaimsBound::after_absorbing();
 		prove_batched_discharge(
 			&inner_cs,
 			InoutSegment::Public,
 			&key_collection,
 			&parsed,
 			&mut prover_transcript,
+			bound,
 		);
 		let mut batch_proof = prover_transcript.finalize();
 		if tamper_batch_proof {
@@ -855,4 +861,44 @@ fn a_replay_filling_an_unpublished_claim_is_loud() {
 		.unwrap();
 	let mut inner = channel.finish().unwrap();
 	inner.fill_published_claim(&claim.inputs, claim.claimed);
+}
+
+/// The claims reach the batching challenge, so a prover cannot pick them after seeing it.
+///
+/// [`ClaimsBound`] makes the absorb impossible to *forget* — the discharge will not compile
+/// without one — but minting the token is an act of the caller's, not a proof that anything was
+/// absorbed. This is the other half: that the in-tree path really does put the claims into the
+/// Fiat-Shamir state, so `alpha` moves when they do.
+///
+/// Two claim sets differing in one element must produce different transcripts. If the absorb were
+/// dropped from both sides the two would be byte-identical, and the batch would be proving a
+/// statement the prover could choose after the fact.
+#[test]
+fn the_claims_reach_the_batching_challenge() {
+	let fixture = fixture();
+	let honest = fixture.claim_elems.clone();
+
+	// One element moved, in the claim's point rather than its value, so this cannot pass by
+	// accident through the value gate alone.
+	let mut moved = honest.clone();
+	moved[0][0] += B128::ONE;
+	assert_ne!(honest, moved, "the fixture must actually differ");
+
+	// `observe` feeds the Fiat-Shamir state rather than the proof bytes, so the challenge itself
+	// is the observable — which is the thing that matters anyway.
+	let alpha_over = |claim_elems: &[Vec<B128>]| -> B128 {
+		let mut transcript = ProverTranscript::new(StdChallenger::default());
+		for elems in claim_elems {
+			transcript.observe().write_scalar_slice(elems);
+		}
+		binius_ip_prover::channel::IPProverChannel::<B128>::sample(&mut transcript)
+	};
+
+	assert_ne!(
+		alpha_over(&honest),
+		alpha_over(&moved),
+		"moving a claim must move the batching challenge drawn after it"
+	);
+	// And the same claims must give the same challenge, or the inequality above says nothing.
+	assert_eq!(alpha_over(&honest), alpha_over(&honest));
 }

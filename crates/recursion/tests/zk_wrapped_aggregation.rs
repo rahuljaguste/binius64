@@ -50,6 +50,7 @@ use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	config::StdChallenger,
+	delegated_batch::ClaimsBound,
 	delegated_batch::{DelegatedClaim, collapsed_claim_words, discharge_collapsed},
 	protocols::shift::{MonsterEvalLayout, WiringEvalClaim, evaluate_monster},
 	zk_config::ZKVerifier,
@@ -658,6 +659,7 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 		&key_collection,
 		&parsed,
 		&mut prover_transcript,
+		ClaimsBound::after_absorbing(),
 	);
 	let batch_proof = prover_transcript.finalize();
 
@@ -740,6 +742,7 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 				&key_collection,
 				&parsed,
 				&mut pt,
+				ClaimsBound::after_absorbing(),
 			);
 			pt.finalize()
 		});

@@ -58,7 +58,7 @@ use binius_math::{
 };
 use binius_verifier::{
 	delegated_batch::{
-		BasisClaim, DelegatedClaim, OperationSlot, OperationWeight, live_operations,
+		BasisClaim, ClaimsBound, DelegatedClaim, OperationSlot, OperationWeight, live_operations,
 		validate_basis_claims,
 	},
 	protocols::shift::{LOG_SHIFT_VARIANT_COUNT, MonsterEvalLayout},
@@ -157,6 +157,7 @@ pub fn prove_batched_discharge<F, Channel>(
 	key_collection: &KeyCollection,
 	claims: &[DelegatedClaim<F>],
 	channel: &mut Channel,
+	bound: ClaimsBound,
 ) where
 	F: BinaryField,
 	Channel: IPProverChannel<F>,
@@ -165,7 +166,12 @@ pub fn prove_batched_discharge<F, Channel>(
 		.iter()
 		.map(|claim| claim.to_basis_claim(0, 1, constraint_system, inout))
 		.collect::<Vec<_>>();
-	prove_batched_basis_discharge(&[(constraint_system, inout, key_collection)], &lowered, channel)
+	prove_batched_basis_discharge(
+		&[(constraint_system, inout, key_collection)],
+		&lowered,
+		channel,
+		bound,
+	)
 }
 
 /// Proves one batched discharge across constraint-system groups.
@@ -181,6 +187,7 @@ pub fn prove_batched_basis_discharge<F, Channel>(
 	groups: &[(&ConstraintSystem, InoutSegment, &KeyCollection)],
 	claims: &[BasisClaim<F>],
 	channel: &mut Channel,
+	bound: ClaimsBound,
 ) where
 	F: BinaryField,
 	Channel: IPProverChannel<F>,
@@ -202,6 +209,10 @@ pub fn prove_batched_basis_discharge<F, Channel>(
 	)
 	.expect("the claims fit the groups' layouts");
 
+	// Consumed at the draw it is evidence about; see [`ClaimsBound`]. Its field is private to
+	// the verifier crate, so this cannot be pattern-matched apart here — which is the point: the
+	// only way to hold one is to have called `after_absorbing`.
+	drop(bound);
 	let alpha = channel.sample();
 	let alpha_powers = powers(alpha).take(claims.len()).collect::<Vec<F>>();
 
