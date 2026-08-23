@@ -34,6 +34,27 @@
 //! Each transition re-derives the next phase's tables from scratch and `debug_assert`s them
 //! against the running claim, so a marginal that does not match its predecessor fails loudly in
 //! tests rather than as a verifier rejection.
+//!
+//! ## Peak memory, and where it stops scaling
+//!
+//! Phase 1 holds a `[marginal, weight]` pair per claim, each `SHIFT_COUNT^2` field elements — 4 MiB
+//! per buffer, 8 MiB per claim — and **every (group, operation) pair's tables are alive at once**.
+//! They have to be: the protocol sends all claimed sums before the first sumcheck, so every pair's
+//! phase 1 must run before any pair's rounds do. With four live operations:
+//!
+//! ```text
+//!    claims      peak
+//!         2    64 MiB
+//!         8   256 MiB
+//!        32     1 GiB
+//!       128     4 GiB
+//!       512    16 GiB
+//! ```
+//!
+//! Nothing above 32 claims has been run. If a deployment needs to go there, the fix is available
+//! and costs time rather than correctness: only the *sums* must survive phase 1, so each pair's
+//! tables could be dropped once its sum is known and rebuilt when its sumcheck starts. That caps
+//! peak at one pair — 8 MiB per claim instead of `4 x` that — for one extra table build per pair.
 
 use binius_compute::GlobalAllocator;
 use binius_core::{

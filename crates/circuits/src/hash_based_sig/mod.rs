@@ -63,6 +63,23 @@ pub mod wots;
 pub mod xmss;
 
 /// Digest length in bytes: n = 128 bits.
+///
+/// # Security claim
+///
+/// This is the reference instantiation's parameter, and it fixes the scheme's security level.
+/// Stated explicitly because "post-quantum" is easy to read as "128-bit against a quantum
+/// adversary", which this is not:
+///
+/// - **Classical.** The hashes here are *tweaked* — keyed by `(public_param, tweak_type,
+///   sub_position, index)` via [`hashing::tweak_hash`] — so the notion the construction rests on
+///   is target-collision / second-preimage resistance at ~`2^n` = 2^128, not plain collision
+///   resistance at ~`2^(n/2)`. That is the whole reason the tweak is there.
+/// - **Quantum.** Grover halves the preimage exponent, so ~`2^(n/2)` = **2^64**. That is NIST
+///   category 1, comparable to AES-128 — the same level SPHINCS+ assigns to a 16-byte `n`.
+///
+/// So a deployment claiming more than ~64 bits of quantum security must raise this, and raising it
+/// costs proportionally in every hash the circuit performs. Sizing it is a deployment decision;
+/// what is not optional is stating which of the two numbers above is being claimed.
 pub const DIGEST_LEN: usize = 16;
 
 /// A digest as 64-bit little-endian wires.

@@ -133,12 +133,29 @@ where
 }
 
 /// Run the prover and return the raw proof transcript bytes.
+/// Fiat-Shamir domain tags, one per protocol.
+///
+/// A challenger built with [`StdChallenger::default`] seeds from `H("")`, so every protocol in the
+/// system starts from the same state and nothing in a transcript says which protocol produced it.
+/// Separating them is what stops a transcript from one being meaningful in another — the classic
+/// cross-protocol replay. The tag must match on the proving and verifying side, which is why each
+/// pair below names the same constant rather than spelling a literal twice.
+///
+/// Version them. A tag is part of the protocol: changing the protocol without changing the tag
+/// leaves old proofs looking valid under the new rules.
+mod domain {
+	/// The plain (non-zero-knowledge) Binius64 proof.
+	pub const PLAIN: &[u8] = b"binius64/plain/v1";
+	/// The zero-knowledge proof, a different protocol over the same circuit.
+	pub const ZK: &[u8] = b"binius64/zk/v1";
+}
+
 pub fn create_proof<H>(prover: &Prover<OptimalPackedB128, H>, witness: &ValueVec) -> Result<Vec<u8>>
 where
 	H: HashSuite,
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
-	let challenger = StdChallenger::default();
+	let challenger = StdChallenger::with_domain(domain::PLAIN);
 	let mut prover_transcript = ProverTranscript::new(challenger);
 	prover.prove(witness, &mut prover_transcript)?;
 	Ok(prover_transcript.finalize())
@@ -154,7 +171,7 @@ where
 	H: HashSuite,
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
-	let challenger = StdChallenger::default();
+	let challenger = StdChallenger::with_domain(domain::ZK);
 	let _scope = tracing::info_span!("Prove").entered();
 	let mut prover_transcript = ProverTranscript::new(challenger);
 	let mut rng = rand::rng();
@@ -175,7 +192,7 @@ where
 	H: HashSuite,
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
-	let challenger = StdChallenger::default();
+	let challenger = StdChallenger::with_domain(domain::PLAIN);
 	let mut verifier_transcript = VerifierTranscript::new(challenger, proof_bytes);
 	verifier.verify(witness.inout(), &mut verifier_transcript)?;
 	verifier_transcript.finalize()?;
@@ -193,7 +210,7 @@ where
 	H: HashSuite,
 	Output<H::LeafHash>: SerializeBytes + DeserializeBytes,
 {
-	let challenger = StdChallenger::default();
+	let challenger = StdChallenger::with_domain(domain::ZK);
 	let _scope = tracing::info_span!("Verify").entered();
 	let mut verifier_transcript = VerifierTranscript::new(challenger, proof_bytes);
 	match message {

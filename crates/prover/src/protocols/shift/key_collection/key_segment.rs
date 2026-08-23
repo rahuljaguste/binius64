@@ -114,8 +114,17 @@ impl DeserializeBytes for KeySegment {
 	fn deserialize(mut read_buf: impl Buf) -> Result<Self, SerializationError> {
 		let keys = Vec::<Key>::deserialize(&mut read_buf)?;
 
-		// Deserialize key_ranges
+		// Deserialize key_ranges.
+		//
+		// The length is a declared `u32` with no backing data, so a four-byte edit can ask for
+		// four billion ranges — about 32 GiB — from a payload that stays small. Each range costs
+		// two more `u32`s on the wire, so a length the buffer cannot possibly supply is a
+		// malformed payload; refusing it here bounds the allocation by what was actually sent.
 		let len = u32::deserialize(&mut read_buf)? as usize;
+		let bytes_per_range = 2 * size_of::<u32>();
+		if len.saturating_mul(bytes_per_range) > read_buf.remaining() {
+			return Err(SerializationError::NotEnoughBytes);
+		}
 		let mut key_ranges = Vec::with_capacity(len);
 		for _ in 0..len {
 			let start = u32::deserialize(&mut read_buf)?;
@@ -132,5 +141,42 @@ impl DeserializeBytes for KeySegment {
 			constraint_indices,
 			dense_shift_enc,
 		})
+	}
+}
+
+#[cfg(test)]
+mod dos_tests {
+	use binius_utils::{DeserializeBytes, SerializeBytes};
+
+	use super::*;
+
+	/// A declared length the payload cannot back is refused, not allocated.
+	///
+	/// `key_ranges`' length is a bare `u32` with no backing data, so without a bound a four-byte
+	/// edit asks for ~32 GiB. This builds exactly that: an honest segment whose declared count is
+	/// replaced by `u32::MAX`, leaving the payload the same size.
+	#[test]
+	fn a_declared_length_the_payload_cannot_back_is_refused() {
+		let segment = KeySegment::build(vec![Vec::new(), Vec::new()]);
+		let mut bytes = Vec::new();
+		segment.serialize(&mut bytes).unwrap();
+		KeySegment::deserialize(bytes.as_slice()).expect("the honest segment round-trips");
+
+		// Find the declared range count and inflate it. It follows the keys vector, so locate it
+		// by re-serializing a segment with a known count and diffing is overkill — instead assert
+		// the honest count is present and replace that exact encoding.
+		let honest = u32::try_from(segment.key_ranges.len()).unwrap();
+		let needle = honest.to_le_bytes();
+		let at = bytes
+			.windows(4)
+			.position(|w| w == needle)
+			.expect("the declared count is on the wire");
+		bytes[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+		// Refused rather than allocated. Without the bound this asks for 4 billion ranges.
+		assert!(
+			KeySegment::deserialize(bytes.as_slice()).is_err(),
+			"a length the payload cannot back must be refused, not allocated"
+		);
 	}
 }
