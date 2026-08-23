@@ -419,7 +419,17 @@ fn record_only(
 ///
 /// Everything reported is a constraint count, which is deterministic. The timings in `throughput`
 /// cannot resolve a difference this size on this machine.
+///
+/// `#[ignore]` because it is a measurement, not a regression test: it asserts nothing beyond the
+/// recordings succeeding, and it records ten aggregates over inner circuits up to 32,768
+/// constraints — 956 s in release and hours in debug, which is not something a default `cargo
+/// test` should pay for. Run it deliberately:
+///
+/// ```text
+/// cargo test --release -p binius-recursion --test throughput_bench policy_crossover -- --ignored --nocapture
+/// ```
 #[test]
+#[ignore = "measurement, not a regression test: hours in debug — see the doc comment"]
 fn policy_crossover() {
 	println!("\nWhere Collect overtakes Constrain — {}", profile());
 	println!(
