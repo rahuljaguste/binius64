@@ -156,7 +156,7 @@ fn bench_k(k: usize, policy: Policy) {
 	if policy == Policy::Collect {
 		// The level's own batched discharge over every collected claim, which is what stops the
 		// public statement growing by one claim per leaf.
-		let mut discharge = recorder.discharge_channel();
+		let mut discharge = recorder.discharge_channel(claim_wires.len());
 		record_batched_discharge(
 			&mut discharge,
 			circuit.constraint_system(),
@@ -400,7 +400,7 @@ fn record_only(
 		let _ = wrapped.finish().unwrap();
 	}
 	if policy == Policy::Collect {
-		let mut discharge = recorder.discharge_channel();
+		let mut discharge = recorder.discharge_channel(claim_wires.len());
 		record_batched_discharge(&mut discharge, inner_cs, InoutSegment::Public, &claim_wires)
 			.unwrap();
 	}

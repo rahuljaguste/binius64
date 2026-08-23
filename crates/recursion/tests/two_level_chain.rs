@@ -47,6 +47,7 @@ use binius_verifier::{
 		BasisClaim, CollapsedClaim, DelegatedClaim, Error as BatchError, collapsed_claim_words,
 		discharge_collapsed,
 	},
+	deployment::PinnedConstraintSystem,
 	protocols::shift::MonsterEvalLayout,
 };
 
@@ -134,7 +135,7 @@ fn record_level_1(leaf: &Proved) -> Recorded {
 		let _ = channel.finish().unwrap();
 	}
 	{
-		let mut discharge = recorder.discharge_channel();
+		let mut discharge = recorder.discharge_channel(claim_wires.len());
 		record_batched_discharge(
 			&mut discharge,
 			leaf.verifier.constraint_system(),
@@ -262,10 +263,12 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 			.to_basis_claim(&chain_child, &[1], 2);
 		[fresh, inherited]
 	};
-	let bound_of = |children: &[ChildClaims]| -> Vec<B128> {
+	// One run per claim, in the order `lower` produces them — the grouped discharge couples the
+	// two lengths, so an omitted claim is a length mismatch rather than a silent free value.
+	let bound_of = |children: &[ChildClaims]| -> Vec<Vec<B128>> {
 		children
 			.iter()
-			.flat_map(|child| child.fresh.iter().chain(&child.inherited).copied())
+			.flat_map(|child| [child.fresh.clone(), child.inherited.clone()])
 			.collect()
 	};
 
@@ -291,8 +294,8 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		let claim_words_wires = &statement[statement.len() - collapsed_child_words..];
 		let inherited_elems = inner.pack_words(claim_words_wires);
 
-		bound_wires.extend(fresh_elems.iter().cloned());
-		bound_wires.extend(inherited_elems.iter().cloned());
+		bound_wires.push(fresh_elems.clone());
+		bound_wires.push(inherited_elems.clone());
 		let fresh_lowered = DelegatedClaim::parse(&layout_1, &fresh_elems)
 			.expect("a collected claim fits its own system's layout")
 			.to_basis_claim(0, 2, &cs_1, InoutSegment::Public);
@@ -303,7 +306,10 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		lowered_wires.push(inherited_lowered);
 	}
 	{
-		let mut discharge = recorder.discharge_channel();
+		// Half the lowered claims are this level's own (fresh); the other half are inherited from
+		// the children and belong to no run of this recorder.
+		let own = lowered_wires.len() / 2;
+		let mut discharge = recorder.discharge_channel(own);
 		record_batched_basis_discharge(&mut discharge, &groups, &bound_wires, &lowered_wires)
 			.expect("recording a grouped discharge cannot fail on wires");
 	}
@@ -350,7 +356,8 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		let bound = bound_of(&child_claims);
 		let lowered = child_claims.iter().flat_map(&lower).collect::<Vec<_>>();
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
-		prover_transcript.observe().write_scalar_slice(&bound);
+		let bound_flat = bound.iter().flatten().copied().collect::<Vec<_>>();
+		prover_transcript.observe().write_scalar_slice(&bound_flat);
 		prove_batched_basis_discharge(
 			&[
 				(&cs_1, InoutSegment::Public, &key_collection_1),
@@ -431,12 +438,15 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		.chunks_exact(2)
 		.map(|pair| B128::new(u128::from(pair[0].0) | (u128::from(pair[1].0) << 64)))
 		.collect::<Vec<_>>();
-	discharge_collapsed(&groups, &collapsed_elems)
+	discharge_collapsed(&pin(&groups), &collapsed_elems)
 		.expect("the chain's collapsed claim must discharge");
 	let mut tampered = collapsed_elems;
 	let last = tampered.len() - 1;
 	tampered[last] += B128::ONE;
-	assert!(matches!(discharge_collapsed(&groups, &tampered), Err(BatchError::CollapsedMismatch)));
+	assert!(matches!(
+		discharge_collapsed(&pin(&groups), &tampered),
+		Err(BatchError::CollapsedMismatch)
+	));
 
 	// --- corrupting a FRESH claim: the circuit itself refuses ---
 	let claim_value_wires: Vec<_> = recorded_2
@@ -501,9 +511,12 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		let claims = [honest_fresh, tampered];
 		// Absorbed symmetrically on both sides; adaptivity is not the property under test here,
 		// the value gate is.
-		let bound: Vec<B128> = Vec::new();
+		// Deliberately empty runs: adaptivity is not the property under test here, the value gate
+		// is. One entry per claim so the length coupling is satisfied.
+		let bound: Vec<Vec<B128>> = vec![Vec::new(); 2];
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
-		prover_transcript.observe().write_scalar_slice(&bound);
+		let bound_flat = bound.iter().flatten().copied().collect::<Vec<_>>();
+		prover_transcript.observe().write_scalar_slice(&bound_flat);
 		prove_batched_basis_discharge(
 			&[
 				(&cs_1, InoutSegment::Public, &key_collection_1),
@@ -515,7 +528,7 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		);
 		let proof = prover_transcript.finalize();
 		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
-		transcript.observe().write_scalar_slice(&bound);
+		transcript.observe().write_scalar_slice(&bound_flat);
 		assert!(
 			matches!(
 				binius_verifier::delegated_batch::verify_batched_basis_discharge(
@@ -548,4 +561,14 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 			.populate_wire_witness(&mut filler)
 			.expect_err("a tampered inherited claim must leave the circuit unsatisfiable");
 	}
+}
+
+/// The deployment-facing dischargers take pinned systems; these were built in this process.
+fn pin<'a>(
+	groups: &[(&'a ConstraintSystem, InoutSegment)],
+) -> Vec<(PinnedConstraintSystem<'a>, InoutSegment)> {
+	groups
+		.iter()
+		.map(|&(cs, inout)| (PinnedConstraintSystem::in_process(cs), inout))
+		.collect()
 }

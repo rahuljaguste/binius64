@@ -141,17 +141,34 @@ where
 ///
 /// The grouped form of [`record_batched_discharge`], for a level whose claims span several
 /// systems — fresh monster claims about the system it verifies alongside inherited collapsed
-/// claims about the systems below. The claims arrive already lowered into the batch's vocabulary;
-/// `bound` is every claim's raw elements in the caller's canonical order, absorbed here — wires,
-/// allocating nothing — before the batching challenge is drawn. Replay and the native prover must
-/// absorb the same run.
+/// claims about the systems below. The claims arrive already lowered into the batch's vocabulary,
+/// which is lossy — a [`BasisClaim`] holds weights, not the raw elements the challenge must bind —
+/// so the caller supplies those separately.
+///
+/// **One run per claim, in the same order.** `bound[i]` is claim `i`'s raw elements, absorbed here
+/// — wires, allocating nothing — before the batching challenge is drawn. Replay and the native
+/// prover must absorb the same flattening.
+///
+/// This used to take one flat slice, which let a caller omit a claim's elements silently. That is
+/// not a small mistake: `alpha` is then independent of the omitted claim, and since claim values
+/// are free witness wires under [`Collect`], a prover can pick the omitted value AFTER seeing
+/// `alpha` as a balancing term — which frees *every* claim value in the batch, not just that one.
+/// One claim per entry makes the omission a length mismatch instead.
+///
+/// [`Collect`]: crate::PublicValuePolicy::Collect
 pub fn record_batched_basis_discharge(
 	channel: &mut Binius64BuilderChannel,
 	groups: &[(&ConstraintSystem, InoutSegment)],
-	bound: &[crate::SymbolicElem],
+	bound: &[Vec<crate::SymbolicElem>],
 	claims: &[BasisClaim<crate::SymbolicElem>],
 ) -> Result<(), BatchError> {
-	let claims_bound = channel.absorb_claim_elems(bound);
+	if bound.len() != claims.len() {
+		return Err(BatchError::MalformedClaim {
+			index: bound.len().min(claims.len()),
+		});
+	}
+	let flat = bound.iter().flatten().cloned().collect::<Vec<_>>();
+	let claims_bound = channel.absorb_claim_elems(&flat);
 	let collapsed = verify_batched_basis_discharge(groups, claims, channel, claims_bound)?;
 	channel.publish_claim(&collapsed.inputs, &collapsed.claimed);
 	Ok(())
@@ -159,13 +176,15 @@ pub fn record_batched_basis_discharge(
 
 /// Replays a batched discharge across groups over the transcript its native prover produced.
 ///
-/// The grouped form of [`replay_batched_discharge`]: `bound` is the same canonical run of claim
-/// elements — concrete values now — and the transcript must hold a proof from
-/// `binius_prover::delegated_batch::prove_batched_basis_discharge` over the same lowered claims.
+/// The grouped form of [`replay_batched_discharge`]: `bound` is the same one-run-per-claim
+/// structure the recording absorbed — concrete values now — and the transcript must hold a proof
+/// from `binius_prover::delegated_batch::prove_batched_basis_discharge` over the same lowered
+/// claims. The shapes must match the recording's or the two absorb different runs and the
+/// challengers diverge.
 pub fn replay_batched_basis_discharge<'a, 'c, T, Challenger_, M>(
 	mut channel: WitnessFillerChannel<'a, 'c, T, Challenger_, M>,
 	groups: &[(&ConstraintSystem, InoutSegment)],
-	bound: &[B128],
+	bound: &[Vec<B128>],
 	claims: &[BasisClaim<B128>],
 ) -> Result<WitnessFillerChannel<'a, 'c, T, Challenger_, M>, BatchError>
 where
@@ -173,7 +192,13 @@ where
 	Challenger_: Challenger,
 	M: MerkleGadget,
 {
-	let claims_bound = channel.absorb_claim_elems(bound);
+	if bound.len() != claims.len() {
+		return Err(BatchError::MalformedClaim {
+			index: bound.len().min(claims.len()),
+		});
+	}
+	let flat = bound.iter().flatten().copied().collect::<Vec<_>>();
+	let claims_bound = channel.absorb_claim_elems(&flat);
 	let collapsed = verify_batched_basis_discharge(groups, claims, &mut channel, claims_bound)?;
 	channel.fill_published_claim(&collapsed.inputs, collapsed.claimed);
 	Ok(channel)

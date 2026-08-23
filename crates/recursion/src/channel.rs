@@ -245,11 +245,27 @@ impl AggregationRecorder {
 	/// level's own collapsed claim, whatever policy the runs used. Like [`Self::channel`] it gets
 	/// a fresh Fiat-Shamir state — the batched discharge is its own protocol with its own
 	/// transcript — and requires the previous channel dropped.
-	pub fn discharge_channel(&self) -> Binius64BuilderChannel {
+	/// `own_claims` is how many of the batch's claims came from THIS recorder's runs — all of them
+	/// for a single-system discharge, the *fresh* ones for a grouped level that also carries
+	/// inherited claims. It must equal the number of runs recorded, and this is where that is
+	/// checked, because it is the only place both numbers exist.
+	///
+	/// Under [`Collect`](PublicValuePolicy::Collect) a run whose claim reaches no batch is
+	/// unconstrained, and that run's verification is then vacuous while the circuit still proves
+	/// and verifies. The policy's own doc says so; nothing enforced it, and a driver that collected
+	/// claims for two of three runs compiled, replayed and proved cleanly.
+	pub fn discharge_channel(&self, own_claims: usize) -> Binius64BuilderChannel {
 		assert_eq!(
 			Rc::strong_count(&self.shared),
 			1,
 			"the previous run's channel must be dropped before the discharge is recorded"
+		);
+		assert_eq!(
+			own_claims,
+			self.next_run.get(),
+			"every recorded run's claim must reach the batch, or that run's verification is \
+			 vacuous: {own_claims} claims against {} runs",
+			self.next_run.get(),
 		);
 		Binius64BuilderChannel::joining(
 			Rc::clone(&self.shared),

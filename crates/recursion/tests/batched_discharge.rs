@@ -13,7 +13,7 @@
 use std::time::Instant;
 
 use binius_core::{
-	constraint_system::{InoutSegment, ValueVec},
+	constraint_system::{ConstraintSystem, InoutSegment, ValueVec},
 	word::Word,
 };
 use binius_field::{Field, Random, arch::OptimalPackedB128};
@@ -493,7 +493,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	}
 	assert_eq!(claim_wires.len(), proofs.len(), "one claim per child");
 	{
-		let mut discharge = recorder.discharge_channel();
+		let mut discharge = recorder.discharge_channel(claim_wires.len());
 		record_batched_discharge(&mut discharge, &inner_cs, InoutSegment::Public, &claim_wires)
 			.expect("recording a batched discharge cannot fail on wires");
 	}
@@ -622,7 +622,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 			.collect()
 	};
 	let collapsed_elems = to_elems(&public[n_statements..]);
-	discharge_collapsed(&[(&inner_cs, InoutSegment::Public)], &collapsed_elems)
+	discharge_collapsed(&pin(&[(&inner_cs, InoutSegment::Public)]), &collapsed_elems)
 		.expect("an honest collapsed claim must discharge");
 
 	// A corrupted collapsed value, as the level above receives it. This tampers the published
@@ -637,14 +637,14 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	let last = tampered.len() - 1;
 	tampered[last] += B128::ONE;
 	assert!(matches!(
-		discharge_collapsed(&[(&inner_cs, InoutSegment::Public)], &tampered),
+		discharge_collapsed(&pin(&[(&inner_cs, InoutSegment::Public)]), &tampered),
 		Err(CollapsedError::CollapsedMismatch)
 	));
 	// A corrupted input in the collapsed claim's point likewise.
 	let mut tampered = collapsed_elems;
 	tampered[0] += B128::ONE;
 	assert!(
-		discharge_collapsed(&[(&inner_cs, InoutSegment::Public)], &tampered).is_err(),
+		discharge_collapsed(&pin(&[(&inner_cs, InoutSegment::Public)]), &tampered).is_err(),
 		"a moved collapsed point must be rejected"
 	);
 
@@ -680,7 +680,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 	// because it only ever looks at the last run.
 	let tail = to_elems(&forged_first[forged_first.len() - claim_words..]);
 	assert!(
-		discharge_collapsed(&groups, &tail).is_ok(),
+		discharge_collapsed(&pin(&groups), &tail).is_ok(),
 		"the tail slice is honest, which is exactly why reading only it is not a check"
 	);
 
@@ -967,4 +967,14 @@ fn corrupting_any_section_of_a_claims_point_is_rejected() {
 			"moving a claim in section {name} (point index {offset}) must be rejected"
 		);
 	}
+}
+
+/// The deployment-facing dischargers take pinned systems; these were built in this process.
+fn pin<'a>(
+	groups: &[(&'a ConstraintSystem, InoutSegment)],
+) -> Vec<(PinnedConstraintSystem<'a>, InoutSegment)> {
+	groups
+		.iter()
+		.map(|&(cs, inout)| (PinnedConstraintSystem::in_process(cs), inout))
+		.collect()
 }

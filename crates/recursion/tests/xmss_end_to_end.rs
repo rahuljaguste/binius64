@@ -148,7 +148,7 @@ fn a_real_xmss_transaction_aggregates_and_verifies() {
 		let _ = wrapped.finish().unwrap();
 	}
 	{
-		let mut discharge = recorder.discharge_channel();
+		let mut discharge = recorder.discharge_channel(claim_wires.len());
 		record_batched_discharge(&mut discharge, &inner_cs, InoutSegment::Public, &claim_wires)
 			.unwrap();
 	}

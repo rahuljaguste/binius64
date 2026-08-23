@@ -75,7 +75,7 @@ fn record(zk: &ZKVerifier<Blake3HashSuite>, inner: &ConstraintSystem, policy: Po
 		let _ = wrapped.finish().unwrap();
 	}
 	if policy == Policy::Collect {
-		let mut discharge = recorder.discharge_channel();
+		let mut discharge = recorder.discharge_channel(claim_wires.len());
 		record_batched_discharge(&mut discharge, inner, InoutSegment::Public, &claim_wires)
 			.unwrap();
 	}

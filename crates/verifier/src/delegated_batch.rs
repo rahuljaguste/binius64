@@ -870,9 +870,14 @@ pub fn collapsed_claim_words(groups: &[(&ConstraintSystem, InoutSegment)]) -> us
 ///
 /// `elems` is the flat `[inputs.. | value]` run, as the claim is published.
 pub fn discharge_collapsed(
-	groups: &[(&ConstraintSystem, InoutSegment)],
+	pinned: &[(PinnedConstraintSystem<'_>, InoutSegment)],
 	elems: &[B128],
 ) -> Result<(), Error> {
+	let groups = pinned
+		.iter()
+		.map(|(system, inout)| (system.get(), *inout))
+		.collect::<Vec<_>>();
+	let groups = groups.as_slice();
 	if elems.len() != collapsed_input_len(groups) + 1 {
 		return Err(Error::MalformedCollapsedClaim);
 	}
@@ -931,7 +936,7 @@ pub fn discharge_collapsed_all(
 
 	let mut checked = 0;
 	for run in public.chunks_exact(stride) {
-		discharge_collapsed(groups, &words_to_elems(&run[stride - claim..]))?;
+		discharge_collapsed(pinned, &words_to_elems(&run[stride - claim..]))?;
 		checked += 1;
 	}
 	Ok(checked)

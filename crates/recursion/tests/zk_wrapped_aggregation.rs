@@ -27,7 +27,7 @@
 //! and the pin that its claims had no discharge vocabulary — retired with the seam.
 
 use binius_core::{
-	constraint_system::{InoutSegment, ValueVec},
+	constraint_system::{ConstraintSystem, InoutSegment, ValueVec},
 	word::Word,
 };
 use binius_field::{BinaryField128bGhash as B128, Field};
@@ -52,6 +52,7 @@ use binius_verifier::{
 	config::StdChallenger,
 	delegated_batch::ClaimsBound,
 	delegated_batch::{DelegatedClaim, collapsed_claim_words, discharge_collapsed},
+	deployment::PinnedConstraintSystem,
 	protocols::shift::{MonsterEvalLayout, WiringEvalClaim, evaluate_monster},
 	zk_config::ZKVerifier,
 };
@@ -563,7 +564,7 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 	}
 	assert_eq!(claim_wires.len(), 2, "one inner-monster claim per leaf");
 	{
-		let mut discharge = recorder.discharge_channel();
+		let mut discharge = recorder.discharge_channel(claim_wires.len());
 		record_batched_discharge(&mut discharge, inner_cs, InoutSegment::Public, &claim_wires)
 			.unwrap();
 	}
@@ -688,13 +689,13 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 		.chunks_exact(2)
 		.map(|pair| B128::new(u128::from(pair[0].0) | (u128::from(pair[1].0) << 64)))
 		.collect();
-	discharge_collapsed(&groups, &collapsed_elems)
+	discharge_collapsed(&pin(&groups), &collapsed_elems)
 		.expect("an honest collapsed claim must discharge");
 	let mut tampered = collapsed_elems;
 	let last = tampered.len() - 1;
 	tampered[last] += B128::ONE;
 	assert!(
-		discharge_collapsed(&groups, &tampered).is_err(),
+		discharge_collapsed(&pin(&groups), &tampered).is_err(),
 		"a corrupted collapsed value must be rejected natively"
 	);
 
@@ -882,4 +883,14 @@ fn inner_monster_slope_census() {
 		 cost near {} inner constraints",
 		(fixed as f64 / constrain_slope) as usize
 	);
+}
+
+/// The deployment-facing dischargers take pinned systems; these were built in this process.
+fn pin<'a>(
+	groups: &[(&'a ConstraintSystem, InoutSegment)],
+) -> Vec<(PinnedConstraintSystem<'a>, InoutSegment)> {
+	groups
+		.iter()
+		.map(|&(cs, inout)| (PinnedConstraintSystem::in_process(cs), inout))
+		.collect()
 }
