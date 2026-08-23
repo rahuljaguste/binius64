@@ -5,7 +5,8 @@
 //! The counterpart of `binius_verifier::delegated_batch`; see that module for the protocol and
 //! the decomposition it runs over. This side's work is the sumcheck prover: for each (group, live
 //! operation) pair, one degree-2 sumcheck over the axes
-//! `(operand slot | constraint | word+segment | amount | variant)`, whose two factors are the
+//! `(operand slot | constraint | word+segment | inner amount | inner variant | outer amount |
+//! outer variant)`, whose two factors are the
 //! operation's claim-independent term basis and the claims' combined weight tensor. Claims arrive
 //! in the batch's own vocabulary ([`BasisClaim`]), so fresh monster claims and inherited
 //! collapsed claims ride the same machinery once their lowerings said which groups they speak
@@ -15,7 +16,8 @@
 //! variables. Instead the prover works in three phases, in the rounds' own binding order, each
 //! phase holding only the marginal the current rounds need:
 //!
-//! 1. **Variant and amount** (9 rounds). Per claim, the other axes contract to a 512-entry table:
+//! 1. **Both slots' variant and amount** (`2 * LOG_SHIFT_COUNT` rounds). Per claim, the other axes
+//!    contract to a joint `SHIFT_COUNT^2`-entry table over the two slots:
 //!    each shift key contributes its constraint-and-operand accumulation
 //!    ([`Key::accumulate`](crate::protocols::shift::KeySegment)) times its word's
 //!    equality-indicator weight, into its `(variant, amount)` cell. The weight side is the
@@ -386,7 +388,9 @@ const fn segments_with_bases<'c>(
 }
 
 /// The batched-discharge sumcheck prover for one (group, operation) pair, over
-/// `(operand slot | constraint | word+segment | amount | variant)`, highest axis bound first.
+/// `(operand slot | constraint | word+segment | inner amount | inner variant | outer amount |
+/// outer variant)`, highest axis bound first — so the outer variant goes first, the operand slot
+/// last.
 struct OpBatchProver<'a, F: BinaryField> {
 	operation: Operation,
 	slot: OperationSlot,

@@ -446,7 +446,7 @@ impl<'a, F: Field> From<&'a PreparedOperatorClaims<F>> for MonsterWeights<'a, F>
 ///
 /// ```text
 /// sum_w eq((r_y, r_segment); w) * combined[w]
-///     = evaluate_monster(cs, inout, [λs | r_x's | r_s | r_v | r_y | r_segment])
+///     = evaluate_monster(cs, inout, [λs | r_x's | r_s | r_v | r_s_outer | r_v_outer | r_y | r_segment])
 /// ```
 ///
 /// where `combined` is [`Self::into_combined`]'s layout and `evaluate_monster` is

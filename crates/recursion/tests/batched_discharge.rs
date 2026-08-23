@@ -909,3 +909,62 @@ fn the_claims_reach_the_batching_challenge() {
 	// And the same claims must give the same challenge, or the inequality above says nothing.
 	assert_eq!(alpha_over(&honest), alpha_over(&honest));
 }
+
+/// Corrupting ANY section of a claim's point is rejected — named section by section.
+///
+/// The sweep above flips index 0, which is a lambda, so it says nothing about the sections further
+/// in. That matters most for the two the outer shift axis added: if `s_outer` or `v_outer` were
+/// read at a fixed point rather than as axes — which is exactly what the argument used to do — a
+/// claim could be moved there for free and every existing test would still pass.
+///
+/// Each corruption gets a proof generated FOR the corrupted set, so this is past the Fiat-Shamir
+/// divergence: the prover is not fighting a transcript mismatch, it is being asked to prove a
+/// statement the basis does not support.
+#[test]
+fn corrupting_any_section_of_a_claims_point_is_rejected() {
+	let fixture = fixture();
+	let inner_cs = fixture.inner.verifier.constraint_system();
+	let layout = MonsterEvalLayout::for_constraint_system(inner_cs, InoutSegment::Public);
+
+	// The flat layout `DelegatedClaim::parse` reads, section by section, as offsets.
+	let mut sections: Vec<(&str, usize, usize)> = Vec::new();
+	let mut off = 0usize;
+	let mut push = |name, len, off: &mut usize| {
+		sections.push((name, *off, len));
+		*off += len;
+	};
+	push("lambdas", 4, &mut off);
+	push("r_x'[zero]", layout.zero_r_x_prime_len, &mut off);
+	push("r_x'[bitand]", layout.bitand_r_x_prime_len, &mut off);
+	push("r_x'[intmul]", layout.intmul_r_x_prime_len, &mut off);
+	push("r_x'[binmul]", layout.binmul_r_x_prime_len, &mut off);
+	push("r_s", layout.r_s_len, &mut off);
+	push("r_v", layout.r_v_len, &mut off);
+	push("r_s_outer", layout.r_s_len, &mut off);
+	push("r_v_outer", layout.r_v_len, &mut off);
+	push("r_y", layout.r_y_len, &mut off);
+	push("r_segment", 1, &mut off);
+	assert_eq!(off, layout.point_len(), "the sections must tile the point exactly");
+
+	// The two the widening added must be present, or this sweep is the old one with more names.
+	for name in ["r_s_outer", "r_v_outer"] {
+		let (_, _, len) = sections
+			.iter()
+			.find(|(n, ..)| *n == name)
+			.expect("section present");
+		assert!(*len > 0, "{name} must be a real section, or the outer axis goes untested");
+	}
+
+	for (name, offset, len) in sections {
+		if len == 0 {
+			continue; // an operation with no constraints contributes no section
+		}
+		let mut corrupt = fixture.claim_elems.clone();
+		corrupt[0][offset] += B128::ONE;
+		let dishonest = prove_batch(&fixture, &corrupt);
+		assert!(
+			verify_batch(&fixture, &corrupt, dishonest).is_err(),
+			"moving a claim in section {name} (point index {offset}) must be rejected"
+		);
+	}
+}

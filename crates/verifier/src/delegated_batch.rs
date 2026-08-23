@@ -190,8 +190,7 @@ pub struct DelegatedClaim<F> {
 	pub r_s: Vec<F>,
 	/// The inner shift slot's variant challenges.
 	pub r_v: Vec<F>,
-	/// The outer shift slot's amount challenges. A dischargeable system reads the outer slot only
-	/// at the identity, so these enter the weight as a scalar, not an axis.
+	/// The outer shift slot's amount challenges — an axis of the batch's sumcheck, like `r_s`.
 	pub r_s_outer: Vec<F>,
 	/// The outer shift slot's variant challenges.
 	pub r_v_outer: Vec<F>,
@@ -568,7 +567,9 @@ pub fn validate_basis_claims<E>(
 					&& weight.x.len() == slot.r_x_prime_len
 					&& weight.w.len() == layout.r_y_len + 1
 					&& weight.s.len() == layout.r_s_len
-					&& weight.v.len() == layout.r_v_len;
+					&& weight.v.len() == layout.r_v_len
+					&& weight.s_outer.len() == layout.r_s_len
+					&& weight.v_outer.len() == layout.r_v_len;
 				if !sections_match {
 					return Err(Error::MalformedClaim { index });
 				}
