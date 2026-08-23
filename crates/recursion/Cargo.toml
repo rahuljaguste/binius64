@@ -23,6 +23,7 @@ binius-verifier = { path = "../verifier" }
 digest.workspace = true
 
 [dev-dependencies]
+binius-circuits = { path = "../circuits" }
 binius-compute = { path = "../compute" }
 binius-iop-prover = { path = "../iop-prover" }
 binius-ip-prover = { path = "../ip-prover" }
