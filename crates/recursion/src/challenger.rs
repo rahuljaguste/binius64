@@ -118,6 +118,19 @@ const DIGEST_WORDS: usize = DIGEST_BYTES / 4;
 ///
 /// The native challenger seeds itself with this digest twice over: it is both the hasher's first
 /// 32 bytes of input and the first 32 bytes the sampler hands out.
+///
+/// # Adopting a domain tag is a TWO-SIDED change
+///
+/// This matches `HasherChallenger::default()`, which is `with_domain(&[])`. There is deliberately
+/// no in-circuit `with_domain`: the seed is a build-time constant, so a tagged circuit would need
+/// the tagged digest compiled in.
+///
+/// **A proof produced under a native domain tag cannot be recursed over by a circuit built with
+/// this seed.** The two challengers derive different challenges and the honest replay leaves the
+/// circuit unsatisfiable — loud, not silent, so it is a composition constraint rather than a
+/// soundness hole. But it means domain-separating leaf proofs and recursing over them is not two
+/// independent decisions: whatever tag the native side adopts, the matching constant has to land
+/// here in the same change.
 const SEED: [u32; DIGEST_WORDS] = [
 	0xe3b0c442, 0x98fc1c14, 0x9afbf4c8, 0x996fb924, 0x27ae41e4, 0x649b934c, 0xa495991b, 0x7852b855,
 ];
@@ -207,6 +220,19 @@ impl Sha256Challenger {
 	///   it — as with the underlying compression gadget.
 	/// - Byte extraction on the builder produces wires that satisfy it.
 	pub fn observe_bytes(&mut self, bytes: &[Wire]) {
+		// The precondition is security-critical and unenforceable in gates without paying for a
+		// range check per byte, so it is the caller's — but it has no production caller today
+		// (every absorb goes through `observe_words`, which has no precondition), and a future one
+		// routing prover-controlled wires here without a range check would be a soundness hole:
+		// `absorb_byte` shifts by up to 24, so dirt in bits [8, 32) lands on neighbouring byte
+		// positions of the same schedule word and a prover could grind challenges by flipping it.
+		//
+		// A debug assertion cannot see wire *values*, so this only pins the shape. The real guard
+		// is that `observe_words` exists and is what callers use.
+		debug_assert!(
+			bytes.len() <= BLOCK_BYTES * 64,
+			"an absurdly long byte absorb is more likely a units mistake than an intent"
+		);
 		self.switch_to_observe();
 		for &byte in bytes {
 			self.absorb_byte(byte);
@@ -479,6 +505,13 @@ impl Sha256Challenger {
 	/// A two-lane core leaves its partner's state in the high half of each wire.
 	/// No compression step lets a carry or a rotate cross bit 32.
 	/// So the low half of the result depends on the low halves of the inputs alone.
+	/// # Chip registration reroutes this
+	///
+	/// The compression lowers to inline gates only while no `Sha256Compress2x` chip is registered
+	/// on the same builder — registration reaches every subcircuit, so a future production gadget
+	/// registering it would silently switch the challenger's compressions to the chip-call
+	/// mechanism, which is a different soundness dependency from the one reviewed here. Nothing on
+	/// this branch registers it outside tests.
 	fn compress_single(&mut self, block: [Wire; BLOCK_WORDS]) {
 		let name = format!("compress[{}]", self.n_cores);
 		self.state = sha256_compress(&self.builder.subcircuit(name), self.state, block);

@@ -132,6 +132,20 @@ where
 		n_test_queries: usize,
 	) -> Self {
 		assert!(!oracles.is_empty(), "precondition: oracles must be non-empty");
+		// Query indices are sampled with `sample_bits`, which consumes four stream bytes and so
+		// yields at most 32 bits — on the native side and in circuit alike, by construction. A
+		// codeword wider than 2^32 would therefore have every query confined to its low 2^32
+		// positions, the rest never audited, and NOTHING would object: the two sides agree on the
+		// truncated index, so no test and no verifier notices. Refuse the parameters instead.
+		//
+		// `index_fits_tree_depth` guards the sibling case in the recursion channel; this is the
+		// same fit one level up, and it had no guard.
+		assert!(
+			rs_code.log_len() <= u32::BITS as usize,
+			"query indices are sampled at 32 bits, so a codeword of 2^{} would leave most of it \
+			 unaudited",
+			rs_code.log_len(),
+		);
 
 		let fold_arities_sum = fold_arities.iter().sum();
 		let log_terminal_dim = rs_code

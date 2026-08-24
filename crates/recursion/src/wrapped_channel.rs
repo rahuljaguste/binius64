@@ -68,8 +68,9 @@
 //!
 //! `sample_bits`, `subset_sum` and `select` have no caller above the oracle layer (the FRI query
 //! phase samples and selects on the Merkle channel below, where [`Binius64BuilderChannel`]
-//! records real multiplexers). `sample_bits` here panics rather than guessing at a
-//! representation for a sampled wire-word. Elem-level inversions on this path invert protocol
+//! records real multiplexers). `sample_bits` here delegates to that inner channel, so a sampled
+//! wire-word is derived in circuit like any other challenge; `subset_sum` and `select` panic
+//! rather than guess at a representation. Elem-level inversions on this path invert protocol
 //! constants only, so no public hint remains reachable; if that changes,
 //! [`SymbolicInstanceGenerator`]'s hint allocates a `spartan_hint` input wire the native replay
 //! will not fill, and the replay's very next fill fails its kind assertion: loud, not silent.
