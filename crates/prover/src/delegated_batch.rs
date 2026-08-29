@@ -195,7 +195,7 @@ pub fn prove_batched_discharge<F, Channel>(
 		&lowered,
 		channel,
 		bound,
-	)
+	);
 }
 
 /// Proves one batched discharge across constraint-system groups.

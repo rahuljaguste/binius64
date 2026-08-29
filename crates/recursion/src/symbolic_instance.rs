@@ -484,7 +484,7 @@ mod tests {
 			let ig_private_in = ig.placeholder_precommit(ConstraintWire::precommit(0));
 			let mut concrete_steps = Vec::new();
 			let concrete = scenario(&mut ig, ig_public_in, ig_private_in, k, |g| {
-				concrete_steps.push(g.n_derived())
+				concrete_steps.push(g.n_derived());
 			});
 
 			// Symbolic: the same sequence, recording gates.
@@ -497,7 +497,7 @@ mod tests {
 			let sg_private_in = sg.placeholder_precommit(ConstraintWire::precommit(0));
 			let mut symbolic_steps = Vec::new();
 			let symbolic = scenario(&mut sg, sg_public_in, sg_private_in, k, |g| {
-				symbolic_steps.push(g.n_derived())
+				symbolic_steps.push(g.n_derived());
 			});
 
 			// The allocation trace, operation by operation. This is what catches a slot landing in

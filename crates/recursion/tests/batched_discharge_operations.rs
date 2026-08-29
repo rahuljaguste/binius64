@@ -254,7 +254,7 @@ fn the_batch_settles_claims_over_every_operation() {
 	}
 
 	// And the operand-batch run itself, which is what re-weights every operation at once.
-	let mut corrupted = claims.clone();
+	let mut corrupted = claims;
 	corrupted[0][binius_verifier::protocols::shift::LOG_OPERATION_COUNT] += B128::ONE;
 	round_trip(&cs, &corrupted)
 		.expect_err("moving the operand-batch point must move the value it weights");

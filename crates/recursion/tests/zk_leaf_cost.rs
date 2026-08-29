@@ -372,7 +372,7 @@ fn merkle_model(c: &Counts) -> String {
 // ---------------------------------------------------------------------------------------------
 
 fn measure(name: &str, cs: ConstraintSystem) {
-	measure_at_rate(name, cs, LOG_INV_RATE)
+	measure_at_rate(name, cs, LOG_INV_RATE);
 }
 
 fn measure_at_rate(name: &str, cs: ConstraintSystem, log_inv_rate: usize) {
