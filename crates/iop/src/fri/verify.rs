@@ -290,3 +290,75 @@ where
 		Ok(final_value)
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use binius_field::Ghash128b as B128;
+	use binius_math::reed_solomon::ReedSolomonCode;
+
+	use super::*;
+	use crate::fri::common::CodewordSpec;
+
+	/// Parameters over a `2^(log_dim + log_inv_rate)` codeword: one oracle, no folds.
+	///
+	/// Nothing here allocates at the codeword's size — a `ReedSolomonCode` is two integers and a
+	/// marker, and the verifier is built from the shape alone — so an absurd width costs nothing
+	/// to ask for, which is what makes the guard below testable at all.
+	fn params(log_dim: usize, log_inv_rate: usize, n_test_queries: usize) -> FRIParams<B128> {
+		FRIParams::new_batch(
+			ReedSolomonCode::new(log_dim, log_inv_rate),
+			vec![CodewordSpec {
+				log_lift: 0,
+				log_early_batch_size: 0,
+				log_later_batch_size: 0,
+			}],
+			vec![],
+			n_test_queries,
+		)
+	}
+
+	/// Builds a query verifier over `params`, satisfying every earlier precondition so the
+	/// assertion under test is the one that fires.
+	fn build(params: &FRIParams<B128>) {
+		let challenges = vec![B128::default(); params.n_fold_rounds()];
+		let round_commitments = vec![(); params.n_oracles()];
+		FRIQueryVerifier::<B128, B128, ()>::new_batch(
+			params,
+			&[()],
+			&round_commitments,
+			&challenges,
+		);
+	}
+
+	/// A codeword wider than the sampled index is refused.
+	///
+	/// This is the one failure in the file that nothing else could catch. `sample_bits` yields at
+	/// most 32 bits, so past `2^32` every query lands in the codeword's low half and the rest is
+	/// never audited — and both sides agree on the truncated index, so no transcript mismatch, no
+	/// verification failure, and no other test objects. The guard is the only thing standing
+	/// between that and a verifier reporting success over an unaudited codeword.
+	#[test]
+	#[should_panic(expected = "would leave most of it unaudited")]
+	fn a_codeword_wider_than_the_sampled_index_is_refused() {
+		build(&params(32, 1, 10));
+	}
+
+	/// The widest codeword the index can address is accepted, so the guard bounds rather than
+	/// forbids. Without this the assertion above would also pass if the guard rejected everything.
+	#[test]
+	fn the_widest_codeword_the_index_can_address_is_accepted() {
+		let params = params(31, 1, 10);
+		assert_eq!(params.rs_code().log_len(), u32::BITS as usize, "the boundary itself");
+		build(&params);
+	}
+
+	/// Zero test queries is a verifier that checks nothing and accepts everything.
+	///
+	/// Guarded here rather than at parameter construction, because WHIR's size estimation walks
+	/// the same parameters with a saturating query budget and never draws a query.
+	#[test]
+	#[should_panic(expected = "must draw at least one test query")]
+	fn a_verification_with_no_test_queries_is_refused() {
+		build(&params(4, 1, 0));
+	}
+}
