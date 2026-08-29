@@ -6,15 +6,15 @@ use std::{array, rc::Rc};
 
 use binius_circuits::{bytes::swap_bytes_32, multiplexer::multi_wire_multiplex};
 use binius_core::word::Word;
-use binius_field::{BinaryField128bGhash as B128, Field, FieldOps};
+use binius_field::{Field, FieldOps, Ghash128b as B128};
 use binius_frontend::{Circuit, CircuitBuilder, Wire};
-
 use binius_iop::{
+	channel::grinding::GrindingVerifierChannel,
 	merkle_channel::{self, MerkleIPVerifierChannel},
 	merkle_tree::{BinaryMerkleTreeScheme, MerkleTreeScheme},
 };
 use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel, select_word, subset_sum_word};
-
+use binius_transcript::{Error as TranscriptError, MAX_GRINDING_BITS};
 use binius_verifier::delegated_batch::ClaimsBound;
 
 use crate::{
@@ -126,6 +126,10 @@ pub struct Binius64BuilderChannel<M: MerkleGadget = Blake3Merkle> {
 	/// per-gate side table, and `PathSpecTree::extend` always pushes a fresh node, so duplicate
 	/// names can never merge or drop constraints.
 	builder: CircuitBuilder,
+	/// Elements bound to public inputs so far, so each binding gets a distinct name.
+	n_public_elems: usize,
+	/// Proofs of work checked so far, so each gets a distinct name.
+	n_grinds: usize,
 }
 
 /// One claim for a batched discharge: the point's elements and the claimed value, as the run's
@@ -332,9 +336,9 @@ impl AggregationRecorder {
 		// appearing to work. Three ways that happens, all closed here: a `statement_len` that is
 		// wrong but still divides (fewer, wider chunks); calling this before every leaf is recorded
 		// (a prefix is bound and the shortfall shows only in the return value); and the degenerate
-		// single-chunk case, which asserts nothing at all. Returning the link count leaves all three
-		// to a caller who remembers to check, and silent vacuity is this code's recurring failure
-		// mode, so check it here instead.
+		// single-chunk case, which asserts nothing at all. Returning the link count leaves all
+		// three to a caller who remembers to check, and silent vacuity is this code's recurring
+		// failure mode, so check it here instead.
 		assert_eq!(
 			leaves.len(),
 			self.next_run.get(),
@@ -464,6 +468,8 @@ impl<M: MerkleGadget> Binius64BuilderChannel<M> {
 			scheme: BinaryMerkleTreeScheme::new(),
 			n_merkle_checks: 0,
 			n_public: 0,
+			n_public_elems: 0,
+			n_grinds: 0,
 		}
 	}
 
@@ -546,6 +552,40 @@ impl<M: MerkleGadget> Binius64BuilderChannel<M> {
 			.collect()
 	}
 
+	/// Binds elements to fresh public inputs, returning the two inout wires each occupies.
+	///
+	/// An element is its low and high half, so each contributes a `(lo, hi)` pair, in that order.
+	/// The returned wires therefore run twice the length of `elems`.
+	///
+	/// Each element keeps the wires that derived it, and gains public wires equal to them.
+	///
+	/// The replay supplies the public half.
+	/// So the equality is also a cross-check between the two runs.
+	/// A desync fails here rather than silently later.
+	///
+	/// This is how a claim leaves the circuit unchecked but pinned.
+	/// Whoever reads the outer proof sees the values the verifier derived.
+	pub fn bind_public_elems(&mut self, elems: &[SymbolicElem]) -> Vec<Wire> {
+		// Numbered across calls, so a failing binding names which element it was.
+		let first = self.n_public_elems;
+		self.n_public_elems += elems.len();
+
+		// One named subcircuit, so a broken binding is traceable to this gadget.
+		let builder = self.shared.builder().subcircuit("bind_public_elem");
+		elems
+			.iter()
+			.enumerate()
+			.flat_map(|(i, elem)| {
+				let (lo, hi) = elem.to_wires(&builder);
+				let public = [builder.add_inout(), builder.add_inout()];
+				builder.assert_eq_v(format!("{}", first + i), [lo, hi], public);
+				public
+			})
+			.collect()
+	}
+
+	/// Consumes the channel and compiles what it recorded.
+
 	/// Publishes a claim into the circuit's public statement: `[point.. | value]`.
 	///
 	/// Each input and the claimed value get fresh inout wires pinned to the run's own elements by
@@ -611,13 +651,26 @@ impl<M: MerkleGadget> Binius64BuilderChannel<M> {
 	}
 
 	/// Allocates the `(lo, hi)` pair one field element occupies, as circuit inputs.
-	fn input_element(&mut self, kind: &'static str) -> Element {
+	fn input_element(&self, kind: &'static str) -> Element {
 		array::from_fn(|_| self.shared.input_wire(kind))
 	}
 
 	/// Allocates the wires one digest occupies, as circuit inputs.
-	fn input_digest(&mut self, kind: &'static str) -> Digest {
+	fn input_digest(&self, kind: &'static str) -> Digest {
 		array::from_fn(|_| self.shared.input_wire(kind))
+	}
+
+	/// Allocates the input wires one query's opening occupies: its leaf, then its branch.
+	///
+	/// The tape carries an opening in this order, so a replay fills the wires in it too.
+	fn input_opening(&self, leaf_size: usize, branch_len: usize) -> (Vec<Element>, Vec<Digest>) {
+		let leaf = (0..leaf_size)
+			.map(|_| self.input_element("opening"))
+			.collect();
+		let branch = (0..branch_len)
+			.map(|_| self.input_digest("merkle_branch"))
+			.collect();
+		(leaf, branch)
 	}
 
 	/// Lifts a wire pair to the element type the protocol sees.
@@ -831,6 +884,38 @@ impl<M: MerkleGadget> WordIPVerifierChannel<B128> for Binius64BuilderChannel<M> 
 	}
 }
 
+impl<M: MerkleGadget> GrindingVerifierChannel for Binius64BuilderChannel<M> {
+	/// Records a proof of work as a nonce wire and one assertion over the draw it decides.
+	///
+	/// The nonce is proof data, so it enters as an input wire the replay fills.
+	/// Absorbing it is what makes the draw below depend on it.
+	///
+	/// ```text
+	///     nonce wire -> challenger -> the bits it decides -> asserted zero
+	/// ```
+	fn verify_grind(&mut self, bits: usize) -> Result<(), TranscriptError> {
+		// Zero difficulty is not a grind, so nothing is read and nothing is checked.
+		if bits == 0 {
+			return Ok(());
+		}
+		assert!(bits <= MAX_GRINDING_BITS); // precondition
+
+		// The nonce goes out as one little-endian `u64` message, which is one absorbed word.
+		let nonce = self.shared.input_wire("grind_nonce");
+		self.challenger.observe_words(&[nonce]);
+
+		// The gadget masks the draw to `bits` with a real gate.
+		// So asserting the masked wire is zero is the whole proof-of-work check.
+		let sampled = self.challenger.sample_bits(bits);
+		let n = self.n_grinds;
+		self.n_grinds += 1;
+		self.shared
+			.builder()
+			.assert_zero(format!("grind[{n}]"), sampled);
+		Ok(())
+	}
+}
+
 impl<M: MerkleGadget> MerkleIPVerifierChannel<B128> for Binius64BuilderChannel<M> {
 	type Commitment = Commitment;
 
@@ -840,18 +925,18 @@ impl<M: MerkleGadget> MerkleIPVerifierChannel<B128> for Binius64BuilderChannel<M
 		depth: usize,
 	) -> Result<Commitment, merkle_channel::Error> {
 		// `Blake3HashSuite` gives leaves and inner nodes no domain separation: a node is plain
-		// `blake3` over its two 32-byte children concatenated, and a leaf is plain `blake3` over its
-		// elements, so a four-element leaf hashes identically to some node. That is NOT hypothetical
-		// here — the plain recursion path commits with four-element leaves, and an assertion added on
-		// the assumption it did not fired across six tests in 0.02s.
+		// `blake3` over its two 32-byte children concatenated, and a leaf is plain `blake3` over
+		// its elements, so a four-element leaf hashes identically to some node. That is NOT
+		// hypothetical here — the plain recursion path commits with four-element leaves, and an
+		// assertion added on the assumption it did not fired across six tests in 0.02s.
 		//
-		// What makes it safe is structural, and worth stating because the obvious guard is the wrong
-		// one: both `leaf_size` and `depth` come from the oracle spec, not from the proof, and
-		// `verify_opening` asserts the branch is exactly `tree_depth - layer_depth` long. A prover
-		// cannot offer a node where a leaf is expected without changing how many levels are climbed,
-		// and that count is fixed and checked. The SHA-256 sibling does not rely on this — it
-		// domain-separates via its compression IV — so the property is BLAKE3-specific and would be
-		// worth revisiting if either dimension ever became prover-influenced.
+		// What makes it safe is structural, and worth stating because the obvious guard is the
+		// wrong one: both `leaf_size` and `depth` come from the oracle spec, not from the proof,
+		// and `verify_opening` asserts the branch is exactly `tree_depth - layer_depth` long. A
+		// prover cannot offer a node where a leaf is expected without changing how many levels
+		// are climbed, and that count is fixed and checked. The SHA-256 sibling does not rely on
+		// this — it domain-separates via its compression IV — so the property is BLAKE3-specific
+		// and would be worth revisiting if either dimension ever became prover-influenced.
 
 		// The native reads a root through `message()`, so it is absorbed. The layer, branch and
 		// leaf digests below are not: those come from `decommitment()`, which reads without
@@ -869,6 +954,11 @@ impl<M: MerkleGadget> MerkleIPVerifierChannel<B128> for Binius64BuilderChannel<M
 	/// The opened values stay circuit inputs, since they are proof data.
 	/// They stop being *free*: each leaf is hashed and climbed to a layer the root fixes.
 	///
+	/// Queries are climbed two at a time, sharing the hash cores their levels compress in.
+	/// The advice is still read one query's leaf and branch at a time, as the tape carries it.
+	///
+	/// Only the low index bits spanning the tree depth are ever read while climbing.
+	/// A caller must therefore supply an index already bounded below the leaf count.
 	/// An opening is verified at the index reduced modulo the leaf count, since the index is a wire
 	/// and the multiplexer addressing the layer reads only `ceil(log2(N))` selector bits.
 	///
@@ -903,16 +993,34 @@ impl<M: MerkleGadget> MerkleIPVerifierChannel<B128> for Binius64BuilderChannel<M
 		M::verify_layer(&builder, commitment.root, &layer);
 
 		// Every query then climbs from its own leaf up to that layer.
+		// Two climbs are independent, so they share hash cores, which halves what a level costs.
 		let mut values = Vec::with_capacity(indices.len() * commitment.leaf_size);
-		for index in indices {
-			let leaf = (0..commitment.leaf_size)
-				.map(|_| self.input_element("opening"))
-				.collect::<Vec<_>>();
-			let branch = (0..tree_depth - layer_depth)
-				.map(|_| self.input_digest("merkle_branch"))
-				.collect::<Vec<_>>();
+		let mut pairs = indices.chunks_exact(2);
+		for pair in &mut pairs {
+			// The tape carries a leaf and a branch per query, whatever shares a core.
+			let openings = [(); 2]
+				.map(|()| self.input_opening(commitment.leaf_size, tree_depth - layer_depth));
 
-			// Hashes the leaf, climbs the branch, then matches the layer entry the index addresses.
+			// Both leaves hashed, both branches climbed, then each index picks its layer entry.
+			let builder = self.merkle_subcircuit("opening");
+			let indices = array::from_fn(|q| pair[q].to_wire(&builder));
+			M::verify_opening_2x(
+				&builder,
+				indices,
+				[&openings[0].0, &openings[1].0],
+				layer_depth,
+				tree_depth,
+				&layer,
+				[&openings[0].1, &openings[1].1],
+			);
+			for (leaf, _) in openings {
+				values.extend(leaf.into_iter().map(|element| self.elem(element)));
+			}
+		}
+		// An odd query count leaves the last climb with no partner to share cores with.
+		if let [index] = pairs.remainder() {
+			let (leaf, branch) = self.input_opening(commitment.leaf_size, tree_depth - layer_depth);
+
 			let builder = self.merkle_subcircuit("opening");
 			let index = index.to_wire(&builder);
 
@@ -954,5 +1062,218 @@ impl<M: MerkleGadget> MerkleIPVerifierChannel<B128> for Binius64BuilderChannel<M
 		M::verify_vector(&builder, commitment.root, &data, commitment.leaf_size);
 
 		Ok(data.into_iter().map(|element| self.elem(element)).collect())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use binius_transcript::{
+		Buf, ProverTranscript,
+		fiat_shamir::{Challenger, HasherChallenger, sample_bits_reader},
+	};
+	use sha2::Sha256;
+
+	use super::*;
+	use crate::merkle::element_words;
+
+	/// Every query index the channel hands out is the native one, and fits the width it asked for.
+	///
+	/// Four sampler bytes are read whatever the width, so a narrow one almost always overflows.
+	/// An unmasked draw would then differ from the native value and fail the pin below.
+	///
+	/// The bound matters on its own.
+	/// The FRI code takes it as given, so a wide index could point a query anywhere satisfiable.
+	#[test]
+	fn a_sampled_index_is_the_native_one_and_fits_its_width() {
+		// Widths where the mask drops bits, one that needs no mask, and one that clamps to 32.
+		let widths = [1usize, 3, 7, 8, 11, 16, 31, 32, 33];
+
+		let mut native = HasherChallenger::<Sha256>::default();
+		let mut channel = Binius64BuilderChannel::<Blake3Merkle>::new();
+
+		let expected = widths
+			.iter()
+			.map(|&bits| sample_bits_reader(native.sampler(), bits))
+			.collect::<Vec<_>>();
+		let sampled = widths
+			.iter()
+			.map(|&bits| WordIPVerifierChannel::<B128>::sample_bits(&mut channel, bits))
+			.collect::<Vec<_>>();
+
+		// The reference values are in range, so pinning to them is what carries the bound.
+		for (&bits, &want) in widths.iter().zip(&expected) {
+			let width = bits.min(u32::BITS as usize);
+			assert!(
+				u64::from(want) < 1u64 << width,
+				"the native index must fit the width it was drawn at"
+			);
+		}
+
+		let pins = {
+			let builder = channel.shared.builder();
+			sampled
+				.iter()
+				.zip(&expected)
+				.enumerate()
+				.map(|(i, (word, &want))| {
+					let claimed = builder.add_inout();
+					builder.assert_eq(format!("index[{i}]"), word.to_wire(builder), claimed);
+					(claimed, want)
+				})
+				.collect::<Vec<_>>()
+		};
+
+		// Every symbolic value must be dropped before the circuit is built.
+		drop(sampled);
+		let recorded = channel.build();
+		assert!(
+			recorded.inputs.is_empty(),
+			"a derived index records nothing for a replay to fill: {:?}",
+			recorded.inputs
+		);
+
+		let mut w = recorded.circuit.new_witness_filler();
+		for (claimed, want) in pins {
+			w[claimed] = Word(u64::from(want));
+		}
+		recorded.circuit.populate_wire_witness(&mut w).unwrap();
+	}
+
+	/// Draws a challenge, two query indices, then a second challenge, on both channels.
+	///
+	/// A bit sample reads from the same buffer a challenge reads from.
+	/// A channel that skipped the gadget for one would hand the next challenge spent bytes.
+	///
+	/// The index itself is still unconstrained, which is why only the challenges are pinned.
+	#[test]
+	fn a_challenge_after_a_bit_sample_matches_the_native_challenger() {
+		let mut native = HasherChallenger::<Sha256>::default();
+		let mut channel = Binius64BuilderChannel::<Blake3Merkle>::new();
+
+		// The widths are arbitrary, but 11 and 5 are not multiples of eight, so the mask is live.
+		// A 128-bit challenge deserializes from sixteen little-endian sampler bytes.
+		let draw = |native: &mut HasherChallenger<Sha256>| {
+			let mut bytes = [0u8; 16];
+			native.sampler().copy_to_slice(&mut bytes);
+			u128::from_le_bytes(bytes)
+		};
+		let first = draw(&mut native);
+		sample_bits_reader(native.sampler(), 11);
+		sample_bits_reader(native.sampler(), 5);
+		let second = draw(&mut native);
+
+		let one = IPVerifierChannel::<B128>::sample(&mut channel);
+		WordIPVerifierChannel::<B128>::sample_bits(&mut channel, 11);
+		WordIPVerifierChannel::<B128>::sample_bits(&mut channel, 5);
+		let two = IPVerifierChannel::<B128>::sample(&mut channel);
+
+		// Each challenge is pinned to a public wire carrying the native value.
+		// A divergence then fails witness population rather than a Rust comparison.
+		let pins = {
+			let builder = channel.shared.builder();
+			[(one, first), (two, second)]
+				.iter()
+				.enumerate()
+				.map(|(i, (elem, want))| {
+					let (lo, hi) = elem.to_wires(builder);
+					let claimed = [builder.add_inout(), builder.add_inout()];
+					builder.assert_eq_v(format!("challenge[{i}]"), [lo, hi], claimed);
+					(claimed, *want)
+				})
+				.collect::<Vec<_>>()
+		};
+
+		// Every symbolic value must be dropped before the circuit is built.
+		let recorded = channel.build();
+		let mut w = recorded.circuit.new_witness_filler();
+		for (claimed, want) in pins {
+			for (wire, word) in claimed.iter().zip(element_words(want)) {
+				w[*wire] = Word(word);
+			}
+		}
+		// The discarded index draws are the only recorded inputs, and nothing reads their values.
+		for input in &recorded.inputs {
+			w[input.wire] = Word::ZERO;
+		}
+		recorded.circuit.populate_wire_witness(&mut w).unwrap();
+	}
+
+	/// A grind moves the Fiat-Shamir state exactly as far as the native one does.
+	///
+	/// The nonce is absorbed, and the requested bits are then sampled.
+	/// A channel that skipped either would hand the next challenge different bytes.
+	/// Pinning that challenge is what catches it.
+	#[test]
+	fn a_challenge_after_a_grind_matches_the_native_challenger() {
+		// Eight bits is a search of about 256 trials, which is instant and still a real one.
+		const BITS: usize = 8;
+
+		// The native round trip: the prover searches, the verifier checks, then both draw.
+		let mut prover = ProverTranscript::new(HasherChallenger::<Sha256>::default());
+		let nonce = prover.grind(BITS);
+		let mut native = prover.into_verifier();
+		native
+			.verify_grind(BITS)
+			.expect("the nonce the search returned meets its own difficulty");
+		let want = IPVerifierChannel::<B128>::sample(&mut native);
+
+		// The same two steps over the builder, where the nonce is a wire rather than a value.
+		let mut channel = Binius64BuilderChannel::<Blake3Merkle>::new();
+		GrindingVerifierChannel::verify_grind(&mut channel, BITS)
+			.expect("recording a grind cannot fail");
+		let challenge = IPVerifierChannel::<B128>::sample(&mut channel);
+
+		// The challenge is pinned to a public wire carrying the native value.
+		// A divergence then fails witness population rather than a Rust comparison.
+		let claimed = {
+			let builder = channel.shared.builder();
+			let (lo, hi) = challenge.to_wires(builder);
+			let claimed = [builder.add_inout(), builder.add_inout()];
+			builder.assert_eq_v("challenge", [lo, hi], claimed);
+			claimed
+		};
+
+		drop(challenge);
+		let recorded = channel.build();
+
+		// The nonce is the one thing a replay supplies here.
+		let inputs = recorded
+			.inputs
+			.iter()
+			.map(|input| input.kind)
+			.collect::<Vec<_>>();
+		assert_eq!(inputs, ["grind_nonce"]);
+
+		let fill = |nonce: u64| {
+			let mut w = recorded.circuit.new_witness_filler();
+			w[recorded.inputs[0].wire] = Word(nonce);
+			for (wire, word) in claimed.iter().zip(element_words(u128::from(want))) {
+				w[*wire] = Word(word);
+			}
+			recorded.circuit.populate_wire_witness(&mut w)
+		};
+
+		fill(nonce).expect("the ground nonce must satisfy the assertion and reach the challenge");
+		// One away from the landing nonce lands on zero once in 2^BITS, so this is the check.
+		fill(nonce + 1)
+			.expect_err("a nonce that met no difficulty must leave the circuit unsatisfied");
+	}
+
+	/// Zero difficulty is not a grind, so it touches neither the tape nor the challenger.
+	#[test]
+	fn a_zero_difficulty_grind_records_nothing() {
+		let mut plain = Binius64BuilderChannel::<Blake3Merkle>::new();
+		let mut ground = Binius64BuilderChannel::<Blake3Merkle>::new();
+		GrindingVerifierChannel::verify_grind(&mut ground, 0).expect("zero difficulty cannot fail");
+
+		// Two channels that have done the same amount of nothing must draw the same challenge.
+		let (plain_lo, plain_hi) =
+			IPVerifierChannel::<B128>::sample(&mut plain).to_wires(plain.shared.builder());
+		let (ground_lo, ground_hi) =
+			IPVerifierChannel::<B128>::sample(&mut ground).to_wires(ground.shared.builder());
+		assert_eq!((plain_lo, plain_hi), (ground_lo, ground_hi));
+
+		// And no wire was allocated for a nonce that was never read.
+		assert!(ground.build().inputs.is_empty());
 	}
 }

@@ -159,8 +159,8 @@ impl<F: Field, W: Copy + Ord> Operand<F, W> {
 	/// its per-wire use index in step — so their coefficients are not meaningful.
 	pub fn merge(&mut self, rhs: &Self) -> (Operand<F, W>, Operand<F, W>) {
 		// Both sides are already sorted by wire, so this is one linear walk rather than a
-		// concatenate-and-sort. The pass calls it once per use site of every eliminated wire, so the
-		// difference is not academic.
+		// concatenate-and-sort. The pass calls it once per use site of every eliminated wire, so
+		// the difference is not academic.
 		let lhs = mem::take(&mut self.0);
 		let mut merged = SmallVec::<[(F, W); 4]>::with_capacity(lhs.len() + rhs.0.len());
 		let mut additions = Operand::default();
@@ -558,11 +558,6 @@ impl<F: Field> WitnessLayout<F> {
 		self.log_private
 	}
 
-	/// Returns the first index of the inout
-	pub const fn inout_offset(&self) -> WitnessIndex {
-		WitnessIndex::public(self.constants.len() as u32)
-	}
-
 	pub fn get(&self, wire: &ConstraintWire) -> Option<WitnessIndex> {
 		match wire.kind {
 			WireKind::Constant => {
@@ -590,7 +585,7 @@ impl<F: Field> WitnessLayout<F> {
 
 #[cfg(test)]
 mod tests {
-	use binius_field::BinaryField128bGhash as F;
+	use binius_field::Ghash128b as F;
 	use smallvec::smallvec;
 
 	use super::*;

@@ -39,7 +39,7 @@ use std::{
 
 use binius_compute::{Allocator, BufferPool, VecLike};
 use binius_field::{BinaryField, Field, PackedField};
-use binius_hash::binary_merkle_tree::HashSuite;
+use binius_hash_prover::ParallelHashSuite;
 use binius_iop_prover::{basefold::compiler::BaseFoldProverCompiler, channel::IOPProverChannel};
 use binius_ip_prover::{
 	channel::IPProverChannel,
@@ -47,6 +47,7 @@ use binius_ip_prover::{
 };
 use binius_math::{
 	FieldBuffer, FieldSlice, FieldVec,
+	inner_product::inner_product_buffers,
 	multilinear::eq::eq_ind_partial_eval,
 	ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded},
 	univariate::evaluate_univariate,
@@ -90,7 +91,7 @@ pub struct IOPProver<F: Field> {
 pub struct Prover<P, H>
 where
 	P: PackedField<Scalar: BinaryField>,
-	H: HashSuite,
+	H: ParallelHashSuite,
 {
 	iop_prover: IOPProver<P::Scalar>,
 	basefold_compiler: BaseFoldProverCompiler<P, ProverNTT<P::Scalar>>,
@@ -158,7 +159,7 @@ impl<F: Field> IOPProver<F> {
 			&precommit_blinding,
 			rng,
 		);
-		let precommit_oracle = channel.send_oracle(precommit_packed.to_ref());
+		let precommit_oracle = channel.send_oracle(precommit_packed.as_view());
 		(precommit_oracle, precommit_packed)
 	}
 
@@ -250,7 +251,7 @@ impl<F: Field> IOPProver<F> {
 		};
 
 		let mulcheck_mask =
-			zk_mlecheck::Mask::new(log_mul_constraints, mask_degree, masks_buffer.to_ref());
+			zk_mlecheck::Mask::new(log_mul_constraints, mask_degree, masks_buffer.as_view());
 
 		// Pack private witness into field elements and add blinding
 		let blinding_info = cs.blinding_info();
@@ -265,15 +266,15 @@ impl<F: Field> IOPProver<F> {
 
 		// Send the private and mask oracles to the channel. The precommit oracle was committed
 		// by the caller via `commit_precommit` and passed in as `precommit_oracle`.
-		let private_oracle = channel.send_oracle(private_packed.to_ref());
-		let mask_oracle = channel.send_oracle(masks_buffer.to_ref());
+		let private_oracle = channel.send_oracle(private_packed.as_view());
+		let mask_oracle = channel.send_oracle(masks_buffer.as_view());
 
 		// Prove the multiplication constraints
 		let (mulcheck_evals, mask_eval, r_x) = prove_mulcheck::<F, P, _, _>(
 			cs.mul_constraints(),
 			witness.public(),
-			precommit_packed.to_ref(),
-			private_packed.to_ref(),
+			precommit_packed.as_view(),
+			private_packed.as_view(),
 			mulcheck_mask,
 			&mut *channel,
 			alloc,
@@ -300,10 +301,7 @@ impl<F: Field> IOPProver<F> {
 		// The prover sends this as a scalar; the oracle relation then verifies it.
 		let precommit_wiring_poly =
 			fold_constraints(alloc, &self.precommit_wiring_transpose, lambda, r_x_tensor.as_ref());
-		let precommit_claim = binius_math::inner_product::inner_product_buffers(
-			&precommit_packed.to_ref(),
-			&precommit_wiring_poly,
-		);
+		let precommit_claim = inner_product_buffers(&precommit_packed, &precommit_wiring_poly);
 		channel.send_one(precommit_claim);
 
 		let private_claim = batched_sum - public_eval - precommit_claim;
@@ -338,7 +336,7 @@ impl<F, P, H> Prover<P, H>
 where
 	F: BinaryField,
 	P: PackedField<Scalar = F>,
-	H: HashSuite,
+	H: ParallelHashSuite,
 	Output<H::LeafHash>: SerializeBytes,
 {
 	/// Constructs a prover corresponding to a constraint system verifier.
@@ -429,8 +427,8 @@ where
 fn prove_mulcheck<F, P, Channel, A>(
 	mul_constraints: &[MulConstraint<F, WitnessIndex>],
 	public: &[F],
-	precommit_packed: FieldSlice<P>,
-	private_packed: FieldSlice<P>,
+	precommit_packed: FieldSlice<'_, P>,
+	private_packed: FieldSlice<'_, P>,
 	mask: zk_mlecheck::Mask<P, impl Deref<Target = [P]>>,
 	channel: &mut Channel,
 	alloc: &A,

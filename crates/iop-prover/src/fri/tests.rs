@@ -4,9 +4,7 @@
 use std::{iter, vec};
 
 use binius_compute::GlobalAllocator;
-use binius_field::{
-	BinaryField, BinaryField128bGhash as B128, Field, PackedBinaryGhash1x128b, PackedField,
-};
+use binius_field::{BinaryField, Field, Ghash128b as B128, PackedBinaryGhash1x128b, PackedField};
 use binius_hash::{StdDigest, StdHashSuite};
 use binius_iop::{
 	fri::{self, CodewordSpec, FRIFoldVerifier, FRIParams, verify::FRIQueryVerifier},
@@ -55,7 +53,7 @@ fn test_commit_prove_verify_success<F, P>(
 	let msg = random_field_buffer::<P>(&mut rng, params.log_msg_len());
 
 	// Prover encodes the message and commits the codeword over a Merkle channel.
-	let codeword = encode_interleaved(&params, 0, &ntt, msg.to_ref(), &GlobalAllocator);
+	let codeword = encode_interleaved(&params, 0, &ntt, msg.as_view(), &GlobalAllocator);
 
 	let mut prover_challenger = ProverTranscript::new(StdChallenger::default());
 	let mut prover_channel =
@@ -63,7 +61,7 @@ fn test_commit_prove_verify_success<F, P>(
 			&mut prover_challenger,
 		);
 	let codeword_commitment =
-		prover_channel.send_merkle_commitment(codeword.to_ref(), 1 << log_batch_size);
+		prover_channel.send_merkle_commitment(codeword.as_view(), 1 << log_batch_size);
 
 	// Run the prover to generate the proximity proof
 	let mut round_prover = FRIFoldProver::new(&params, &ntt, codeword, codeword_commitment);
@@ -258,9 +256,9 @@ fn test_commit_prove_verify_batched_multi_oracle() {
 		let oracle_params =
 			FRIParams::new(params.rs_code().clone(), log_batch_size, vec![], n_test_queries);
 		let msg = random_field_buffer::<P>(&mut rng, log_dim + log_batch_size);
-		let codeword = encode_interleaved(&oracle_params, 0, &ntt, msg.to_ref(), &GlobalAllocator);
+		let codeword = encode_interleaved(&oracle_params, 0, &ntt, msg.as_view(), &GlobalAllocator);
 		let commitment =
-			prover_channel.send_merkle_commitment(codeword.to_ref(), 1 << log_batch_size);
+			prover_channel.send_merkle_commitment(codeword.as_view(), 1 << log_batch_size);
 		messages.push(msg);
 		committed_codewords.push((codeword, commitment));
 	}
@@ -317,14 +315,14 @@ fn test_commit_prove_verify_batched_multi_oracle() {
 	// so `max_early = 0` and the slice is `[outer ++ later]`. Oracle `i` folds with the
 	// `log_batch_size_i`-length suffix of the later group; the remaining (tail) challenges fold the
 	// shared reduced codeword. So the final value is
-	//   sum_i outer_tensor[i] * evaluate(msg_i, reversed(later_i ++ tail)).
+	//   sum_i outer_tensor[i] * msg_i.evaluate(reversed(later_i ++ tail)).
 	let max_later = log_batch_sizes.iter().copied().max().unwrap();
 	let log_n_oracles = log2_ceil_usize(log_batch_sizes.len());
 	let first_fold_arity = params.log_batch_size();
 	let outer = &verifier_challenges[..log_n_oracles];
 	let later = &verifier_challenges[log_n_oracles..log_n_oracles + max_later];
 	let tail = &verifier_challenges[first_fold_arity..];
-	let outer_tensor = eq_ind_partial_eval_scalars::<F>(outer);
+	let outer_tensor = eq_ind_partial_eval_scalars(outer);
 
 	let mut expected = F::ZERO;
 	for (i, (msg, &log_batch_size)) in iter::zip(&messages, &log_batch_sizes).enumerate() {
@@ -393,9 +391,9 @@ fn test_commit_prove_verify_batched_mixed_skip() {
 		let oracle_params =
 			FRIParams::new(params.rs_code().clone(), log_batch_size, vec![], n_test_queries);
 		let msg = random_field_buffer::<P>(&mut rng, log_dim + log_batch_size);
-		let codeword = encode_interleaved(&oracle_params, 0, &ntt, msg.to_ref(), &GlobalAllocator);
+		let codeword = encode_interleaved(&oracle_params, 0, &ntt, msg.as_view(), &GlobalAllocator);
 		let commitment =
-			prover_channel.send_merkle_commitment(codeword.to_ref(), 1 << log_batch_size);
+			prover_channel.send_merkle_commitment(codeword.as_view(), 1 << log_batch_size);
 		messages.push(msg);
 		committed_codewords.push((codeword, commitment));
 	}
@@ -452,7 +450,7 @@ fn test_commit_prove_verify_batched_mixed_skip() {
 	// `early_window ++ later_window`, the suffixes of the early and later groups of lengths
 	// `log_early_batch_size_i` and `log_later_batch_size_i`. The remaining (tail) challenges fold
 	// the shared reduced codeword. So the final value is
-	//   sum_i outer_tensor[i] * evaluate(msg_i, reversed(early_i ++ later_i ++ tail)).
+	//   sum_i outer_tensor[i] * msg_i.evaluate(reversed(early_i ++ later_i ++ tail)).
 	let max_early = params
 		.input_oracles()
 		.iter()
@@ -471,7 +469,7 @@ fn test_commit_prove_verify_batched_mixed_skip() {
 	let outer = &verifier_challenges[max_early..max_early + log_n_oracles];
 	let later = &verifier_challenges[max_early + log_n_oracles..first_fold_arity];
 	let tail = &verifier_challenges[first_fold_arity..];
-	let outer_tensor = eq_ind_partial_eval_scalars::<F>(outer);
+	let outer_tensor = eq_ind_partial_eval_scalars(outer);
 
 	let mut expected = F::ZERO;
 	for (i, (msg, &(_log_batch_size, _is_zk))) in
@@ -548,9 +546,9 @@ fn test_commit_prove_verify_lifted_multi_oracle() {
 		let rs_code = ReedSolomonCode::new(log_dim, log_inv_rate);
 		let oracle_params = FRIParams::new(rs_code, log_batch_size, vec![], n_test_queries);
 		let msg = random_field_buffer::<P>(&mut rng, log_dim + log_batch_size);
-		let codeword = encode_interleaved(&oracle_params, 0, &ntt, msg.to_ref(), &GlobalAllocator);
+		let codeword = encode_interleaved(&oracle_params, 0, &ntt, msg.as_view(), &GlobalAllocator);
 		let commitment =
-			prover_channel.send_merkle_commitment(codeword.to_ref(), 1 << log_batch_size);
+			prover_channel.send_merkle_commitment(codeword.as_view(), 1 << log_batch_size);
 		messages.push(msg);
 		committed_codewords.push((codeword, commitment));
 	}
@@ -615,14 +613,14 @@ fn test_commit_prove_verify_lifted_multi_oracle() {
 	// (contributing the factor `prod (1 - tail_k)`), and the surviving `log_dim_i` tail challenges
 	// bind the real message. Hence the final value is
 	//   sum_i outer_tensor[i] * prod_{k<eta_i}(1 - tail_k)
-	//                          * evaluate(msg_i, reversed(later_i ++ tail[eta_i..])).
+	//                          * msg_i.evaluate(reversed(later_i ++ tail[eta_i..])).
 	let max_later = log_batch_sizes.iter().copied().max().unwrap();
 	let log_n_oracles = log2_ceil_usize(log_batch_sizes.len());
 	let first_fold_arity = params.log_batch_size();
 	let outer = &verifier_challenges[..log_n_oracles];
 	let later = &verifier_challenges[log_n_oracles..log_n_oracles + max_later];
 	let tail = &verifier_challenges[first_fold_arity..];
-	let outer_tensor = eq_ind_partial_eval_scalars::<F>(outer);
+	let outer_tensor = eq_ind_partial_eval_scalars(outer);
 
 	let mut expected = F::ZERO;
 	for (i, ((msg, &log_batch_size), &log_dim)) in
@@ -668,7 +666,7 @@ where
 
 	let msg = random_field_buffer::<P>(&mut rng, params.log_msg_len());
 
-	let codeword = encode_interleaved(&params, 0, &ntt, msg.to_ref(), &GlobalAllocator);
+	let codeword = encode_interleaved(&params, 0, &ntt, msg.as_view(), &GlobalAllocator);
 
 	let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 	let mut prover_channel =
@@ -676,7 +674,7 @@ where
 			&mut prover_transcript,
 		);
 	let codeword_commitment =
-		prover_channel.send_merkle_commitment(codeword.to_ref(), 1 << log_batch_size);
+		prover_channel.send_merkle_commitment(codeword.as_view(), 1 << log_batch_size);
 
 	let mut round_prover = FRIFoldProver::new(&params, &ntt, codeword, codeword_commitment);
 

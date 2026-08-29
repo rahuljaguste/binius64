@@ -12,16 +12,16 @@
 //! - A leaf is hashed with a full BLAKE3 hash over its elements, sixteen bytes each.
 //! - An inner node is a full BLAKE3 hash over the 64 bytes of its two child digests.
 //! - 64 bytes are one whole block of one whole chunk, so that hash is a single compression:
-//!   BLAKE3's own initial chaining value, counter zero, block length 64, and the flags
-//!   `CHUNK_START | CHUNK_END | ROOT` of a single-block message.
+//!   BLAKE3's own initial chaining value, counter zero, block length 64, and the flags `CHUNK_START
+//!   | CHUNK_END | ROOT` of a single-block message.
 //!
 //! Two rules differ from the SHA-256 scheme, and both are the native scheme's choices:
 //!
 //! - There is no padding block: BLAKE3 zero-fills the last block and passes the byte count as a
 //!   compression parameter, so a whole-block message hashes in fewer compressions.
 //! - There is no domain separation between a node and a 64-byte leaf. The SHA-256 scheme folds
-//!   nodes from a separator state; this scheme's node hash is plain BLAKE3, so a four-element
-//!   leaf and an inner node hash the same bytes the same way.
+//!   nodes from a separator state; this scheme's node hash is plain BLAKE3, so a four-element leaf
+//!   and an inner node hash the same bytes the same way.
 //!
 //! # Element convention
 //!
@@ -46,8 +46,7 @@
 //!
 //! - A node's 64-byte message block is pure rewiring off its children's wires.
 //! - A leaf digest and a node digest are the compression's output words, already in wire order.
-//! - An element's two wires are already four message words, since elements serialize
-//!   little-endian.
+//! - An element's two wires are already four message words, since elements serialize little-endian.
 //!
 //! No gadget in this module reverses a byte. One consequence for a caller worth noting: a digest
 //! wire already reads as its eight transcript-stream bytes little-endian, so the reversal the
@@ -181,7 +180,7 @@ pub fn digest_words(bytes: &[u8; 32]) -> [u64; DIGEST_WORDS] {
 }
 
 /// Writes a 32-byte digest into the wires that carry it.
-pub fn populate_digest(w: &mut WitnessFiller, digest: &Digest, bytes: &[u8; 32]) {
+pub fn populate_digest(w: &mut WitnessFiller<'_>, digest: &Digest, bytes: &[u8; 32]) {
 	// One wire per eight digest bytes, in the packed order the digest convention fixes.
 	for (wire, value) in digest.iter().zip(digest_words(bytes)) {
 		w[*wire] = Word(value);
@@ -197,7 +196,7 @@ pub const fn element_words(value: u128) -> [u64; ELEMENT_WORDS] {
 }
 
 /// Writes a field element into the wires that carry it.
-pub fn populate_element(w: &mut WitnessFiller, element: &Element, value: u128) {
+pub fn populate_element(w: &mut WitnessFiller<'_>, element: &Element, value: u128) {
 	// Two wires per element, low serialized half first.
 	for (wire, word) in element.iter().zip(element_words(value)) {
 		w[*wire] = Word(word);
@@ -358,6 +357,92 @@ pub fn verify_opening(
 			.try_into()
 			.expect("the multiplexer returns one wire per digest wire"),
 	);
+}
+
+/// Verifies two Merkle openings at once, climbing them in the two lanes of shared cores.
+///
+/// The BLAKE3 twin of [`crate::merkle::verify_opening_2x`], and the same argument: a climb is
+/// sequential, so an opening cannot share cores with itself, but two openings can, since the
+/// queries are independent at every level. Only the hashing is shared — each query orders its own
+/// pair by its own index bit, as [`verify_opening`] does, and matches its own layer entry at the
+/// top.
+///
+/// This exists because the paired form is what the channel emits. A channel recording under this
+/// gadget and replaying under it must build the same constraints either way; routing the pair
+/// through the SHA-256 module instead would record a SHA-256 circuit under a BLAKE3 commitment,
+/// and the mismatch shows up as digests that do not agree on replay rather than as a build error.
+///
+/// # Panics
+///
+/// Panics unless all of the following hold.
+///
+/// - The layer depth is at most the tree depth.
+/// - The tree depth is below the wire width.
+/// - The layer holds one digest per node at its own depth.
+/// - Both leaves hold the same number of elements.
+/// - Both authentication paths hold one sibling per level between the two depths.
+pub fn verify_opening_2x(
+	builder: &CircuitBuilder,
+	indices: [Wire; 2],
+	values: [&[Element]; 2],
+	layer_depth: usize,
+	tree_depth: usize,
+	layer_digests: &[Digest],
+	branches: [&[Digest]; 2],
+) {
+	assert!(layer_depth <= tree_depth, "precondition: layer_depth must be at most tree_depth");
+	assert!(tree_depth < Word::BITS, "precondition: tree_depth must be below the wire width");
+	assert_eq!(
+		layer_digests.len(),
+		1 << layer_depth,
+		"precondition: layer_digests must have 2^layer_depth entries"
+	);
+	for branch in branches {
+		assert_eq!(
+			branch.len(),
+			tree_depth - layer_depth,
+			"precondition: each branch must have tree_depth - layer_depth siblings"
+		);
+	}
+
+	let builder = builder.subcircuit("verify_opening_2x");
+
+	// Both leaves hold the same number of elements, so the two lanes hash them in lockstep.
+	let mut digests = leaf_digest_2x(&builder.subcircuit("leaf"), values);
+
+	for level in 0..tree_depth - layer_depth {
+		let b = builder.subcircuit(format!("climb[{level}]"));
+
+		// Ordering a pair reads one query's own index bit, so it stays per query.
+		let nodes = array::from_fn(|q| {
+			// A select gate reads bit 63 alone, so lift this level's index bit up to it.
+			let on_right = b.shl(indices[q], (Word::BITS - 1 - level) as u32);
+			let (digest, sibling) = (digests[q], branches[q][level]);
+			// Order the pair by that bit, putting the running digest on the side it names.
+			let left = array::from_fn(|j| b.select(on_right, sibling[j], digest[j]));
+			let right = array::from_fn(|j| b.select(on_right, digest[j], sibling[j]));
+			(left, right)
+		});
+
+		// The two nodes are independent, so one two-lane compression carries both up a level.
+		digests = compress_node_2x(&b, nodes);
+	}
+
+	// The multiplexer reads its candidates as slices, one per layer entry.
+	let entries = layer_digests.iter().map(|d| &d[..]).collect::<Vec<_>>();
+	for (q, digest) in digests.into_iter().enumerate() {
+		// The climb consumed one index bit per level, so the bits above them address the layer.
+		let layer_index = builder.shr(indices[q], (tree_depth - layer_depth) as u32);
+		let selected = multi_wire_multiplex(&builder, &entries, layer_index);
+		// Each query is bound to the entry its own index addresses, hence to the root above it.
+		builder.assert_eq_v(
+			format!("layer_digest[{q}]"),
+			digest,
+			selected
+				.try_into()
+				.expect("the multiplexer returns one wire per digest wire"),
+		);
+	}
 }
 
 /// The digest of one leaf: BLAKE3 over its elements, sixteen little-endian bytes each.

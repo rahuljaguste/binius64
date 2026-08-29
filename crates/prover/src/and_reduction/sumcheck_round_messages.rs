@@ -5,8 +5,9 @@ use std::{array, borrow::Cow, iter};
 
 use binius_core::word::Word;
 use binius_field::{
-	AESTowerField8b as B8, BinaryField, BinaryField1b as B1, ExtensionField, Field,
-	PackedAESBinaryField64x8b as Packed64xB8, PackedField, WideMul, util::expand_subset_sums_array,
+	BinaryField, BinaryField1b as B1, ExtensionField, Field,
+	PackedAESBinaryField64x8b as Packed64xB8, PackedField, Rijndael8b as B8, WideMul,
+	util::expand_subset_sums_array,
 };
 use binius_math::{BinarySubspace, multilinear::eq::eq_ind_partial_eval};
 use binius_utils::rayon::{self, iter::Either, prelude::*};
@@ -300,11 +301,8 @@ mod test {
 	use std::iter::repeat_with;
 
 	use binius_compute::GlobalAllocator;
-	use binius_field::{BinaryField128bGhash as B128, Field, Random};
-	use binius_math::{
-		BinarySubspace, FieldBuffer,
-		univariate::{extrapolate_over_subspace, lagrange_evals_scalars},
-	};
+	use binius_field::{Field, Ghash128b as B128, Random};
+	use binius_math::{BinarySubspace, FieldBuffer, univariate::EvaluationDomain};
 	use binius_utils::checked_arithmetics::log2_ceil_usize;
 	use binius_verifier::protocols::bitand::SKIPPED_VARS;
 	use rand::prelude::*;
@@ -440,14 +438,10 @@ mod test {
 			verifier_message_domain.reduce_dim(verifier_message_domain.dim() - 1);
 
 		let first_sumcheck_challenge = B128::random(&mut rng);
-		let expected_next_round_sum = extrapolate_over_subspace(
-			&verifier_message_domain,
-			&first_round_message_coeffs,
-			&first_sumcheck_challenge,
-		);
+		let expected_next_round_sum = verifier_message_domain
+			.extrapolate(&first_round_message_coeffs, &first_sumcheck_challenge);
 
-		let lagrange_evals =
-			lagrange_evals_scalars(&verifier_input_domain, &first_sumcheck_challenge);
+		let lagrange_evals = verifier_input_domain.lagrange_evals(&first_sumcheck_challenge);
 		let folder = BitAxisFolder::new(&lagrange_evals);
 
 		let folded_first_mle: FieldBuffer<B128> = folder.fold(&GlobalAllocator, mlv_1);

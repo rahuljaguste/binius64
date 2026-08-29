@@ -3,7 +3,7 @@ use binius_compute::BufferPool;
 use binius_core::word::Word;
 use binius_field::arch::OptimalPackedB128;
 use binius_math::test_utils::random_scalars;
-use binius_prover::fold_word::fold_words;
+use binius_prover::fold_word::BitAxisFolder;
 use binius_verifier::config::B128;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rand::prelude::*;
@@ -11,7 +11,9 @@ use rand::prelude::*;
 fn bench_fold_words(c: &mut Criterion) {
 	let mut group = c.benchmark_group("fold_words");
 
-	for log_n_words in [12, 16, 20] {
+	// Sizes below the task floor show what bounding the split is worth.
+	// The floor is 2^12 words, so 2^10 folds as one task and 2^20 as many.
+	for log_n_words in [10, 12, 14, 16, 20] {
 		let n_words = 1 << log_n_words;
 
 		// Set throughput to measure elements per second
@@ -26,7 +28,7 @@ fn bench_fold_words(c: &mut Criterion) {
 
 			let pool = BufferPool::new();
 			let alloc = &pool;
-			b.iter(|| fold_words::<_, OptimalPackedB128, _>(&alloc, &words, &vec));
+			b.iter(|| BitAxisFolder::new(&vec).fold::<OptimalPackedB128, _>(&alloc, &words));
 		});
 	}
 

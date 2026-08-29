@@ -25,7 +25,7 @@ use binius_core::{
 	constraint_system::{ConstraintSystem, InoutSegment, ValueVec},
 	word::Word,
 };
-use binius_field::{BinaryField128bGhash as B128, arch::OptimalPackedB128};
+use binius_field::{Ghash128b as B128, arch::OptimalPackedB128};
 use binius_frontend::{Circuit, CircuitBuilder, Wire};
 use binius_hash::StdHashSuite;
 use binius_ip::channel::WordIPVerifierChannel;

@@ -18,12 +18,12 @@
 //! magnitude. `prove_integer_multiplication_single_instance` is the exception — it proves a batch
 //! of one to cover a degenerate case, costs a fraction of a second, and runs by default.
 //!
-//! Run one with the timing tree. Witness generation and proving both parallelize behind the
-//! `rayon` feature, so pass it or read single-threaded times:
+//! Run one with the timing tree. Witness generation and proving both parallelize across Rayon's
+//! worker threads by default; set `RAYON_NUM_THREADS=1` to read single-threaded times instead:
 //!
 //! ```text
 //! RUST_LOG=debug cargo test --release -p binius-m4-prover --test prove_hash_primitives \
-//!     --features rayon prove_blake3_compression -- --ignored --nocapture
+//!     prove_blake3_compression -- --ignored --nocapture
 //! ```
 
 use binius_compute::BufferPool;
@@ -56,12 +56,10 @@ const LOG_INV_RATE: usize = 1;
 ///
 /// Panics if `var` is set but does not parse as a `usize`.
 fn log_size_from_env(var: &str, default: usize) -> usize {
-	match std::env::var(var) {
-		Ok(val) => val
-			.parse()
-			.unwrap_or_else(|_| panic!("{var} must be a non-negative integer, got {val:?}")),
-		Err(_) => default,
-	}
+	std::env::var(var).map_or(default, |val| {
+		val.parse()
+			.unwrap_or_else(|_| panic!("{var} must be a non-negative integer, got {val:?}"))
+	})
 }
 
 /// Installs a timing-tree tracing subscriber, once per test binary.

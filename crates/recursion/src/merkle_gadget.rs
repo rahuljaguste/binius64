@@ -14,7 +14,7 @@
 //! existing callers are unaffected.
 
 use binius_frontend::{CircuitBuilder, Wire};
-use binius_hash::{Blake3HashSuite, StdHashSuite, binary_merkle_tree::HashSuite};
+use binius_hash::{Blake3HashSuite, HashSuite, Sha256HashSuite as StdHashSuite};
 
 use crate::merkle::{DIGEST_WORDS, Digest, Element};
 
@@ -42,6 +42,22 @@ pub trait MerkleGadget {
 		tree_depth: usize,
 		layer_digests: &[Digest],
 		branch: &[Digest],
+	);
+
+	/// Two openings verified in the two lanes of shared cores.
+	///
+	/// A channel pairs its queries, so this is the form most openings take; routing the pair
+	/// through one gadget's module while the rest of the channel uses another records constraints
+	/// for the wrong hash, which surfaces only as a replay whose digests disagree.
+	#[allow(clippy::too_many_arguments)]
+	fn verify_opening_2x(
+		builder: &CircuitBuilder,
+		indices: [Wire; 2],
+		leaves: [&[Element]; 2],
+		layer_depth: usize,
+		tree_depth: usize,
+		layer_digests: &[Digest],
+		branches: [&[Digest]; 2],
 	);
 	fn digest_words(bytes: &[u8; 32]) -> [u64; DIGEST_WORDS];
 }
@@ -89,6 +105,25 @@ macro_rules! impl_gadget {
 					tree_depth,
 					layer_digests,
 					branch,
+				)
+			}
+			fn verify_opening_2x(
+				builder: &CircuitBuilder,
+				indices: [Wire; 2],
+				leaves: [&[Element]; 2],
+				layer_depth: usize,
+				tree_depth: usize,
+				layer_digests: &[Digest],
+				branches: [&[Digest]; 2],
+			) {
+				crate::$module::verify_opening_2x(
+					builder,
+					indices,
+					leaves,
+					layer_depth,
+					tree_depth,
+					layer_digests,
+					branches,
 				)
 			}
 			fn digest_words(bytes: &[u8; 32]) -> [u64; DIGEST_WORDS] {

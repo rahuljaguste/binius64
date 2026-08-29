@@ -44,7 +44,7 @@ use std::iter;
 
 use binius_compute::GlobalAllocator;
 use binius_core::word::Word;
-use binius_field::{BinaryField128bGhash as B128, PackedBinaryGhash1x128b};
+use binius_field::{Ghash128b as B128, PackedBinaryGhash1x128b};
 use binius_frontend::{CircuitStat, MAX_ASSERTION_FAILURES, PopulateError, Wire};
 use binius_hash::{StdDigest, StdHashSuite};
 use binius_iop::{
@@ -199,7 +199,7 @@ fn prove(shape: &Shape, setup: &Setup, seed: u64) -> Opening {
 		&setup.fri_params,
 		0,
 		&setup.ntt,
-		witness.to_ref(),
+		witness.as_view(),
 		&mut rng,
 		&GlobalAllocator,
 	);
@@ -218,7 +218,7 @@ fn prove(shape: &Shape, setup: &Setup, seed: u64) -> Opening {
 		.collect::<Vec<_>>();
 	WordIPProverChannel::<B128>::observe_words(&mut channel, &point_words);
 
-	let commitment = channel.send_merkle_commitment(codeword.to_ref(), LEAF_ELEMENTS);
+	let commitment = channel.send_merkle_commitment(codeword.as_view(), LEAF_ELEMENTS);
 
 	// Fold the interleaved (pi || omega) codeword to pi' = (1 - gamma) pi + gamma omega.
 	let gamma: B128 = IPProverChannel::sample(&mut channel);
@@ -456,6 +456,25 @@ fn one_circuit_verifies_two_different_openings() {
 			.check_opening(&shape, &setup, opening)
 			.unwrap_or_else(|error| panic!("opening {i} must satisfy the shared circuit: {error}"));
 	}
+}
+
+#[test]
+fn an_odd_query_count_verifies_in_circuit() {
+	// Invariant: the openings of one commitment climb in pairs, so an odd query count leaves the
+	// last one climbing alone, and both routes must reach the same layer.
+	//
+	// Fixture state: the native shape at 31 queries, so every opened commitment has a leftover.
+	let shape = Shape {
+		n_test_queries: 31,
+		..NATIVE_SHAPE
+	};
+	let setup = shape.setup();
+	let opening = prove(&shape, &setup, 8);
+	let verifier = record(&shape, &setup);
+
+	verifier
+		.check_opening(&shape, &setup, &opening)
+		.expect("the leftover query must verify beside the paired ones");
 }
 
 /// Returns `proof` with the low bit of one byte flipped.

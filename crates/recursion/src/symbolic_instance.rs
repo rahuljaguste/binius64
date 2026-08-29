@@ -40,7 +40,7 @@
 
 use std::{rc::Rc, sync::Arc};
 
-use binius_field::{BinaryField128bGhash as B128, ExtensionField, Field, FieldOps};
+use binius_field::{ExtensionField, Field, FieldOps, Ghash128b as B128};
 use binius_spartan_frontend::{
 	circuit_builder::{CircuitBuilder, WireAllocator},
 	constraint_system::{ConstraintWire, WireKind, WitnessLayout, WitnessSegment},

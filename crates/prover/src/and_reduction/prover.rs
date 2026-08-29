@@ -5,17 +5,14 @@ use std::ops::Deref;
 
 use binius_compute::Allocator;
 use binius_core::word::Word;
-use binius_field::{AESTowerField8b as B8, BinaryField, PackedField};
+use binius_field::{BinaryField, PackedField, Rijndael8b as B8};
 use binius_ip_prover::{
 	channel::IPProverChannel,
 	sumcheck::{
 		ProveSingleOutput, common::MleCheckProver, prove_single_mlecheck, quadratic_mlecheck_prover,
 	},
 };
-use binius_math::{
-	BinarySubspace,
-	univariate::{extrapolate_over_subspace, lagrange_evals_scalars},
-};
+use binius_math::{BinarySubspace, univariate::EvaluationDomain};
 use binius_verifier::{
 	config::PROVER_SMALL_FIELD_ZEROCHECK_CHALLENGES,
 	protocols::bitand::{AndCheckOutput, ROWS_PER_HYPERCUBE_VERTEX},
@@ -172,7 +169,7 @@ where
 		alloc: &'alloc A,
 	) -> impl MleCheckProver<F> + 'alloc {
 		let univariate_domain = round_message_domain.reduce_dim(round_message_domain.dim() - 1);
-		let lagrange_evals = lagrange_evals_scalars(&univariate_domain, &challenge);
+		let lagrange_evals = univariate_domain.lagrange_evals(&challenge);
 		let folder = BitAxisFolder::new(&lagrange_evals);
 
 		let proving_polys =
@@ -199,11 +196,7 @@ where
 			|[a, b, c]| a * b - c,
 			|[a, b, _]| a * b,
 			verifier_field_zerocheck_challenges,
-			extrapolate_over_subspace(
-				round_message_domain,
-				&first_round_message_coeffs,
-				&challenge,
-			),
+			round_message_domain.extrapolate(&first_round_message_coeffs, &challenge),
 		)
 	}
 
@@ -282,10 +275,9 @@ mod test {
 
 	use binius_compute::GlobalAllocator;
 	use binius_core::word::Word;
-	use binius_field::{AESTowerField8b, arch::OptimalPackedB128};
+	use binius_field::{Rijndael8b, arch::OptimalPackedB128};
 	use binius_math::{
-		BinarySubspace, FieldBuffer, multilinear::evaluate::evaluate,
-		univariate::lagrange_evals_scalars,
+		BinarySubspace, FieldBuffer, multilinear::evaluate::evaluate, univariate::EvaluationDomain,
 	};
 	use binius_transcript::{ProverTranscript, fiat_shamir::CanSample};
 	use binius_verifier::{
@@ -309,11 +301,8 @@ mod test {
 		let log_num_rows = 6;
 		let mut rng = StdRng::seed_from_u64(0);
 
-		let small_field_zerocheck_challenges = [
-			AESTowerField8b::new(2),
-			AESTowerField8b::new(4),
-			AESTowerField8b::new(16),
-		];
+		let small_field_zerocheck_challenges =
+			[Rijndael8b::new(2), Rijndael8b::new(4), Rijndael8b::new(16)];
 		let first_mlv = random_words(log_num_rows, &mut rng);
 		let second_mlv = random_words(log_num_rows, &mut rng);
 		// The prover receives only the A and B columns.
@@ -323,7 +312,7 @@ mod test {
 			.collect();
 
 		// Agreed-upon proof parameter
-		let prover_message_domain = BinarySubspace::<AESTowerField8b>::with_dim(SKIPPED_VARS + 1);
+		let prover_message_domain = BinarySubspace::<Rijndael8b>::with_dim(SKIPPED_VARS + 1);
 		let verifier_message_domain = prover_message_domain.isomorphic();
 
 		// Prover is instantiated
@@ -376,8 +365,7 @@ mod test {
 
 		let one_bit_mlvs = [first_mlv, second_mlv, third_mlv];
 
-		let verifier_lagrange_evals =
-			lagrange_evals_scalars(&verifier_univariate_domain, &z_challenge);
+		let verifier_lagrange_evals = verifier_univariate_domain.lagrange_evals(&z_challenge);
 		let folder = BitAxisFolder::new(&verifier_lagrange_evals);
 		for (i, eval) in [a_eval, b_eval, c_eval].iter().enumerate() {
 			let folded: FieldBuffer<B128> = folder.fold(&GlobalAllocator, &one_bit_mlvs[i]);

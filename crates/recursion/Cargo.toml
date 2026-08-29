@@ -13,6 +13,7 @@ binius-core = { path = "../core" }
 binius-field = { path = "../field" }
 binius-frontend = { path = "../frontend" }
 binius-hash = { path = "../hash" }
+binius-hash-prover = { path = "../hash-prover" }
 binius-iop = { path = "../iop" }
 binius-ip = { path = "../ip" }
 binius-transcript = { path = "../transcript" }
@@ -21,6 +22,7 @@ binius-spartan-frontend = { path = "../spartan-frontend" }
 binius-spartan-verifier = { path = "../spartan-verifier" }
 binius-verifier = { path = "../verifier" }
 digest.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 binius-circuits = { path = "../circuits" }

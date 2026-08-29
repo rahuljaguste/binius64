@@ -33,7 +33,7 @@ use binius_frontend::{CircuitBuilder, CircuitStat};
 use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{
-	Prover, delegated_batch::prove_batched_discharge, protocols::shift::build_key_collection,
+	Prover, delegated_batch::prove_batched_discharge, protocols::shift::KeyCollection,
 	zk_config::ZKProver,
 };
 use binius_recursion::{
@@ -47,7 +47,7 @@ use binius_verifier::{
 	Verifier,
 	config::{B128, StdChallenger},
 	delegated_batch::{ClaimsBound, DelegatedClaim},
-	protocols::shift::MonsterEvalLayout,
+	monster_eval::MonsterEvalLayout,
 	zk_config::ZKVerifier,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -204,7 +204,7 @@ fn a_real_xmss_transaction_aggregates_and_verifies() {
 				DelegatedClaim::parse(&layout, &elems).expect("a collected claim fits its layout")
 			})
 			.collect();
-		let key_collection = build_key_collection(&inner_cs, InoutSegment::Public);
+		let key_collection = KeyCollection::build(&inner_cs, InoutSegment::Public);
 		let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 		prover_transcript
 			.observe()

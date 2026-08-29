@@ -126,7 +126,7 @@ impl<F: BinaryField> GenericPreExpanded<F> {
 				}
 			}
 			assert_eq!(expanded_i.len(), 1 << (basis.len() - 1));
-			expanded.push(expanded_i)
+			expanded.push(expanded_i);
 		}
 		assert_eq!(expanded.len(), evals.len());
 
@@ -331,7 +331,7 @@ impl<F: BinaryField> DomainContext for GaoMateerPreExpanded<F> {
 
 #[cfg(test)]
 mod tests {
-	use binius_field::{AESTowerField8b, GhashSq256b};
+	use binius_field::{GhashSq256b, Rijndael8b};
 
 	use super::*;
 	use crate::test_utils::B128;
@@ -351,7 +351,7 @@ mod tests {
 				assert_eq!(dc_1.twiddle(i, block), dc_2.twiddle(i, block));
 			}
 		}
-		assert_eq!(dc_1.subspace(log_domain_size), dc_2.subspace(log_domain_size))
+		assert_eq!(dc_1.subspace(log_domain_size), dc_2.subspace(log_domain_size));
 	}
 
 	#[test]
@@ -401,7 +401,7 @@ mod tests {
 		}
 
 		// The domain cannot exceed the field's degree over F_2, so each field gets its own size.
-		check::<AESTowerField8b>(8);
+		check::<Rijndael8b>(8);
 		check::<B128>(5);
 		check::<GhashSq256b>(5);
 	}

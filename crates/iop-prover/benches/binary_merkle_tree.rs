@@ -2,10 +2,9 @@
 // Copyright 2026 The Binius Developers
 
 use binius_compute::BufferPool;
-use binius_field::{BinaryField128bGhash as B128, PackedField, arch::OptimalPackedB128};
-use binius_hash::{
-	binary_merkle_tree::HashSuite, blake3::Blake3HashSuite, sha256::Sha256HashSuite,
-};
+use binius_field::{Ghash128b as B128, PackedField, arch::OptimalPackedB128};
+use binius_hash::{blake3::Blake3HashSuite, sha256::Sha256HashSuite};
+use binius_hash_prover::ParallelHashSuite;
 use binius_iop_prover::merkle_tree::{MerkleTreeProver, prover::BinaryMerkleTreeProver};
 use binius_math::test_utils::random_field_buffer;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
@@ -34,7 +33,7 @@ const LOG_ELEMS_IN_LEAF: usize = 4;
 fn bench_binary_merkle_tree<P, H>(c: &mut Criterion, hash_name: &str, packing_name: impl AsRef<str>)
 where
 	P: PackedField<Scalar = B128>,
-	H: HashSuite,
+	H: ParallelHashSuite,
 {
 	let merkle_prover = BinaryMerkleTreeProver::<B128, H>::new();
 	let mut rng = rand::rng();
@@ -51,7 +50,7 @@ where
 		packing_name.as_ref()
 	);
 	group.bench_function(&case, |b| {
-		b.iter(|| merkle_prover.commit_field_buffer(buffer.to_ref(), LOG_ELEMS_IN_LEAF));
+		b.iter(|| merkle_prover.commit_field_buffer(buffer.as_view(), LOG_ELEMS_IN_LEAF));
 	});
 
 	// The same commitment out of a pool the prover holds across iterations, which is how a real
@@ -60,9 +59,9 @@ where
 	let pool = BufferPool::new();
 	let pooled_prover = BinaryMerkleTreeProver::<B128, H, _>::with_allocator(&pool);
 	group.bench_function(format!("{case} pooled"), |b| {
-		b.iter(|| pooled_prover.commit_field_buffer(buffer.to_ref(), LOG_ELEMS_IN_LEAF));
+		b.iter(|| pooled_prover.commit_field_buffer(buffer.as_view(), LOG_ELEMS_IN_LEAF));
 	});
-	group.finish()
+	group.finish();
 }
 
 fn bench_sha256_merkle_tree(c: &mut Criterion) {

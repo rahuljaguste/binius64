@@ -8,8 +8,8 @@ use binius_core::{
 	constraint_system::{ConstraintSystem, InoutSegment, ValueTable},
 	word::Word,
 };
-use binius_field::{AESTowerField8b as B8, Field, PackedField};
-use binius_hash::binary_merkle_tree::HashSuite;
+use binius_field::{Field, PackedField, Rijndael8b as B8};
+use binius_hash_prover::ParallelHashSuite;
 use binius_iop_prover::{basefold::compiler::BaseFoldProverCompiler, channel::IOPProverChannel};
 use binius_ip_prover::sumcheck::{
 	MleToSumCheckEvaluator,
@@ -24,13 +24,13 @@ use binius_math::{
 	inner_product::inner_product,
 	multilinear::eq::eq_ind_partial_eval_scalars,
 	ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded},
-	univariate::lagrange_evals_scalars,
+	univariate::EvaluationDomain,
 };
 use binius_prover::{
 	and_reduction,
 	protocols::{
 		binmul, intmul,
-		shift::{KeyCollection, OperatorClaims, OperatorData, build_key_collection},
+		shift::{KeyCollection, OperatorClaims, OperatorData},
 	},
 	ring_switch::{self, RingSwitchOutput},
 };
@@ -132,7 +132,7 @@ impl IOPProver {
 		};
 		let trace_oracle = {
 			let _scope = tracing::debug_span!("Commit trace").entered();
-			channel.send_oracle(trace_packed.to_ref())
+			channel.send_oracle(trace_packed.as_view())
 		};
 
 		// One base domain shared by the AND-check and the shift, consistent by construction.
@@ -245,7 +245,7 @@ impl IOPProver {
 			// oblong claims at their own instance point.
 			// BitAnd is already oblong.
 			// IntMul and BinMul are collapsed from their per-bit form.
-			let lagrange = lagrange_evals_scalars::<B128, B128>(&shift_domain, &z_challenge);
+			let lagrange = shift_domain.lagrange_evals::<B128>(&z_challenge);
 			let and_columns = and_columns
 				.expect("AND columns are retained whenever there are IMUL or BMUL constraints");
 			let log_instances = table.log_instances();
@@ -351,7 +351,7 @@ impl IOPProver {
 			// The point is `r_j || r_rho || r_y`.
 			// Its instance coordinates fold the trace at `r_rho`.
 			let trace_point = [r_j, r_rho.as_slice(), r_y].concat();
-			ring_switch::prove(alloc, trace_packed.to_ref(), &trace_point, channel)
+			ring_switch::prove(alloc, trace_packed.as_view(), &trace_point, channel)
 		};
 
 		// Queue the trace opening against the ring-switch's transparent multilinear.
@@ -368,7 +368,7 @@ impl IOPProver {
 pub struct Prover<P, H>
 where
 	P: PackedField<Scalar = B128>,
-	H: HashSuite,
+	H: ParallelHashSuite,
 {
 	iop_prover: IOPProver,
 	/// The precomputed BaseFold prover, holding the NTT and the FRI parameters.
@@ -384,7 +384,7 @@ where
 impl<P, H> Prover<P, H>
 where
 	P: PackedField<Scalar = B128>,
-	H: HashSuite,
+	H: ParallelHashSuite,
 	Output<H::LeafHash>: SerializeBytes,
 {
 	/// Builds the prover from a verifier, inheriting its constraint system and FRI parameters.
@@ -407,7 +407,7 @@ where
 
 		// Build the shift keys once from the shared constraint system.
 		let key_collection =
-			build_key_collection(verifier.constraint_system(), InoutSegment::Hidden);
+			KeyCollection::build(verifier.constraint_system(), InoutSegment::Hidden);
 
 		let iop_prover = IOPProver::new(verifier.iop_verifier().clone(), key_collection);
 
@@ -503,7 +503,7 @@ impl<'a, A: Allocator, const ARITY: usize> Operation<'a, A, ARITY> {
 		// tracker; register it once.
 		let eq_tracker = store.register_eq_tracker(&self.r_rho);
 		// The constraint tensor is the same for every operand of this operation, so expand it once.
-		let r_x_tensor = eq_ind_partial_eval_scalars::<B128>(&self.r_x);
+		let r_x_tensor = eq_ind_partial_eval_scalars(&self.r_x);
 		for (operand, &claim) in self.operand_claims.iter().enumerate() {
 			let col = store.push_owned(self.columns.rho_multilinear::<P>(
 				operand,
@@ -1262,7 +1262,6 @@ mod tests {
 	fn protocol_round_trips_with_and_intmul_binmul_and_wide_packing() {
 		use binius_field::PackedBinaryGhash2x128b;
 		use binius_frontend::Wire;
-
 		type WideP = PackedBinaryGhash2x128b;
 
 		let builder = CircuitBuilder::new();
@@ -1333,7 +1332,6 @@ mod tests {
 	#[test]
 	fn protocol_round_trips_with_non_power_of_two_constraint_counts() {
 		use binius_frontend::Wire;
-
 		let builder = CircuitBuilder::new();
 		let inputs: [Wire; 8] = array::from_fn(|_| builder.add_inout());
 		// Three standalone AND gates, three integer products, and three GHASH-field products.

@@ -17,19 +17,19 @@
 //! phase holding only the marginal the current rounds need:
 //!
 //! 1. **Both slots' variant and amount** (`2 * LOG_SHIFT_COUNT` rounds). Per claim, the other axes
-//!    contract to a joint `SHIFT_COUNT^2`-entry table over the two slots:
-//!    each shift key contributes its constraint-and-operand accumulation
+//!    contract to a joint `SHIFT_COUNT^2`-entry table over the two slots: each shift key
+//!    contributes its constraint-and-operand accumulation
 //!    ([`Key::accumulate`](crate::protocols::shift::KeySegment)) times its word's
-//!    equality-indicator weight, into its `(variant, amount)` cell. The weight side is the
-//!    claim's own `eq(v) (x) eq(s)` table.
+//!    equality-indicator weight, into its `(variant, amount)` cell. The weight side is the claim's
+//!    own `eq(v) (x) eq(s)` table.
 //! 2. **Word and segment**. With the variant and amount bound, the basis contraction *is* the
 //!    decoupled monster: [`MonsterMultilinear::build`] at the bound challenges, isolated to this
 //!    operation by zero operand weights on the others, scaled by the claim's folded coefficient.
 //!    The weight side is the claim's `eq(w)` expansion.
 //! 3. **Constraint and operand slot**. The claim coefficients collapse: the basis folds to one
-//!    dense `(slot, constraint)` table (a walk over the operation's keys), the weights sum into
-//!    the single combined table `W_op`, and the shared bivariate-product prover runs the
-//!    remaining rounds.
+//!    dense `(slot, constraint)` table (a walk over the operation's keys), the weights sum into the
+//!    single combined table `W_op`, and the shared bivariate-product prover runs the remaining
+//!    rounds.
 //!
 //! Each transition re-derives the next phase's tables from scratch and `debug_assert`s them
 //! against the running claim, so a marginal that does not match its predecessor fails loudly in
@@ -84,12 +84,13 @@ use binius_verifier::{
 		BasisClaim, ClaimsBound, DelegatedClaim, OperationSlot, OperationWeight, live_operations,
 		validate_basis_claims,
 	},
-	protocols::shift::{LOG_SHIFT_VARIANT_COUNT, MonsterEvalLayout},
+	monster_eval::MonsterEvalLayout,
+	protocols::shift::LOG_SHIFT_VARIANT_COUNT,
 };
 
-use crate::protocols::shift::{
-	KeyCollection, KeySegment, MonsterMultilinear, MonsterOperatorWeights, MonsterWeights,
-	Operation, ShiftChallenge,
+use crate::{
+	monster_multilinear::{MonsterMultilinear, MonsterOperatorWeights, MonsterWeights},
+	protocols::shift::{KeyCollection, KeySegment, Operation, ShiftChallenge},
 };
 
 /// The allocator every internal buffer of this prover uses.

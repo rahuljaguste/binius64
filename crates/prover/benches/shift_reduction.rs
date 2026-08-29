@@ -8,19 +8,18 @@ use binius_core::{
 	constraint_system::{ConstraintSystem, InoutSegment},
 	word::Word,
 };
-use binius_field::{AESTowerField8b, BinaryField128bGhash, Field, Random, arch::OptimalPackedB128};
+use binius_field::{Field, Ghash128b, Random, Rijndael8b, arch::OptimalPackedB128};
 use binius_frontend::{CircuitBuilder, Wire};
 use binius_math::{
-	BinarySubspace, multilinear::eq::eq_ind_partial_eval, univariate::lagrange_evals,
+	BinarySubspace, multilinear::eq::eq_ind_partial_eval, univariate::EvaluationDomain,
 };
 use binius_prover::{
-	fold_word::fold_words,
+	fold_word::BitAxisFolder,
 	protocols::shift::{
-		OperatorClaims, OperatorData, build_key_collection,
-		monster::{build_monster_segments, shift_operator_table},
-		phase_1::{Phase1Output, SparseShiftRows, build_g, run_phase_1_sumcheck},
+		self, KeyCollection, OperatorClaims, OperatorData,
+		monster::shift_operator_table,
+		phase_1::{Phase1Output, SparseShiftRows},
 		phase_2::run_sumcheck,
-		prove,
 	},
 };
 use binius_transcript::ProverTranscript;
@@ -86,7 +85,7 @@ pub fn create_sha256_cs_with_witness(
 }
 
 fn bench_prove_and_verify(c: &mut Criterion) {
-	type F = BinaryField128bGhash;
+	type F = Ghash128b;
 	type P = OptimalPackedB128;
 	let mut rng = rand::rng();
 
@@ -122,8 +121,8 @@ fn bench_prove_and_verify(c: &mut Criterion) {
 		let zero_evals = [F::random(&mut rng)];
 		let bitand_evals = [F::random(&mut rng); 3];
 		let intmul_evals = [F::ZERO; 4];
-		let key_collection = build_key_collection(&cs, InoutSegment::Public);
-		let subspace = BinarySubspace::<AESTowerField8b>::with_dim(Word::LOG_BITS).isomorphic();
+		let key_collection = KeyCollection::build(&cs, InoutSegment::Public);
+		let subspace = BinarySubspace::<Rijndael8b>::with_dim(Word::LOG_BITS).isomorphic();
 
 		let mut group = c.benchmark_group(format!(
 			"shift_reduction_log2_{log_message_len_bytes}_bytes_{message_len_bytes}"
@@ -152,7 +151,7 @@ fn bench_prove_and_verify(c: &mut Criterion) {
 
 				let mut prover_transcript = ProverTranscript::<StdChallenger>::default();
 
-				prove::<F, P, _, _>(
+				shift::prove::<_, P, _, _>(
 					&key_collection,
 					value_vec.public(),
 					value_vec.non_public(),
@@ -166,7 +165,7 @@ fn bench_prove_and_verify(c: &mut Criterion) {
 					&mut prover_transcript,
 					&alloc,
 				)
-			})
+			});
 		});
 
 		// Pre-run the prover to get the transcript for verifier benchmarking
@@ -188,7 +187,7 @@ fn bench_prove_and_verify(c: &mut Criterion) {
 
 		let mut prover_transcript = ProverTranscript::<StdChallenger>::default();
 
-		prove::<F, P, _, _>(
+		shift::prove::<_, P, _, _>(
 			&key_collection,
 			value_vec.public(),
 			value_vec.non_public(),
@@ -225,7 +224,7 @@ fn bench_prove_and_verify(c: &mut Criterion) {
 					&mut verifier_transcript,
 				)
 				.unwrap();
-			})
+			});
 		});
 	}
 }
@@ -234,7 +233,7 @@ fn bench_prove_and_verify(c: &mut Criterion) {
 /// `intmul/phases` breakdown. Each of the five phase functions is timed on its own, sharing one
 /// expensive circuit / witness / key-collection setup.
 fn bench_shift_phases(c: &mut Criterion) {
-	type F = BinaryField128bGhash;
+	type F = Ghash128b;
 	type P = OptimalPackedB128;
 	let mut rng = rand::rng();
 
@@ -263,15 +262,15 @@ fn bench_shift_phases(c: &mut Criterion) {
 	let bitand_evals = [F::random(&mut rng); 3];
 	let intmul_evals = [F::ZERO; 4];
 
-	let key_collection = build_key_collection(&cs, InoutSegment::Public);
+	let key_collection = KeyCollection::build(&cs, InoutSegment::Public);
 	// The phase functions take each segment as the circuit declares it: `build_g` zips the
-	// words with their key ranges and `fold_words` pads each fold to `log2_ceil(len)` variables.
+	// words with their key ranges, and each fold pads to `log2_ceil(len)` variables.
 	let public_words = value_vec.public();
 	let hidden_words = value_vec.non_public();
-	let subspace = BinarySubspace::<AESTowerField8b>::with_dim(Word::LOG_BITS).isomorphic();
+	let subspace = BinarySubspace::<Rijndael8b>::with_dim(Word::LOG_BITS).isomorphic();
 
-	// Prepare the operator data. Lambda sampling is cheap and not part of any benched phase, so a
-	// random lambda (rather than one drawn from a transcript) yields realistic-magnitude data.
+	// Prepare the operator data. Sampling is cheap and not part of any benched phase, so a
+	// throwaway transcript stands in for the proving one and yields realistic-magnitude data.
 	// SHA256 has no BMUL constraints, so that one is a zero claim at an empty point, matching the
 	// real prover (`prove.rs` `None` branch).
 	let prepared = OperatorClaims {
@@ -292,18 +291,26 @@ fn bench_shift_phases(c: &mut Criterion) {
 		},
 		binmul: OperatorData::zero_claim(r_zhat_prime),
 	}
-	.prepare(|| F::random(&mut rng));
+	.prepare(&mut ProverTranscript::<StdChallenger>::default());
 
-	// The phases are sequential and stateful: each consumes the previous one's outputs. Rather than
-	// re-deriving predecessors inside each phase's per-iteration setup, advance the protocol once
-	// here (with a throwaway transcript) to capture each phase's inputs; the setup closures below
-	// then only clone what a phase consumes by value. The specific transcript challenges do not
-	// change the work a phase performs.
-	// `build_g` runs per key segment; the full g multilinear is the two segments' entries
-	// concatenated, as `prove_phase_1` assembles them.
+	// The phases are sequential and stateful: each one consumes the previous phase's outputs.
+	//
+	// Rather than re-deriving predecessors inside each phase's own per-iteration setup, the
+	// protocol runs once here, ahead of time, with a throwaway transcript, to capture each
+	// phase's inputs.
+	// The benchmark closures below then only clone what a phase consumes by value.
+	// The specific transcript challenges do not change the work a phase performs, so reusing
+	// them here does not bias any of the timings below.
+	//
+	// The witness-and-batching multilinear is built once per key segment; the combined
+	// multilinear is the two segments' rows concatenated.
 	let build_combined_g = || {
-		let public = build_g::<F, P>(public_words, &key_collection.public, &prepared);
-		let hidden = build_g::<F, P>(hidden_words, &key_collection.hidden, &prepared);
+		let public = key_collection
+			.public
+			.build_g::<F, P>(public_words, &prepared);
+		let hidden = key_collection
+			.hidden
+			.build_g::<F, P>(hidden_words, &prepared);
 		SparseShiftRows::from_segments([
 			(&public, &key_collection.public.dense_shift_enc),
 			(&hidden, &key_collection.hidden.dense_shift_enc),
@@ -311,7 +318,7 @@ fn bench_shift_phases(c: &mut Criterion) {
 	};
 
 	let g = build_combined_g();
-	let oblong_weights = lagrange_evals(&subspace, prepared.bitand.r_zhat_prime);
+	let oblong_weights = subspace.lagrange_evals_buffer(prepared.bitand.r_zhat_prime);
 	let Phase1Output {
 		r_j,
 		inner: inner_shift,
@@ -321,8 +328,7 @@ fn bench_shift_phases(c: &mut Criterion) {
 		g_eval: _,
 	} = {
 		let mut transcript = ProverTranscript::<StdChallenger>::default();
-		run_phase_1_sumcheck::<F, P, _, _>(
-			g.clone(),
+		g.clone().run_phase_1_sumcheck(
 			oblong_weights.as_ref(),
 			prepared.batched_eval(),
 			&mut transcript,
@@ -333,11 +339,11 @@ fn bench_shift_phases(c: &mut Criterion) {
 	// reduce their factors to, so a stand-in value serves.
 	let shift_ind_eval = F::random(&mut rng);
 	let r_j_tensor = eq_ind_partial_eval::<F>(&r_j);
-	let public_folded = fold_words::<F, P, _>(&GlobalAllocator, public_words, r_j_tensor.as_ref());
-	let hidden_folded = fold_words::<F, P, _>(&GlobalAllocator, hidden_words, r_j_tensor.as_ref());
-	let (public_monster, hidden_monster) = build_monster_segments::<F, P, _>(
+	let folder = BitAxisFolder::new(r_j_tensor.as_ref());
+	let public_folded = folder.fold::<P, _>(&GlobalAllocator, public_words);
+	let hidden_folded = folder.fold::<P, _>(&GlobalAllocator, hidden_words);
+	let (public_monster, hidden_monster) = key_collection.build_monster_segments::<F, P, _>(
 		&GlobalAllocator,
-		&key_collection,
 		&prepared,
 		shift_ind_eval,
 		&inner_shift,
@@ -347,8 +353,12 @@ fn bench_shift_phases(c: &mut Criterion) {
 	let mut group = c.benchmark_group("shift_reduction_phases");
 	group.sample_size(10);
 
-	// Phase 1. `build_g` / `shift_operator_table` take their inputs by reference, so no
-	// per-iteration clone is needed; `run_phase_1_sumcheck` consumes `g` by value.
+	// Phase 1.
+	//
+	// The row-building and weight-table steps take their inputs by reference.
+	// So neither needs a per-iteration clone.
+	// The sumcheck step consumes the row list by value, so its benchmark clones it once per
+	// iteration instead.
 	group.bench_function("phase1_build_g_parts", |b| {
 		b.iter(&build_combined_g);
 	});
@@ -360,8 +370,7 @@ fn bench_shift_phases(c: &mut Criterion) {
 			|| g.clone(),
 			|g| {
 				let mut transcript = ProverTranscript::<StdChallenger>::default();
-				run_phase_1_sumcheck::<F, P, _, _>(
-					g,
+				g.run_phase_1_sumcheck(
 					oblong_weights.as_ref(),
 					prepared.batched_eval(),
 					&mut transcript,
@@ -372,13 +381,12 @@ fn bench_shift_phases(c: &mut Criterion) {
 		);
 	});
 
-	// Phase 2. `build_monster_segments` takes its inputs by reference; `run_sumcheck` consumes
-	// its buffers and `r_j` by value.
+	// Phase 2 builds its monster segments from its inputs by reference; the sumcheck that
+	// follows consumes its buffers and challenge point by value.
 	group.bench_function("phase2_build_monster_segments", |b| {
 		b.iter(|| {
-			build_monster_segments::<F, P, _>(
+			key_collection.build_monster_segments::<F, P, _>(
 				&GlobalAllocator,
-				&key_collection,
 				&prepared,
 				shift_ind_eval,
 				&inner_shift,

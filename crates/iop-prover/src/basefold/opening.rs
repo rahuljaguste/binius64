@@ -23,10 +23,10 @@ use crate::{fri::FRIFoldProver, merkle_channel::MerkleIPProverChannel};
 /// A prior batched sumcheck reduced the `k` masked opening claims to per-oracle point-evaluation
 /// claims `π_i'(ρ_i) = α_i` at a shared point `r ∈ K^𝐧` (`𝐧 = max_i n_i`). The caller has collapsed
 /// the oracle-index variables up front at sampled batching challenges `r'` into a single combined
-/// multilinear `𝛑(X) = Σ_i e[i]·π_i^↑(X)`, `e = eq_ind_partial_eval(r')` (passed as `witness`),
-/// with target `s' = 𝛑(r)`. Here we run the degree-1 MLE-check on `𝛑` against `r`, interleaved with
-/// the FRI codeword built (via [`FRIFoldProver::new_batch`]) from the `k` committed interleaved
-/// `[π_i ‖ ω_i]` codewords.
+/// multilinear `𝛑(X) = Σ_i e[i]·π_i^↑(X)`, `e` the indicator expanded at `r'` (passed as
+/// `witness`), with target `s' = 𝛑(r)`. Here we run the degree-1 MLE-check on `𝛑` against `r`,
+/// interleaved with the FRI codeword built (via [`FRIFoldProver::new_batch`]) from the `k`
+/// committed interleaved `[π_i ‖ ω_i]` codewords.
 ///
 /// ## Arguments
 ///
@@ -182,7 +182,7 @@ mod test {
 			&fri_params,
 			0,
 			&ntt,
-			witness.to_ref(),
+			witness.as_view(),
 			&mut commit_rng,
 			&GlobalAllocator,
 		);
@@ -193,7 +193,7 @@ mod test {
 				&mut prover_transcript,
 				merkle_prover,
 			);
-		let codeword_commitment = prover_channel.send_merkle_commitment(codeword.to_ref(), 2);
+		let codeword_commitment = prover_channel.send_merkle_commitment(codeword.as_view(), 2);
 
 		// Sample the masking challenge γ and form π' = (1-γ)·witness + γ·mask.
 		let batch_challenge: F = IPProverChannel::sample(&mut prover_channel);

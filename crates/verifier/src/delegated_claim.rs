@@ -26,11 +26,11 @@ use binius_core::{
 	constraint_system::{ConstraintSystem, InoutSegment},
 	word::Word,
 };
-use binius_field::BinaryField128bGhash as B128;
+use binius_field::Ghash128b as B128;
 
 use crate::{
 	deployment::PinnedConstraintSystem,
-	protocols::shift::{MonsterEvalLayout, evaluate_monster},
+	monster_eval::{MonsterEvalLayout, evaluate_monster},
 };
 
 /// Why a delegated claim was not discharged.

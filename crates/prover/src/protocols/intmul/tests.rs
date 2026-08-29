@@ -3,7 +3,7 @@
 
 use binius_compute::GlobalAllocator;
 use binius_core::word::Word;
-use binius_field::{BinaryField128bGhash, PackedBinaryGhash2x128b, Random};
+use binius_field::{Ghash128b, PackedBinaryGhash2x128b, Random};
 use binius_iop::channel::{OracleSpec, naive::NaiveVerifierChannel};
 use binius_iop_prover::channel::naive::NaiveProverChannel;
 use binius_math::{inner_product::inner_product_buffers, multilinear::eq::eq_ind_partial_eval};
@@ -23,9 +23,9 @@ use super::{
 	prove::{IntMulProver, prove},
 	witness::Witness,
 };
-use crate::fold_word::fold_words;
+use crate::fold_word::BitAxisFolder;
 
-type F = BinaryField128bGhash;
+type F = Ghash128b;
 type P = PackedBinaryGhash2x128b;
 
 pub fn evaluate_witness(words: &[Word], eval_point: &[F]) -> F {
@@ -34,7 +34,7 @@ pub fn evaluate_witness(words: &[Word], eval_point: &[F]) -> F {
 	let suffix_tensor = eq_ind_partial_eval::<F>(suffix);
 
 	let partially_folded_witness =
-		fold_words::<_, F, _>(&GlobalAllocator, words, prefix_tensor.as_ref());
+		BitAxisFolder::new(prefix_tensor.as_ref()).fold::<F, _>(&GlobalAllocator, words);
 
 	inner_product_buffers(&partially_folded_witness, &suffix_tensor)
 }

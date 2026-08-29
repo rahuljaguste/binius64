@@ -85,7 +85,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use binius_core::word::Word;
-use binius_field::{BinaryField128bGhash as B128, Field, util::FieldFn};
+use binius_field::{Field, Ghash128b as B128, util::FieldFn};
 use binius_iop::{
 	basefold::channel::{BaseFoldOracle, BaseFoldVerifierChannel},
 	channel::{IOPVerifierChannel, OracleSpec, TransparentEvalFn},
@@ -98,7 +98,6 @@ use binius_spartan_frontend::{
 use binius_spartan_verifier::{
 	Error as SpartanError, IOPVerifier as SpartanIOPVerifier, wrapper::circuit_elem::CircuitElem,
 };
-
 use binius_verifier::protocols::shift::WiringEvalClaim;
 
 use crate::{

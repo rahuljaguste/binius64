@@ -190,13 +190,13 @@ where
 		// Compute b_leaves as concatenated leaves for prodcheck; the variable base is the `a` root.
 		let variable_base_tree_scope =
 			tracing::debug_span!("Compute variable-base prodcheck layers").entered();
-		let b_leaves = compute_b_leaves(alloc, a_root.to_ref(), b);
+		let b_leaves = compute_b_leaves(alloc, a_root.as_view(), b);
 		// The prodcheck prover folds its leaf layer in place, and phase 1 reads the leaves again
 		// afterwards, so the prover gets a clone.
 		let (b_prodcheck, b_root) = ProdcheckProver::new(
 			Word::LOG_BITS,
 			alloc,
-			FieldBuffer::clone_from_slice(alloc, b_leaves.to_ref()),
+			FieldBuffer::from_view_in(alloc, b_leaves.as_view()),
 		);
 		drop(variable_base_tree_scope);
 
@@ -530,7 +530,7 @@ mod tests {
 		// (`c_lo_root * c_hi_root`); this equality is what lets the prover reuse `b_root` in place
 		// of a separately stored `c_root`.
 		let c_root = buffer_bivariate_product(witness.c_lo_root(), witness.c_hi_root());
-		assert_eq!(witness.b_root().to_ref(), c_root.to_ref());
+		assert_eq!(witness.b_root().as_view(), c_root.as_view());
 	}
 
 	#[test]
@@ -592,10 +592,10 @@ mod tests {
 	/// parallel path (`n_vars >= P::LOG_WIDTH`) and the scalar fallback (`n_vars < P::LOG_WIDTH`).
 	#[test]
 	fn compute_b_leaves_matches_spec() {
-		use binius_field::{BinaryField128bGhash, Random, arithmetic_traits::Square};
+		use binius_field::{Ghash128b, Random, arithmetic_traits::Square};
 		use rand::prelude::*;
 
-		type F = BinaryField128bGhash;
+		type F = Ghash128b;
 
 		let mut rng = StdRng::seed_from_u64(1);
 		// `Packed128b` has `LOG_WIDTH == 2`: `n_vars = 0` exercises the scalar fallback and
@@ -610,7 +610,7 @@ mod tests {
 				.map(|_| Word::from_u64(rng.random()))
 				.collect::<Vec<_>>();
 
-			let leaves = compute_b_leaves::<_, F, P>(&GlobalAllocator, bases.to_ref(), &exponents);
+			let leaves = compute_b_leaves::<_, F, P>(&GlobalAllocator, bases.as_view(), &exponents);
 
 			for (i, &base0) in base_scalars.iter().enumerate() {
 				let mut base = base0;
@@ -636,10 +636,10 @@ mod tests {
 	/// path.
 	#[test]
 	fn power_table_matches_sequential() {
-		use binius_field::{BinaryField128bGhash, Random};
+		use binius_field::{Ghash128b, Random};
 		use rand::prelude::*;
 
-		type F = BinaryField128bGhash;
+		type F = Ghash128b;
 
 		let mut rng = StdRng::seed_from_u64(2);
 		let base = F::random(&mut rng);

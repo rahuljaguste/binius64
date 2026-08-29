@@ -30,15 +30,15 @@
 //!
 //! ## Wires are indices
 //!
-//! [`CircuitBuilder::Wire`] must be [`Copy`], and [`SymbolicElem`] is not — it carries a weak handle
-//! to the shared builder. So the elements live here and a wire is an index into them. That also
-//! keeps [`SymbolicElem`]'s constant folding, which matters: the Spartan verifier multiplies by
-//! eq-indicator terms and Lagrange weights that are frequently zero or one at build time, and
+//! [`CircuitBuilder::Wire`] must be [`Copy`], and [`SymbolicElem`] is not — it carries a weak
+//! handle to the shared builder. So the elements live here and a wire is an index into them. That
+//! also keeps [`SymbolicElem`]'s constant folding, which matters: the Spartan verifier multiplies
+//! by eq-indicator terms and Lagrange weights that are frequently zero or one at build time, and
 //! folding those away is the difference between recording a multiplication and recording nothing.
 
 use std::rc::Rc;
 
-use binius_field::{BinaryField128bGhash as B128, Field};
+use binius_field::{Field, Ghash128b as B128};
 use binius_spartan_frontend::circuit_builder::CircuitBuilder;
 
 use crate::{shared::Shared, symbolic::SymbolicElem};

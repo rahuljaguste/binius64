@@ -37,7 +37,7 @@ pub fn encode_interleaved<F, P, NTT, A>(
 	params: &FRIParams<F>,
 	oracle_index: usize,
 	ntt: &NTT,
-	message: FieldSlice<P>,
+	message: FieldSlice<'_, P>,
 	alloc: &A,
 ) -> FieldBuffer<P, A::Vec<P>>
 where
@@ -73,7 +73,7 @@ where
 	)
 	.entered();
 
-	rs_code.encode_batch(ntt, message.to_ref(), log_batch_size, alloc)
+	rs_code.encode_batch(ntt, message.as_view(), log_batch_size, alloc)
 }
 
 /// Output of [`encode_masked`]: the interleaved (message ‖ mask) codeword and the generated mask.
@@ -108,7 +108,7 @@ pub fn encode_masked<F, P, NTT, A>(
 	params: &FRIParams<F>,
 	oracle_index: usize,
 	ntt: &NTT,
-	message: FieldSlice<P>,
+	message: FieldSlice<'_, P>,
 	mut rng: impl CryptoRng,
 	alloc: &A,
 ) -> MaskedCodeword<P, A::Vec<P>>
@@ -167,7 +167,7 @@ where
 	};
 	let combined = FieldBuffer::new(log_len + 1, combined_values);
 
-	let codeword = encode_interleaved(params, oracle_index, ntt, combined.to_ref(), alloc);
+	let codeword = encode_interleaved(params, oracle_index, ntt, combined.as_view(), alloc);
 
 	MaskedCodeword { codeword, mask }
 }
@@ -175,7 +175,7 @@ where
 #[cfg(test)]
 mod tests {
 	use binius_compute::GlobalAllocator;
-	use binius_field::{BinaryField128bGhash as B128, PackedBinaryGhash1x128b};
+	use binius_field::{Ghash128b as B128, PackedBinaryGhash1x128b};
 	use binius_hash::StdHashSuite;
 	use binius_iop::fri::FRIParams;
 	use binius_math::{
@@ -219,7 +219,7 @@ mod tests {
 		let message = random_field_buffer::<P>(&mut rng, log_dim);
 
 		let output: MaskedCodeword<P> =
-			encode_masked(&params, 0, &ntt, message.to_ref(), &mut rng, &GlobalAllocator);
+			encode_masked(&params, 0, &ntt, message.as_view(), &mut rng, &GlobalAllocator);
 
 		// Verify mask has correct dimensions.
 		assert_eq!(output.mask.log_len(), log_dim);

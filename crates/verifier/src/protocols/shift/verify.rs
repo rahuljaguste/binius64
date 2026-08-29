@@ -14,6 +14,7 @@ use binius_ip::{
 };
 use binius_math::{
 	BinarySubspace,
+	inner_product::inner_product,
 	line::extrapolate_line,
 	multilinear::{
 		eq::{
@@ -22,14 +23,15 @@ use binius_math::{
 		},
 		evaluate::evaluate_inplace_scalars,
 	},
-	univariate::{evaluate_univariate, lagrange_evals_scalars},
+	univariate::EvaluationDomain,
 };
 use getset::Getters;
+use itertools::chain;
 
 use super::{
-	BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, LOG_SHIFT_COUNT, OperationEvalFn, SHIFT_COUNT,
-	SHIFT_LOG_VARS, ShiftScalars, ZERO_ARITY, encode_operation_input, error::Error,
-	shift_ind::evaluate_shift_inds,
+	BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, LOG_MAX_ARITY, LOG_OPERATION_COUNT, LOG_SHIFT_COUNT,
+	OPERATION_COUNT, OperationEvalFn, SHIFT_COUNT, SHIFT_LOG_VARS, WiringWeights, ZERO_ARITY,
+	error::Error, shift_ind::evaluate_shift_inds,
 };
 
 /// Evaluates the bit-level multilinear extension of a word slice at the point `r_j ++ r_y`.
@@ -87,12 +89,20 @@ impl<F: FieldOps, const ARITY: usize> OperatorData<F, ARITY> {
 		Self { r_x_prime, evals }
 	}
 
-	// Batching is scaled by random lambda and therefore this batched
-	// evaluation claim can be added to other batched evaluation claims
-	// without further random scaling.
-	fn batched_eval(&self, lambda: F) -> F {
-		let eval = evaluate_univariate(&self.evals, &lambda);
-		lambda * eval
+	/// The operand claims collapsed into one value by the operand-axis equality tensor.
+	///
+	/// Operand `m` is weighted by `operand_weights[m]`. Combining the four operations is the
+	/// caller's step: their weights are distinct entries of the operation-axis tensor, so the
+	/// four values this returns pair with it as an inner product.
+	///
+	/// ## Preconditions
+	///
+	/// * `operand_weights` has at least `ARITY` entries; the slots above the arity name no claim.
+	fn batched_eval(&self, operand_weights: &[F]) -> F {
+		assert!(operand_weights.len() >= ARITY); // precondition
+		iter::zip(&self.evals, operand_weights)
+			.map(|(eval, weight)| eval.clone() * weight)
+			.sum()
 	}
 }
 
@@ -103,14 +113,12 @@ impl<F: FieldOps, const ARITY: usize> OperatorData<F, ARITY> {
 /// verification steps including PCS verification.
 #[derive(Debug, Getters)]
 pub struct VerifyOutput<F> {
-	/// Random coefficient for batching ZERO constraint evaluations.
-	zero_lambda: F,
-	/// Random coefficient for batching AND constraint evaluations.
-	bitand_lambda: F,
-	/// Random coefficient for batching IMUL constraint evaluations.
-	intmul_lambda: F,
-	/// Random coefficient for batching BMUL constraint evaluations.
-	binmul_lambda: F,
+	/// The challenges whose equality indicator weights each operation in the batch (length
+	/// [`LOG_OPERATION_COUNT`]).
+	operation_batch_challenges: Vec<F>,
+	/// The challenges whose equality indicator weights each operand position, shared by the four
+	/// operations (length [`LOG_MAX_ARITY`]).
+	operand_batch_challenges: Vec<F>,
 	/// Challenge point for the witness bit index (length `Word::LOG_BITS`).
 	pub r_j: Vec<F>,
 	/// Challenge point for the inner shift's amount variables (length `Word::LOG_BITS`).
@@ -161,8 +169,8 @@ impl<F> VerifyOutput<F> {
 /// Verifies the shift protocol with a single sumcheck.
 ///
 /// # Protocol Overview
-/// 1. **Sampling Phase**: Samples random lambda coefficients for batching bitand, intmul and binmul
-///    evaluation claims across operands.
+/// 1. **Sampling Phase**: Samples the two challenge vectors whose equality indicators batch the
+///    four operations' evaluation claims across operands.
 /// 2. **Sumcheck**: Verifies the batched evaluation claim over all `SHIFT_LOG_VARS +
 ///    log_word_count` variables of the claim, degree 2 in each. A shifted value index names two
 ///    shifts applied in sequence, and the rounds peel them from the output end inward: the outer
@@ -204,15 +212,26 @@ where
 	F: BinaryField,
 	C: IPVerifierChannel<F>,
 {
-	let zero_lambda = channel.sample();
-	let bitand_lambda = channel.sample();
-	let intmul_lambda = channel.sample();
-	let binmul_lambda = channel.sample();
+	// SOUNDNESS: the prover draws these in the same order.
+	let operation_batch_challenges = channel.sample_many(LOG_OPERATION_COUNT);
+	let operand_batch_challenges = channel.sample_many(LOG_MAX_ARITY);
 
-	let eval = zero_data.batched_eval(zero_lambda.clone())
-		+ bitand_data.batched_eval(bitand_lambda.clone())
-		+ intmul_data.batched_eval(intmul_lambda.clone())
-		+ binmul_data.batched_eval(binmul_lambda.clone());
+	// A claim's batching weight is the product of the two axes' equality indicators, so the two
+	// expansions factor it: the operand tensor batches one operation's own claims, and the
+	// operation tensor combines the four. The operation weights are indexed in the order the four
+	// operator arguments are declared.
+	let operation_weights = eq_ind_partial_eval_scalars(&operation_batch_challenges);
+	let operand_weights = eq_ind_partial_eval_scalars(&operand_batch_challenges);
+
+	let eval = inner_product(
+		operation_weights,
+		[
+			zero_data.batched_eval(&operand_weights),
+			bitand_data.batched_eval(&operand_weights),
+			intmul_data.batched_eval(&operand_weights),
+			binmul_data.batched_eval(&operand_weights),
+		],
+	);
 
 	// The sumcheck runs over the witness as well: the public segment in the low half-cube and
 	// the hidden segment in the high half-cube, selected by the top word-index variable. Each
@@ -249,10 +268,8 @@ where
 	let witness_eval = channel.recv_one()?;
 
 	Ok(VerifyOutput {
-		zero_lambda,
-		bitand_lambda,
-		intmul_lambda,
-		binmul_lambda,
+		operation_batch_challenges,
+		operand_batch_challenges,
 		r_j,
 		r_y,
 		r_segment,
@@ -300,6 +317,10 @@ where
 /// from the prover and reduces it onto the packed public segment, so a prover that used different
 /// public values fails there rather than here.
 ///
+/// `r_x_primes` holds the four operations' sumcheck challenge points, ordered as the operators are
+/// declared: zero, bitand, intmul, binmul. Only the points enter here; the evaluation claims they
+/// carry are [`verify`]'s to batch.
+///
 /// # Errors
 ///
 /// - `Error::VerificationFailure` if the evaluation equation doesn't hold
@@ -309,10 +330,7 @@ pub fn check_eval<'a, F, C>(
 	constraint_system: &'a ConstraintSystem,
 	inout: InoutSegment,
 	public_eval: C::Elem,
-	zero_data: &OperatorData<C::Elem, ZERO_ARITY>,
-	bitand_data: &OperatorData<C::Elem, BITAND_ARITY>,
-	intmul_data: &OperatorData<C::Elem, INTMUL_ARITY>,
-	binmul_data: &OperatorData<C::Elem, BINMUL_ARITY>,
+	r_x_primes: [&[C::Elem]; OPERATION_COUNT],
 	subspace: &BinarySubspace<F>,
 	r_zhat_prime: &C::Elem,
 	output: &VerifyOutput<C::Elem>,
@@ -324,10 +342,8 @@ where
 	C::Elem: FieldOps<Scalar = F> + From<F>,
 {
 	let VerifyOutput {
-		zero_lambda,
-		bitand_lambda,
-		intmul_lambda,
-		binmul_lambda,
+		operation_batch_challenges,
+		operand_batch_challenges,
 		eval,
 		r_j,
 		r_s_inner,
@@ -346,8 +362,7 @@ where
 	// shift indicators, one per slot of a term's shift sequence. The indicators chain through the
 	// intermediate word — the outer one carries the output bit down to `r_k`, the inner one carries
 	// `r_k` down to the witness bit — which is what makes a sequence of two shifts one index entry.
-	let l_tilde_eval =
-		evaluate_inplace_scalars(lagrange_evals_scalars(subspace, r_zhat_prime), r_i);
+	let l_tilde_eval = evaluate_inplace_scalars(subspace.lagrange_evals(r_zhat_prime), r_i);
 	let outer_ind_eval =
 		evaluate_inplace_scalars(&mut evaluate_shift_inds(r_i, r_k, r_s_outer)[..], r_v_outer);
 	let inner_ind_eval =
@@ -365,69 +380,39 @@ where
 	let monster_eval = l_tilde_eval * shift_ind_eval * wiring_eval.clone();
 
 	// The function the caller checks the claim with, and the flat input it reads. Every entry is a
-	// public-channel-derived element (`bitand_lambda`, `intmul_lambda`, the operator data's
-	// `r_x_prime` vectors, both shift slots' challenges, `r_y`); the constraint system it sums over
-	// is fixed.
+	// public-channel-derived element (the two batching challenge vectors, the four operations'
+	// `r_x_prime` vectors, both shift slots' challenges, `r_y`, and `r_segment` last); the
+	// constraint system it sums over is fixed.
 	let claim = {
-		// The lengths this run observed, and the ones a discharger derives from the constraint
-		// system alone. They must agree: a delegated claim publishes its point as one flat vector,
-		// and the two sides would otherwise read it differently — quietly, since both slicings
-		// produce a field element.
-		let observed = MonsterEvalLayout {
-			zero_r_x_prime_len: zero_data.r_x_prime.len(),
-			bitand_r_x_prime_len: bitand_data.r_x_prime.len(),
-			intmul_r_x_prime_len: intmul_data.r_x_prime.len(),
-			binmul_r_x_prime_len: binmul_data.r_x_prime.len(),
-			r_s_len: r_s_inner.len(),
-			r_v_len: r_v_inner.len(),
-			r_y_len: r_y.len(),
-		};
-		assert_eq!(
-			observed,
-			MonsterEvalLayout::for_constraint_system(constraint_system, inout),
-			"the wiring point's layout must be a function of the constraint system"
-		);
-		// One pair of lengths covers both shift slots, so the outer runs must match the inner
-		// ones — [`WiringEvalFn`] reads the flat slice on that assumption.
-		assert_eq!(r_s_outer.len(), observed.r_s_len);
-		assert_eq!(r_v_outer.len(), observed.r_v_len);
-		let MonsterEvalLayout {
-			zero_r_x_prime_len,
-			bitand_r_x_prime_len,
-			intmul_r_x_prime_len,
-			binmul_r_x_prime_len,
-			r_s_len,
-			r_v_len,
-			r_y_len,
-		} = observed;
+		let r_x_prime_lens = r_x_primes.map(<[_]>::len);
+		let r_s_len = r_s_inner.len();
+		let r_v_len = r_v_inner.len();
+		let r_y_len = r_y.len();
 
-		let inputs: Vec<C::Elem> = iter::once(zero_lambda.clone())
-			.chain(iter::once(bitand_lambda.clone()))
-			.chain(iter::once(intmul_lambda.clone()))
-			.chain(iter::once(binmul_lambda.clone()))
-			.chain(zero_data.r_x_prime.iter().cloned())
-			.chain(bitand_data.r_x_prime.iter().cloned())
-			.chain(intmul_data.r_x_prime.iter().cloned())
-			.chain(binmul_data.r_x_prime.iter().cloned())
-			.chain(r_s_inner.iter().cloned())
-			.chain(r_v_inner.iter().cloned())
-			.chain(r_s_outer.iter().cloned())
-			.chain(r_v_outer.iter().cloned())
-			.chain(r_y.iter().cloned())
-			.chain(iter::once(r_segment.clone()))
-			.collect();
+		let inputs: Vec<C::Elem> = chain!(
+			operation_batch_challenges,
+			operand_batch_challenges,
+			r_x_primes.into_iter().flatten(),
+			r_s_inner,
+			r_v_inner,
+			r_s_outer,
+			r_v_outer,
+			r_y,
+			iter::once(r_segment),
+		)
+		.cloned()
+		.collect();
 
-		let eval_fn = WiringEvalFn {
+		let eval_fn = WiringEvalFn::new(
 			constraint_system,
-			inout,
-			zero_r_x_prime_len,
-			bitand_r_x_prime_len,
-			intmul_r_x_prime_len,
-			binmul_r_x_prime_len,
-			r_s_len,
-			r_v_len,
-			r_y_len,
-		};
+			WiringEvalShape {
+				inout,
+				r_x_prime_lens,
+				r_s_len,
+				r_v_len,
+				r_y_len,
+			},
+		);
 		WiringEvalClaim {
 			eval_fn,
 			inputs,
@@ -487,6 +472,75 @@ impl<F: BinaryField> WiringEvalClaim<'_, F> {
 	}
 }
 
+impl<'a, E> WiringEvalClaim<'a, E> {
+	/// Exports the claim instead of discharging it.
+	///
+	/// Discharging evaluates the wiring multilinear, which walks every constraint of the system.
+	/// Inside a circuit that cost tracks the inner system.
+	/// So a circuit that pays it can never verify a proof of itself.
+	///
+	/// Exporting hands the claim out whole instead.
+	/// It is settled once, natively, where the cost is ordinary.
+	///
+	/// The claim is short.
+	/// Every section of its input is a challenge vector over a padded log-sized index.
+	/// So the input length is logarithmic in the constraint count.
+	///
+	/// # Correctness
+	///
+	/// Nothing is verified here.
+	/// Nothing is verified later either, unless a holder settles the claim.
+	/// A dropped claim is an unchecked constraint.
+	pub fn defer(self) -> DeferredWiringClaim<E> {
+		DeferredWiringClaim {
+			shape: self.eval_fn.shape(),
+			inputs: self.inputs,
+			claimed: self.claimed,
+		}
+	}
+}
+
+/// A wiring claim that was exported rather than discharged.
+///
+/// Holding one is owing a check.
+///
+/// Settling it needs only the constraint system the claim is about, which is public data.
+/// So it can run far from the verifier that raised the claim.
+///
+/// ```text
+///   verify -> claim -> export -> travels as public values -> settled natively at the root
+/// ```
+#[must_use = "a deferred wiring claim that nobody discharges is an unchecked constraint"]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredWiringClaim<E> {
+	/// How the flat input below splits back into its sections.
+	pub shape: WiringEvalShape,
+	/// The point the wiring multilinear is claimed to be evaluated at.
+	pub inputs: Vec<E>,
+	/// The evaluation the prover claims.
+	pub claimed: E,
+}
+
+impl<F: BinaryField> DeferredWiringClaim<F> {
+	/// Settles the claim against the constraint system it is about.
+	///
+	/// The system must be the one the claim was raised over.
+	/// A different one names a different polynomial.
+	/// The check would then be meaningless rather than wrong, so the caller owes that pairing.
+	///
+	/// # Errors
+	///
+	/// Returns an error when the evaluation disagrees with the claim.
+	pub fn check(&self, constraint_system: &ConstraintSystem) -> Result<(), Error> {
+		let eval_fn = WiringEvalFn::new(constraint_system, self.shape);
+		if eval_fn.call_native(&self.inputs) == self.claimed {
+			Ok(())
+		} else {
+			Err(Error::VerificationFailure)
+		}
+	}
+}
+
 impl<E> WiringEvalClaim<'_, E> {
 	/// Discharges the claim over `channel`'s elements: evaluates the wiring multilinear there and
 	/// asserts it equals the claimed value.
@@ -511,189 +565,18 @@ impl<E> WiringEvalClaim<'_, E> {
 	}
 }
 
-/// How the wiring evaluation's point divides into its sections.
-///
-/// Every length is fixed by the constraint system, so anyone holding that can reconstruct the
-/// division without watching a verification run. That is what lets a *delegated* wiring claim be
-/// discharged: the claim publishes its point as one flat vector, and this says how to read it.
-///
-/// [`Self::for_constraint_system`] is the single source of truth, and [`check_eval`] asserts the
-/// lengths it actually observed against it, so the two cannot drift apart silently.
-///
-/// **That guard does not live in this crate's tests.** Every test under `-p binius-verifier` is a
-/// unit test of a helper; none builds a proof, so none reaches [`check_eval`], and a broken
-/// derivation leaves them all green. It is caught by `-p binius-prover` (`prove_verify`, the only
-/// coverage of a non-empty IMUL set) and by `-p binius-recursion`. Run those after touching this.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct MonsterEvalLayout {
-	/// Length of the Zero operator's `r_x_prime` section.
-	pub zero_r_x_prime_len: usize,
-	/// Length of the BitAnd operator's `r_x_prime` section.
-	pub bitand_r_x_prime_len: usize,
-	/// Length of the IntMul operator's `r_x_prime` section.
-	pub intmul_r_x_prime_len: usize,
-	/// Length of the BinMul operator's `r_x_prime` section.
-	pub binmul_r_x_prime_len: usize,
-	/// Length of each `r_s` section (one shift slot's amount challenges). The point carries two
-	/// such runs — inner, then outer — of this same length.
-	pub r_s_len: usize,
-	/// Length of each `r_v` section (one shift slot's variant challenges); likewise one run per
-	/// slot.
-	pub r_v_len: usize,
-	/// Length of the `r_y` section (the column challenges).
-	pub r_y_len: usize,
-}
-
-impl MonsterEvalLayout {
-	/// Derives the division from the constraint system the evaluation is over.
-	pub const fn for_constraint_system(cs: &ConstraintSystem, inout: InoutSegment) -> Self {
-		// An absent constraint set contributes an empty point: the reduction hands
-		// `OperatorData::new(Vec::new(), ..)` through in that case, and `zero::reduction_point`
-		// returns exactly `log_zero_constraints` coordinates.
-		const fn or_zero(log: Option<usize>) -> usize {
-			match log {
-				Some(log) => log,
-				None => 0,
-			}
-		}
-		Self {
-			zero_r_x_prime_len: or_zero(cs.log_zero_constraints()),
-			bitand_r_x_prime_len: or_zero(cs.log_and_constraints()),
-			intmul_r_x_prime_len: or_zero(cs.log_imul_constraints()),
-			binmul_r_x_prime_len: or_zero(cs.log_bmul_constraints()),
-			// The sumcheck point runs word index (with the segment selector on top), the three bit
-			// indices, then the inner and outer shift slots. Each slot is an amount run of
-			// `Word::LOG_BITS` with a variant run above it; one pair of lengths covers both slots.
-			r_s_len: Word::LOG_BITS,
-			r_v_len: LOG_SHIFT_COUNT - Word::LOG_BITS,
-			// `r_y` spans the word index with its top coordinate — the segment selector — removed.
-			r_y_len: cs.log_segment_words(inout),
-		}
-	}
-
-	/// How many field elements the flat point holds.
-	///
-	/// Four scaling challenges, the four operator points, the two shift slots' challenge runs, the
-	/// word-index run, and the segment selector. A discharger needs this to find where a published
-	/// claim begins.
-	pub const fn point_len(&self) -> usize {
-		4 + self.zero_r_x_prime_len
-			+ self.bitand_r_x_prime_len
-			+ self.intmul_r_x_prime_len
-			+ self.binmul_r_x_prime_len
-			+ 2 * (self.r_s_len + self.r_v_len)
-			+ self.r_y_len
-			+ 1
-	}
-}
-
-/// Evaluates the constraint system's wiring multilinear at a point, natively.
-///
-/// The wiring multilinear is the monster with the three bit-index factors divided out — exactly
-/// what [`WiringEvalFn`] computes and what a [`WiringEvalClaim`] claims a value of.
-///
-/// This is the check a delegated claim needs. A recursion circuit that takes the value as an input
-/// rather than computing it publishes the point alongside it; running this over that point and
-/// comparing is what ties the value back to the function it is supposed to be the value of.
-///
-/// `point` is the flat input vector the claim published, in the order [`check_eval`] assembles it.
-/// Returns `None` if it is not the length this constraint system's layout calls for.
-pub fn evaluate_monster<F: BinaryField>(
-	constraint_system: &ConstraintSystem,
-	inout: InoutSegment,
-	point: &[F],
-) -> Option<F> {
-	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
-	if point.len() != layout.point_len() {
-		return None;
-	}
-	Some(WiringEvalFn::from_layout(constraint_system, inout, layout).call_native(point))
-}
-
-/// One explicit weight per operand slot of each operation, for [`evaluate_monster_basis`].
-///
-/// The wiring evaluation derives these from its four lambdas — slot `k` of an operation carries
-/// `lambda^(k+1)` — so they never appear in its published point. A batched delegated-claim check
-/// needs them free: at its sumcheck's terminal point the operand axis carries equality-indicator
-/// weights, and isolating one operation means zero weights for the others.
-#[derive(Clone, Debug)]
-pub struct MonsterOperandScalars<F> {
-	/// The Zero operation's slot weights, `ZERO_ARITY` of them.
-	pub zero: Vec<F>,
-	/// The BitAnd operation's slot weights, `BITAND_ARITY` of them.
-	pub bitand: Vec<F>,
-	/// The IntMul operation's slot weights, `INTMUL_ARITY` of them.
-	pub intmul: Vec<F>,
-	/// The BinMul operation's slot weights, `BINMUL_ARITY` of them.
-	pub binmul: Vec<F>,
-}
-
-/// Evaluates the wiring multilinear with explicit per-slot operand weights, natively.
-///
-/// This is [`evaluate_monster`] with the lambda fan-out replaced: instead of raising each
-/// operation's lambda to one power per operand slot, the slots take the weights the caller passes.
-/// With `operand_scalars` holding each lambda's powers the two functions agree exactly, which
-/// `evaluate_monster_basis_with_lambda_powers_is_evaluate_monster` pins.
-///
-/// A batched delegated-claim check calls this at its sumcheck's terminal point: the point's four
-/// lambda slots are dead (pass zeros), the slot weights carry the operand-axis equality
-/// indicator scaled per operation, and operations outside the batch's current claim carry zero
-/// weights. Everything else — the section layout, the segment cut of the word-index tensor, the
-/// shift-scalar tables — is exactly the wiring evaluation's own.
-///
-/// Returns `None` if the point is not the length this constraint system's layout calls for.
-pub fn evaluate_monster_basis<F: BinaryField>(
-	constraint_system: &ConstraintSystem,
-	inout: InoutSegment,
-	point: &[F],
-	operand_scalars: &MonsterOperandScalars<F>,
-) -> Option<F> {
-	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
-	if point.len() != layout.point_len() {
-		return None;
-	}
-	Some(
-		WiringEvalFn::from_layout(constraint_system, inout, layout)
-			.call_native_with_operand_scalars(point, operand_scalars),
-	)
-}
-
-/// [`evaluate_monster_basis`] over any channel element type.
-///
-/// A batched discharge running over a circuit-building channel needs the basis as element
-/// arithmetic rather than as a native pass; this is the same evaluation with the base field's
-/// `WideMul` fast path traded for genericity. The two agree exactly, which the native/generic
-/// equivalence tests on [`OperationEvalFn`] pin one operation at a time.
-pub fn evaluate_monster_basis_in<F, E>(
-	constraint_system: &ConstraintSystem,
-	inout: InoutSegment,
-	point: &[E],
-	operand_scalars: &MonsterOperandScalars<E>,
-) -> Option<E>
-where
-	F: BinaryField,
-	E: FieldOps<Scalar = F> + From<F>,
-{
-	let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
-	if point.len() != layout.point_len() {
-		return None;
-	}
-	Some(
-		WiringEvalFn::from_layout(constraint_system, inout, layout)
-			.call_with_operand_scalars(point, operand_scalars),
-	)
-}
-
 /// The wiring multilinear evaluation, as a [`FieldFn`] over public-channel-derived inputs.
 ///
 /// The inputs are the flat concatenation of these sections, in order:
 ///
 /// ```text
-/// zero_lambda | bitand_lambda | intmul_lambda | binmul_lambda | zero_r_x_prime.. | bitand_r_x_prime.. | intmul_r_x_prime.. | binmul_r_x_prime.. | r_s_inner.. | r_v_inner.. | r_s_outer.. | r_v_outer.. | r_y..
+/// operation_batch_challenges.. | operand_batch_challenges.. | zero_r_x_prime.. | bitand_r_x_prime.. | intmul_r_x_prime.. | binmul_r_x_prime.. | r_s_inner.. | r_v_inner.. | r_s_outer.. | r_v_outer.. | r_y.. | r_segment
 /// ```
 ///
 /// The stored lengths recover each variable-length section from that flat slice. Both shift slots
-/// have the same shape, so one pair of lengths covers the two.
+/// have the same shape, so one pair of lengths covers the two. `r_segment` is the single element
+/// after them all: it is the top word-index coordinate, and it has no stored length because it is
+/// always one element.
 ///
 /// The bit-index factors every shift scalar is scaled by are left out: they depend on prover
 /// messages, so [`check_eval`] multiplies them in outside.
@@ -701,16 +584,28 @@ where
 pub struct WiringEvalFn<'a> {
 	/// The AND, IMUL and BMUL constraints whose monster multilinears are evaluated.
 	constraint_system: &'a ConstraintSystem,
+	/// How the flat input splits back into its sections.
+	shape: WiringEvalShape,
+}
+
+/// How a wiring claim's flat input splits back into its sections.
+///
+/// Every length here is fixed by the constraint system and the reduction over it.
+/// None is read off a prover message.
+///
+/// So one shape covers every proof of one shape, at no per-proof cost.
+/// That is what lets a claim be settled away from the run that raised it.
+///
+/// The fields are private on purpose.
+/// A hand-built shape could disagree with the inputs it reads.
+/// The mismatch would surface as a wrong evaluation, not an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WiringEvalShape {
 	/// Which segment holds the inout values, which fixes where the word-index tensor is cut.
 	inout: InoutSegment,
-	/// Length of the Zero operator's `r_x_prime` section.
-	zero_r_x_prime_len: usize,
-	/// Length of the BitAnd operator's `r_x_prime` section.
-	bitand_r_x_prime_len: usize,
-	/// Length of the IntMul operator's `r_x_prime` section.
-	intmul_r_x_prime_len: usize,
-	/// Length of the BinMul operator's `r_x_prime` section.
-	binmul_r_x_prime_len: usize,
+	/// Length of each operator's `r_x_prime` section, ordered as the operators are declared:
+	/// zero, bitand, intmul, binmul.
+	r_x_prime_lens: [usize; OPERATION_COUNT],
 	/// Length of each `r_s` section (one shift slot's amount challenges).
 	r_s_len: usize,
 	/// Length of each `r_v` section (one shift slot's variant challenges).
@@ -719,102 +614,163 @@ pub struct WiringEvalFn<'a> {
 	r_y_len: usize,
 }
 
-impl<'a> WiringEvalFn<'a> {
-	/// Builds the evaluation from a layout rather than from a live run's observed lengths.
-	const fn from_layout(
-		constraint_system: &'a ConstraintSystem,
+impl WiringEvalShape {
+	/// Builds a shape from its section lengths.
+	///
+	/// `check_eval` builds one from a live run. A claim settled away from that run has to rebuild
+	/// it from the constraint system alone — which is the whole point of exporting a claim — and
+	/// the fields are private, so this is the only way to do it from outside this module.
+	pub const fn new(
 		inout: InoutSegment,
-		layout: MonsterEvalLayout,
+		r_x_prime_lens: [usize; OPERATION_COUNT],
+		r_s_len: usize,
+		r_v_len: usize,
+		r_y_len: usize,
 	) -> Self {
 		Self {
-			constraint_system,
 			inout,
-			zero_r_x_prime_len: layout.zero_r_x_prime_len,
-			bitand_r_x_prime_len: layout.bitand_r_x_prime_len,
-			intmul_r_x_prime_len: layout.intmul_r_x_prime_len,
-			binmul_r_x_prime_len: layout.binmul_r_x_prime_len,
-			r_s_len: layout.r_s_len,
-			r_v_len: layout.r_v_len,
-			r_y_len: layout.r_y_len,
+			r_x_prime_lens,
+			r_s_len,
+			r_v_len,
+			r_y_len,
 		}
 	}
 }
 
-/// The per-operation [`OperationEvalFn`] inputs [`WiringEvalFn::operation_inputs`] splits out of
-/// its flat input slice. A `None` marks an operation with no constraints, whose reduction is
-/// skipped.
-struct OperationInputs<E> {
-	zero: Vec<E>,
-	bitand: Vec<E>,
-	intmul: Option<Vec<E>>,
-	binmul: Option<Vec<E>>,
+impl<'a> WiringEvalFn<'a> {
+	/// Rebuilds the evaluation over a constraint system, reading its input with the given shape.
+	///
+	/// This is how an exported claim is settled.
+	/// The shape travels with the claim.
+	/// The system it sums over is public.
+	/// So no part of the original run is needed.
+	pub const fn new(constraint_system: &'a ConstraintSystem, shape: WiringEvalShape) -> Self {
+		Self {
+			constraint_system,
+			shape,
+		}
+	}
+
+	/// How this evaluation reads its flat input.
+	pub const fn shape(&self) -> WiringEvalShape {
+		self.shape
+	}
+}
+
+/// The weight tables [`WiringEvalFn::wiring_weights`] builds from its flat input slice.
+///
+/// Only the constraint-index table differs between operations. The other three are built once and
+/// lent to all four, rather than copied per operation.
+///
+/// Each constraint table is the equality indicator of its operation's constraint challenge, scaled
+/// by that operation's own weight on the operation axis. That is where the operation weight rides
+/// for free: it reaches every term of the operation, and seeding the expansion with it costs
+/// nothing beyond the expansion itself. An operation with no constraints sums no terms, so its
+/// table is left empty.
+struct WiringInputs<E> {
+	/// Each operation's constraint-index table, ordered as the operators are declared: zero,
+	/// bitand, intmul, binmul.
+	constraint_tables: [Vec<E>; OPERATION_COUNT],
+	/// The weight of each `(inner shift, operand position)` pair, at
+	/// `(inner_shift << LOG_MAX_ARITY) | operand`.
+	operand_inner_shift_scalars: Vec<E>,
+	/// The weight of each spelling the outer shift slot can take.
+	outer_shift_scalars: Vec<E>,
+	/// The word-index indicator over the public half of the value vector.
+	public_tensor: Vec<E>,
+	/// The word-index indicator over the hidden half of the value vector.
+	hidden_tensor: Vec<E>,
+}
+
+/// Bundles one operation's constraint table with the three every operation shares.
+fn operation_weights<'a, E>(
+	constraint: &'a [E],
+	inputs: &'a WiringInputs<E>,
+	value: [&'a [E]; 3],
+) -> WiringWeights<'a, E> {
+	WiringWeights {
+		constraint,
+		inner_operand: &inputs.operand_inner_shift_scalars,
+		outer: &inputs.outer_shift_scalars,
+		value,
+	}
+}
+
+impl<E> WiringInputs<E> {
+	/// The word-index tensor cut into one run per value segment, which is what an operand term's
+	/// `(segment, index)` pair reads against.
+	///
+	/// The constants lead the public indicator and the private values trail the hidden one; the
+	/// inout values follow whichever indicator they are placed in. The padding words between the
+	/// runs are dropped, since no index can name one.
+	fn value_tensor(&self, cs: &ConstraintSystem, inout: InoutSegment) -> [&[E]; 3] {
+		match inout {
+			InoutSegment::Public => [
+				&self.public_tensor[..cs.n_const()],
+				&self.public_tensor[cs.offset_inout()..cs.offset_inout() + cs.n_inout],
+				&self.hidden_tensor[..cs.n_private],
+			],
+			InoutSegment::Hidden => [
+				&self.public_tensor[..cs.n_const()],
+				&self.hidden_tensor[..cs.n_inout],
+				&self.hidden_tensor[cs.n_inout..cs.n_inout + cs.n_private],
+			],
+		}
+	}
 }
 
 impl WiringEvalFn<'_> {
 	/// Shared setup for [`FieldFn::call`] and [`FieldFn::call_native`]: splits the flat `vals`
-	/// slice, builds the shared shift-scalar and word-index tensors, and re-encodes them (with each
-	/// operation's `r_x'` and `lambda`) into the per-operation [`OperationEvalFn`] input via
-	/// [`encode_operation_input`].
+	/// slice and builds one weight table per axis of each operation's wiring tensor.
 	///
-	/// The Zero and BitAnd inputs are always present; the IntMul and BinMul inputs are `None` when
-	/// that operation has no constraints and is skipped.
+	/// The expansion is supplied by the caller:
 	///
-	/// The scaled word-index expansion is supplied by the caller:
-	///
-	/// - That axis spans the whole trace, so it is the expansion worth threading.
+	/// - The word-index axis spans the whole trace, so it is the expansion worth threading.
 	/// - Only a concrete field element can cross threads, so the generic path stays serial.
-	fn operation_inputs<E: FieldOps>(
+	///
+	/// It is handed a scale as well as a point, since the two word-index tables carry one; the
+	/// constraint-index tables ask for a scale of one, which is the identity.
+	fn wiring_weights<E: FieldOps>(
 		&self,
 		vals: &[E],
 		scaled_expand: impl Fn(&[E], E) -> Vec<E>,
-	) -> OperationInputs<E> {
-		// Each operation's `r_x'` section is as long as its reduction has constraint variables, and
-		// [`OperationEvalFn::split_input`] re-derives that length from the constraint count alone.
-		// The two derivations must agree or both sides mis-split the same input. An absent IntMul
+	) -> WiringInputs<E> {
+		// Each operation's `r_x'` section is as long as its reduction has constraint variables, so
+		// its expansion covers the padded constraint count the evaluation walks. An absent IntMul
 		// (resp. BinMul) reduction contributes an empty point, which matches the `None` the
 		// accessor reports for an empty constraint set; so do the Zero and BitAnd reductions'
 		// single all-zero padding rows.
 		debug_assert_eq!(
-			self.zero_r_x_prime_len,
-			self.constraint_system.log_zero_constraints().unwrap_or(0)
-		);
-		debug_assert_eq!(
-			self.bitand_r_x_prime_len,
-			self.constraint_system.log_and_constraints().unwrap_or(0)
-		);
-		debug_assert_eq!(
-			self.intmul_r_x_prime_len,
-			self.constraint_system.log_imul_constraints().unwrap_or(0)
-		);
-		debug_assert_eq!(
-			self.binmul_r_x_prime_len,
-			self.constraint_system.log_bmul_constraints().unwrap_or(0)
+			self.shape.r_x_prime_lens,
+			[
+				self.constraint_system.log_zero_constraints(),
+				self.constraint_system.log_and_constraints(),
+				self.constraint_system.log_imul_constraints(),
+				self.constraint_system.log_bmul_constraints(),
+			]
+			.map(|log_constraints| log_constraints.unwrap_or(0))
 		);
 
 		// Split the flat input back into its sections, in the order they were concatenated.
-		let zero_lambda_v = vals[0].clone();
-		let bitand_lambda_v = vals[1].clone();
-		let intmul_lambda_v = vals[2].clone();
-		let binmul_lambda_v = vals[3].clone();
-		let mut off = 4;
-		let zero_r_x_prime_v = &vals[off..off + self.zero_r_x_prime_len];
-		off += self.zero_r_x_prime_len;
-		let bitand_r_x_prime_v = &vals[off..off + self.bitand_r_x_prime_len];
-		off += self.bitand_r_x_prime_len;
-		let intmul_r_x_prime_v = &vals[off..off + self.intmul_r_x_prime_len];
-		off += self.intmul_r_x_prime_len;
-		let binmul_r_x_prime_v = &vals[off..off + self.binmul_r_x_prime_len];
-		off += self.binmul_r_x_prime_len;
-		let r_s_inner_v = &vals[off..off + self.r_s_len];
-		off += self.r_s_len;
-		let r_v_inner_v = &vals[off..off + self.r_v_len];
-		off += self.r_v_len;
-		let r_s_outer_v = &vals[off..off + self.r_s_len];
-		off += self.r_s_len;
-		let r_v_outer_v = &vals[off..off + self.r_v_len];
-		off += self.r_v_len;
-		let r_y_v = &vals[off..off + self.r_y_len];
-		off += self.r_y_len;
+		let operation_batch_v = &vals[..LOG_OPERATION_COUNT];
+		let mut off = LOG_OPERATION_COUNT;
+		let operand_batch_v = &vals[off..off + LOG_MAX_ARITY];
+		off += LOG_MAX_ARITY;
+		let r_x_prime_v = self.shape.r_x_prime_lens.map(|len| {
+			let section = &vals[off..off + len];
+			off += len;
+			section
+		});
+		let r_s_inner_v = &vals[off..off + self.shape.r_s_len];
+		off += self.shape.r_s_len;
+		let r_v_inner_v = &vals[off..off + self.shape.r_v_len];
+		off += self.shape.r_v_len;
+		let r_s_outer_v = &vals[off..off + self.shape.r_s_len];
+		off += self.shape.r_s_len;
+		let r_v_outer_v = &vals[off..off + self.shape.r_v_len];
+		off += self.shape.r_v_len;
+		let r_y_v = &vals[off..off + self.shape.r_y_len];
+		off += self.shape.r_y_len;
 		// `r_segment` is the top word-index coordinate, appended after `r_y`; it selects the public
 		// (0) vs hidden (1) segment.
 		let r_segment = vals[off].clone();
@@ -831,190 +787,71 @@ impl WiringEvalFn<'_> {
 		//     over the unused `r_y` coordinates — the same `padded_public_eval` factor that
 		//     `check_eval` reconstructs the witness evaluation with.
 		let cs = &self.constraint_system;
-		let log_public_words = cs.log_public_words(self.inout);
+		let log_public_words = cs.log_public_words(self.shape.inout);
 
 		let public_scale =
 			eq_one_var(r_segment.clone(), E::zero()) * eq_ind_zero(&r_y_v[log_public_words..]);
 		let public_tensor = scaled_expand(&r_y_v[..log_public_words], public_scale);
 		let hidden_tensor = scaled_expand(r_y_v, r_segment);
 
-		// Cut the two indicators into one run per value segment, which is what an operand term's
-		// `(segment, index)` pair reads against. The constants lead the public indicator and the
-		// private values trail the hidden one; the inout values follow whichever indicator they
-		// are placed in. The padding words between the runs are dropped, since no index can name
-		// one.
-		let r_y_tensor = match self.inout {
-			InoutSegment::Public => [
-				&public_tensor[..cs.n_const()],
-				&public_tensor[cs.offset_inout()..cs.offset_inout() + cs.n_inout],
-				&hidden_tensor[..cs.n_private],
-			],
-			InoutSegment::Hidden => [
-				&public_tensor[..cs.n_const()],
-				&hidden_tensor[..cs.n_inout],
-				&hidden_tensor[cs.n_inout..cs.n_inout + cs.n_private],
-			],
-		};
 		// A term's sequence selects itself through an equality indicator over both slots' axes.
 		// The weight factorizes, so this is one table per slot rather than one over the whole
-		// sequence space — see the two-table split on the scalars type.
+		// sequence space.
 		//
-		// Both are built once, so the Zero, BitAnd, IntMul and BinMul monster evaluations share
-		// them. Each is indexed by `variant * Word::BITS + amount`. The bit-index factors scaling
-		// all of them are left for `check_eval` to multiply in.
-		let slot_scalars = |r_s: &[E], r_v: &[E]| {
-			let eq_r_v = eq_ind_partial_eval_scalars(r_v);
-			let eq_r_s = eq_ind_partial_eval_scalars(r_s);
-			Box::new(array::from_fn::<_, SHIFT_COUNT, _>(|i| {
-				eq_r_v[i / Word::BITS].clone() * &eq_r_s[i % Word::BITS]
-			}))
-		};
-		let inner_shift_scalars = slot_scalars(r_s_inner_v, r_v_inner_v);
-		let outer_shift_scalars = slot_scalars(r_s_outer_v, r_v_outer_v);
-		let shift_scalars = ShiftScalars {
-			inner: &inner_shift_scalars,
-			outer: &outer_shift_scalars,
-		};
+		// A shift is indexed `variant * Word::BITS + amount`, the amount below the variant, so a
+		// slot's table is the expansion of the amount challenges followed by the variant ones.
+		// The operand batching weight rides below the shift in the inner table, since the
+		// expansion puts the first segment of a point in the low index bits.
+		//
+		// Both are built once, so the Zero, BitAnd, IntMul and BinMul evaluations share them. The
+		// bit-index factors scaling them are left for `check_eval` to multiply in.
+		let operand_inner_shift_scalars =
+			eq_ind_partial_eval_scalars(&[operand_batch_v, r_s_inner_v, r_v_inner_v].concat());
+		let outer_shift_scalars = eq_ind_partial_eval_scalars(&[r_s_outer_v, r_v_outer_v].concat());
+		debug_assert_eq!(outer_shift_scalars.len(), SHIFT_COUNT);
 
-		// Re-encode the shared tensors with each operation's `r_x'` and `lambda`. IntMul and BinMul
-		// are skipped (no input built) when they have no constraints.
-		let zero_input =
-			encode_operation_input(zero_r_x_prime_v, zero_lambda_v, shift_scalars, r_y_tensor);
-		let bitand_input =
-			encode_operation_input(bitand_r_x_prime_v, bitand_lambda_v, shift_scalars, r_y_tensor);
-		let intmul_input = (!self.constraint_system.imul_constraints.is_empty()).then(|| {
-			encode_operation_input(intmul_r_x_prime_v, intmul_lambda_v, shift_scalars, r_y_tensor)
-		});
-		let binmul_input = (!self.constraint_system.bmul_constraints.is_empty()).then(|| {
-			encode_operation_input(binmul_r_x_prime_v, binmul_lambda_v, shift_scalars, r_y_tensor)
+		// One weight per operation, indexed in the order the operator arguments are declared,
+		// which is the order `verify` batches its four claims in. It seeds the operation's own
+		// constraint expansion, which is the one table left that differs between operations.
+		let operation_weights = eq_ind_partial_eval_scalars(operation_batch_v);
+		let n_constraints = [
+			cs.zero_constraints.len(),
+			cs.and_constraints.len(),
+			cs.imul_constraints.len(),
+			cs.bmul_constraints.len(),
+		];
+		let constraint_tables = array::from_fn(|operation| {
+			if n_constraints[operation] == 0 {
+				Vec::new()
+			} else {
+				scaled_expand(r_x_prime_v[operation], operation_weights[operation].clone())
+			}
 		});
 
-		OperationInputs {
-			zero: zero_input,
-			bitand: bitand_input,
-			intmul: intmul_input,
-			binmul: binmul_input,
+		WiringInputs {
+			constraint_tables,
+			operand_inner_shift_scalars,
+			outer_shift_scalars,
+			public_tensor,
+			hidden_tensor,
 		}
-	}
-
-	/// [`FieldFn::call_native`] with each operation's operand weights passed explicitly instead of
-	/// fanned out of the point's lambda slots, which are ignored. See [`evaluate_monster_basis`].
-	fn call_native_with_operand_scalars<F: BinaryField>(
-		&self,
-		vals: &[F],
-		operand_scalars: &MonsterOperandScalars<F>,
-	) -> F {
-		let OperationInputs {
-			zero: zero_input,
-			bitand: bitand_input,
-			intmul: intmul_input,
-			binmul: binmul_input,
-		} = self.operation_inputs(vals, |point, scale| {
-			// The packed expansion threads the tensor's multiplications.
-			// It applies over the base field, which is its own single-element packing.
-			scaled_eq_ind_partial_eval::<F>(point, scale).take_data()
-		});
-		let cs = &self.constraint_system;
-
-		let zero =
-			OperationEvalFn::new(&cs.zero_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-				.call_native_with_operand_scalars(&zero_input, &operand_scalars.zero);
-		let bitand =
-			OperationEvalFn::new(&cs.and_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-				.call_native_with_operand_scalars(&bitand_input, &operand_scalars.bitand);
-		let intmul = match intmul_input {
-			Some(input) => {
-				OperationEvalFn::new(&cs.imul_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-					.call_native_with_operand_scalars(&input, &operand_scalars.intmul)
-			}
-			None => F::ZERO,
-		};
-		let binmul = match binmul_input {
-			Some(input) => {
-				OperationEvalFn::new(&cs.bmul_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-					.call_native_with_operand_scalars(&input, &operand_scalars.binmul)
-			}
-			None => F::ZERO,
-		};
-
-		zero + bitand + intmul + binmul
-	}
-
-	/// [`FieldFn::call`] with each operation's operand weights passed explicitly instead of fanned
-	/// out of the point's lambda slots, which are ignored. The generic twin of
-	/// [`Self::call_native_with_operand_scalars`], for channel element types.
-	fn call_with_operand_scalars<F, E>(
-		&self,
-		vals: &[E],
-		operand_scalars: &MonsterOperandScalars<E>,
-	) -> E
-	where
-		F: BinaryField,
-		E: FieldOps<Scalar = F> + From<F>,
-	{
-		let OperationInputs {
-			zero: zero_input,
-			bitand: bitand_input,
-			intmul: intmul_input,
-			binmul: binmul_input,
-		} = self.operation_inputs(vals, scaled_eq_ind_partial_eval_scalars);
-		let cs = &self.constraint_system;
-
-		let zero =
-			OperationEvalFn::new(&cs.zero_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-				.call_with_operand_scalars(&zero_input, &operand_scalars.zero);
-		let bitand =
-			OperationEvalFn::new(&cs.and_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-				.call_with_operand_scalars(&bitand_input, &operand_scalars.bitand);
-		let intmul = match intmul_input {
-			Some(input) => {
-				OperationEvalFn::new(&cs.imul_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-					.call_with_operand_scalars(&input, &operand_scalars.intmul)
-			}
-			None => E::zero(),
-		};
-		let binmul = match binmul_input {
-			Some(input) => {
-				OperationEvalFn::new(&cs.bmul_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-					.call_with_operand_scalars(&input, &operand_scalars.binmul)
-			}
-			None => E::zero(),
-		};
-
-		zero + bitand + intmul + binmul
 	}
 }
 
 impl<F: BinaryField> FieldFn<F> for WiringEvalFn<'_> {
 	fn call<E: FieldOps<Scalar = F> + From<F>>(&self, vals: &[E]) -> E {
-		let OperationInputs {
-			zero: zero_input,
-			bitand: bitand_input,
-			intmul: intmul_input,
-			binmul: binmul_input,
-		} = self.operation_inputs(vals, scaled_eq_ind_partial_eval_scalars);
+		let inputs = self.wiring_weights(vals, scaled_eq_ind_partial_eval_scalars);
 		let cs = &self.constraint_system;
+		let value = inputs.value_tensor(cs, self.shape.inout);
+		// Three of the four tables are lent to all four operations; only the constraint one
+		// differs, and it is what carries the operation's own batching weight.
+		let weights = |constraint| operation_weights(constraint, &inputs, value);
+		let [zero_table, bitand_table, intmul_table, binmul_table] = &inputs.constraint_tables;
 
-		let zero =
-			OperationEvalFn::new(&cs.zero_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-				.call::<E>(&zero_input);
-		let bitand =
-			OperationEvalFn::new(&cs.and_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-				.call::<E>(&bitand_input);
-		let intmul = match intmul_input {
-			Some(input) => {
-				OperationEvalFn::new(&cs.imul_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-					.call::<E>(&input)
-			}
-			None => E::zero(),
-		};
-		let binmul = match binmul_input {
-			Some(input) => {
-				OperationEvalFn::new(&cs.bmul_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-					.call::<E>(&input)
-			}
-			None => E::zero(),
-		};
+		let zero = OperationEvalFn::new(&cs.zero_constraints).call(weights(zero_table));
+		let bitand = OperationEvalFn::new(&cs.and_constraints).call(weights(bitand_table));
+		let intmul = OperationEvalFn::new(&cs.imul_constraints).call(weights(intmul_table));
+		let binmul = OperationEvalFn::new(&cs.bmul_constraints).call(weights(binmul_table));
 
 		zero + bitand + intmul + binmul
 	}
@@ -1022,38 +859,20 @@ impl<F: BinaryField> FieldFn<F> for WiringEvalFn<'_> {
 	/// Native fast path: each operation's evaluation defers `WideMul` reductions (see
 	/// [`OperationEvalFn`]'s `call_native`).
 	fn call_native(&self, vals: &[F]) -> F {
-		let OperationInputs {
-			zero: zero_input,
-			bitand: bitand_input,
-			intmul: intmul_input,
-			binmul: binmul_input,
-		} = self.operation_inputs(vals, |point, scale| {
+		let inputs = self.wiring_weights(vals, |point, scale| {
 			// The packed expansion threads the tensor's multiplications.
 			// It applies over the base field, which is its own single-element packing.
-			scaled_eq_ind_partial_eval::<F>(point, scale).take_data()
+			scaled_eq_ind_partial_eval::<F>(point, scale).into_inner()
 		});
 		let cs = &self.constraint_system;
+		let value = inputs.value_tensor(cs, self.shape.inout);
+		let weights = |constraint| operation_weights(constraint, &inputs, value);
+		let [zero_table, bitand_table, intmul_table, binmul_table] = &inputs.constraint_tables;
 
-		let zero =
-			OperationEvalFn::new(&cs.zero_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-				.call_native(&zero_input);
-		let bitand =
-			OperationEvalFn::new(&cs.and_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-				.call_native(&bitand_input);
-		let intmul = match intmul_input {
-			Some(input) => {
-				OperationEvalFn::new(&cs.imul_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-					.call_native(&input)
-			}
-			None => F::ZERO,
-		};
-		let binmul = match binmul_input {
-			Some(input) => {
-				OperationEvalFn::new(&cs.bmul_constraints, cs.n_const(), cs.n_inout, cs.n_private)
-					.call_native(&input)
-			}
-			None => F::ZERO,
-		};
+		let zero = OperationEvalFn::new(&cs.zero_constraints).call_native(weights(zero_table));
+		let bitand = OperationEvalFn::new(&cs.and_constraints).call_native(weights(bitand_table));
+		let intmul = OperationEvalFn::new(&cs.imul_constraints).call_native(weights(intmul_table));
+		let binmul = OperationEvalFn::new(&cs.bmul_constraints).call_native(weights(binmul_table));
 
 		zero + bitand + intmul + binmul
 	}
@@ -1061,11 +880,7 @@ impl<F: BinaryField> FieldFn<F> for WiringEvalFn<'_> {
 
 #[cfg(test)]
 mod tests {
-	use binius_core::constraint_system::{
-		AndConstraint, BmulConstraint, ImulConstraint, ShiftedValueIndex, ValueIndex,
-		ZeroConstraint,
-	};
-	use binius_field::{Field, util::powers};
+	use binius_field::Field;
 	use binius_math::test_utils::random_scalars;
 	use rand::{RngExt, SeedableRng, rngs::StdRng};
 
@@ -1085,7 +900,7 @@ mod tests {
 
 		// Naive reference: sum the full bit-level eq tensor over every set bit.
 		let full_point = [r_j.clone(), r_y.clone()].concat();
-		let full_tensor = eq_ind_partial_eval_scalars::<B128>(&full_point);
+		let full_tensor = eq_ind_partial_eval_scalars(&full_point);
 		let mut expected = B128::ZERO;
 		for (word_index, word) in words.iter().enumerate() {
 			for bit in 0..Word::BITS {
@@ -1096,118 +911,5 @@ mod tests {
 		}
 
 		assert_eq!(evaluate_words_mle::<B128, B128>(&words, &r_j, &r_y), expected);
-	}
-
-	/// With each operation's slot weights set to its lambda's powers, the basis evaluation IS the
-	/// monster evaluation.
-	///
-	/// [`evaluate_monster_basis`] exists so a batched delegated-claim check can weight the operand
-	/// axis freely; this pins that the generalisation changed nothing at the point the monster
-	/// itself occupies. It also demonstrates the isolation a batched check relies on: zeroing every
-	/// operation's weights but one leaves exactly that operation's contribution, and the four
-	/// contributions sum back to the whole.
-	#[test]
-	fn evaluate_monster_basis_with_lambda_powers_is_evaluate_monster() {
-		let mut rng = StdRng::seed_from_u64(17);
-
-		// Every operation present, at non-power-of-two counts, over all three value segments.
-		let value = |i: u32| match i % 3 {
-			0 => ValueIndex::constant(i % 2),
-			1 => ValueIndex::inout(i % 2),
-			_ => ValueIndex::private(i % 3),
-		};
-		let term = |i: u32| {
-			if i.is_multiple_of(2) {
-				ShiftedValueIndex::plain(value(i))
-			} else {
-				ShiftedValueIndex::srl(value(i), 1 + (i as usize % 60))
-			}
-		};
-		let operand = |i: u32| (0..1 + i % 2).map(|j| term(i + j)).collect::<Vec<_>>();
-		let cs = ConstraintSystem {
-			constants: vec![Word::ZERO; 2],
-			n_inout: 2,
-			n_private: 3,
-			zero_constraints: (0..3)
-				.map(|i| ZeroConstraint(std::array::from_fn(|j| operand(i + j as u32))))
-				.collect(),
-			and_constraints: (0..5)
-				.map(|i| AndConstraint(std::array::from_fn(|j| operand(i + j as u32))))
-				.collect(),
-			imul_constraints: (0..2)
-				.map(|i| ImulConstraint(std::array::from_fn(|j| operand(i + j as u32))))
-				.collect(),
-			bmul_constraints: (0..3)
-				.map(|i| BmulConstraint(std::array::from_fn(|j| operand(i + j as u32))))
-				.collect(),
-		};
-
-		for inout in [InoutSegment::Public, InoutSegment::Hidden] {
-			let layout = MonsterEvalLayout::for_constraint_system(&cs, inout);
-			let point = random_scalars::<B128>(&mut rng, layout.point_len());
-
-			let lambda_powers =
-				|lambda: B128, arity: usize| powers(lambda).skip(1).take(arity).collect::<Vec<_>>();
-			let scalars = MonsterOperandScalars {
-				zero: lambda_powers(point[0], ZERO_ARITY),
-				bitand: lambda_powers(point[1], BITAND_ARITY),
-				intmul: lambda_powers(point[2], INTMUL_ARITY),
-				binmul: lambda_powers(point[3], BINMUL_ARITY),
-			};
-
-			let monster = evaluate_monster(&cs, inout, &point).unwrap();
-			assert_eq!(evaluate_monster_basis(&cs, inout, &point, &scalars), Some(monster));
-			assert_ne!(monster, B128::ZERO, "a degenerate fixture would prove nothing");
-
-			// Isolating one operation at a time: the four isolated contributions sum to the whole,
-			// and at least one is nonzero on its own.
-			let zeros = MonsterOperandScalars {
-				zero: vec![B128::ZERO; ZERO_ARITY],
-				bitand: vec![B128::ZERO; BITAND_ARITY],
-				intmul: vec![B128::ZERO; INTMUL_ARITY],
-				binmul: vec![B128::ZERO; BINMUL_ARITY],
-			};
-			let isolated = [
-				MonsterOperandScalars {
-					zero: scalars.zero.clone(),
-					..zeros.clone()
-				},
-				MonsterOperandScalars {
-					bitand: scalars.bitand.clone(),
-					..zeros.clone()
-				},
-				MonsterOperandScalars {
-					intmul: scalars.intmul.clone(),
-					..zeros.clone()
-				},
-				MonsterOperandScalars {
-					binmul: scalars.binmul.clone(),
-					..zeros.clone()
-				},
-			]
-			.map(|scalars| evaluate_monster_basis(&cs, inout, &point, &scalars).unwrap());
-			assert_eq!(isolated.iter().copied().sum::<B128>(), monster);
-			assert!(
-				isolated
-					.iter()
-					.any(|&contribution| contribution != B128::ZERO)
-			);
-
-			// The length check survives the generalisation.
-			assert_eq!(evaluate_monster_basis(&cs, inout, &point[1..], &scalars), None);
-
-			// A random-weight sanity draw: the weights reach the evaluation (a fixed answer
-			// independent of them would pass everything above with a constant-zero IMUL section).
-			let random_scalars_struct = MonsterOperandScalars {
-				zero: random_scalars::<B128>(&mut rng, ZERO_ARITY),
-				bitand: random_scalars::<B128>(&mut rng, BITAND_ARITY),
-				intmul: random_scalars::<B128>(&mut rng, INTMUL_ARITY),
-				binmul: random_scalars::<B128>(&mut rng, BINMUL_ARITY),
-			};
-			assert_ne!(
-				evaluate_monster_basis(&cs, inout, &point, &random_scalars_struct),
-				Some(monster)
-			);
-		}
 	}
 }

@@ -5,7 +5,7 @@
 use std::array;
 
 use binius_core::Word;
-use binius_field::BinaryField128bGhash as B128;
+use binius_field::Ghash128b as B128;
 use binius_frontend::{CircuitBuilder, CircuitStat, PopulateError, WitnessFiller};
 use binius_hash::{
 	CompressionFunction, hash_serialize,
@@ -15,6 +15,7 @@ use binius_iop::merkle_tree::MerkleTreeScheme;
 use binius_iop_prover::merkle_tree::{MerkleTreeProver, prover::BinaryMerkleTreeProver};
 use binius_transcript::{ProverTranscript, fiat_shamir::HasherChallenger};
 use digest::Output;
+use proptest::prelude::*;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use sha2::{Digest as _, Sha256};
 
@@ -55,7 +56,7 @@ fn digest_wires(builder: &CircuitBuilder, n: usize) -> Vec<Digest> {
 }
 
 /// Writes one field element into each element's pair of wires.
-fn fill_elements(w: &mut WitnessFiller, wires: &[Element], values: &[B128]) {
+fn fill_elements(w: &mut WitnessFiller<'_>, wires: &[Element], values: &[B128]) {
 	// A count mismatch would leave wires unwritten, which reads later as a wrong value.
 	assert_eq!(wires.len(), values.len(), "one element per value");
 	// Splitting a value across its two wires is the packing convention, not a choice here.
@@ -65,7 +66,7 @@ fn fill_elements(w: &mut WitnessFiller, wires: &[Element], values: &[B128]) {
 }
 
 /// Writes one 32-byte digest into each digest's wires.
-fn fill_digests(w: &mut WitnessFiller, wires: &[Digest], bytes: &[[u8; 32]]) {
+fn fill_digests(w: &mut WitnessFiller<'_>, wires: &[Digest], bytes: &[[u8; 32]]) {
 	// As with elements, an unwritten wire would masquerade as a corrupted digest.
 	assert_eq!(wires.len(), bytes.len(), "one digest per byte string");
 	// The byte order each wire holds is fixed by the digest convention.
@@ -702,17 +703,161 @@ fn verify_opening_rejects_a_wrong_index() {
 	}
 }
 
-/// AND constraints the node hash of one climbed level costs.
+/// Builds a circuit that verifies a pair of openings in shared cores, and reports the outcome.
 ///
-/// Not the whole level: a level also orders its pair, which is eight selects, so the figure the
-/// module docs quote for a climbed level is `LEVEL_AND + 8 = 746`. The assertion below adds them.
+/// Both openings come from one tree, so they climb to the same layer.
+/// Each query keeps its own claimed index, so a negative case can move one and leave the other.
+fn run_opening_2x(
+	openings: [&Opening; 2],
+	layer_depth: usize,
+	tree_depth: usize,
+	claimed_indices: [u64; 2],
+) -> Result<(), PopulateError> {
+	assert_eq!(openings[0].layer, openings[1].layer, "both openings must climb to one layer");
+
+	let builder = CircuitBuilder::new();
+	// The same wire roles as a single opening, one set per query.
+	let indices: [Wire; 2] = array::from_fn(|_| builder.add_inout());
+	let values = openings.map(|opening| element_wires(&builder, opening.values.len()));
+	let branch = openings.map(|opening| digest_wires(&builder, opening.branch.len()));
+	// The layer is shared, since it is checked once against the root and climbed to by both.
+	let layer: Vec<Digest> = (0..openings[0].layer.len())
+		.map(|_| array::from_fn(|_| builder.add_inout()))
+		.collect();
+	verify_opening_2x(
+		&builder,
+		indices,
+		[&values[0], &values[1]],
+		layer_depth,
+		tree_depth,
+		&layer,
+		[&branch[0], &branch[1]],
+	);
+
+	let circuit = builder.build();
+	let mut w = circuit.new_witness_filler();
+	for q in 0..2 {
+		w[indices[q]] = Word(claimed_indices[q]);
+		fill_elements(&mut w, &values[q], &openings[q].values);
+		fill_digests(&mut w, &branch[q], &openings[q].branch);
+	}
+	fill_digests(&mut w, &layer, &openings[0].layer);
+
+	// Both leaf hashes, both climbs and both layer lookups are evaluated here.
+	circuit.populate_wire_witness(&mut w)?;
+	circuit
+		.constraint_system()
+		.verify(&w.into_value_vec())
+		.expect("a satisfied circuit must verify");
+	Ok(())
+}
+
+/// What a differential case does to the pair of openings before verifying them.
 ///
-/// The module docs derive the layer-depth trade-off from that total, so a change here means the
+/// Each mutation is one of the ones the single-opening negative tests use, aimed at one query.
+#[derive(Clone, Copy, Debug)]
+enum Tamper {
+	/// Leaves both openings as the native committer produced them.
+	None,
+	/// Flips the lowest bit of the sibling one query uses at the bottom level.
+	Sibling(usize),
+	/// Adds one to the first value under one query's leaf.
+	Value(usize),
+	/// Verifies one query at an index its path does not belong to.
+	Index(usize),
+}
+
+proptest! {
+	// Three circuits a case, each one built and evaluated, so the cases are not cheap.
+	#![proptest_config(ProptestConfig::with_cases(32))]
+
+	#[test]
+	fn verify_opening_2x_matches_two_solo_openings(
+		// Trees of 2 to 8 leaves, holding 1 or 2 elements per leaf.
+		log_len in 1usize..=3,
+		batch_size in 1usize..=2,
+		// Reduced below to a depth the tree has, since the two are drawn independently.
+		layer_draw in 0usize..=3,
+		// Likewise reduced to leaf indices, and free to coincide.
+		first in 0usize..8,
+		second in 0usize..8,
+		tamper in prop_oneof![
+			Just(Tamper::None),
+			(0usize..2).prop_map(Tamper::Sibling),
+			(0usize..2).prop_map(Tamper::Value),
+			(0usize..2).prop_map(Tamper::Index),
+		],
+		// Varying the seed varies the committed values, not just the shape.
+		seed: u64,
+	) {
+		// Invariant: verifying two openings in shared cores accepts exactly when verifying each on
+		// its own accepts, and a rejection is attributed to the query that earned it.
+		//
+		// The second half is what rules out cross-wiring: a pair that mixed the two climbs could
+		// still accept honest openings and reject tampered ones, but would blame the wrong query.
+		let layer_depth = layer_draw.min(log_len);
+		let indices = [first, second].map(|index| index % (1 << log_len));
+
+		let mut rng = StdRng::seed_from_u64(seed);
+		let data = random_values(&mut rng, batch_size << log_len);
+		// One tree, opened at both indices, so both openings share a layer.
+		let mut openings =
+			indices.map(|index| prove_opening(&data, batch_size, log_len, layer_depth, index));
+		let mut claimed = indices.map(|index| index as u64);
+
+		match tamper {
+			Tamper::None => {}
+			// At the full layer depth the climb is empty, so there is no sibling to corrupt.
+			Tamper::Sibling(q) => {
+				if let Some(sibling) = openings[q].branch.first_mut() {
+					sibling[0] ^= 1;
+				}
+			}
+			Tamper::Value(q) => openings[q].values[0] += B128::from(1u128),
+			// Flipping bit 0 names another leaf, whether it reorders a pair or moves the entry.
+			Tamper::Index(q) => claimed[q] ^= 1,
+		}
+
+		// Reference behaviour: each query verified on its own, by the single-opening gadget.
+		let solo: [Result<(), PopulateError>; 2] =
+			array::from_fn(|q| run_opening(&openings[q], layer_depth, log_len, claimed[q]));
+		let paired =
+			run_opening_2x([&openings[0], &openings[1]], layer_depth, log_len, claimed);
+
+		if solo.iter().all(Result::is_ok) {
+			prop_assert!(
+				paired.is_ok(),
+				"the pair rejected two openings that each verify alone: {paired:?}"
+			);
+		} else {
+			let error = paired.expect_err("the pair must reject what a solo verification rejects");
+			// Only the layer comparison can catch any of these, and only for a failing query.
+			assert_failed_paths(&error, ".verify_opening_2x.layer_digest");
+			for (q, result) in solo.iter().enumerate() {
+				if result.is_ok() {
+					let path = format!(".verify_opening_2x.layer_digest[{q}]");
+					prop_assert!(
+						!error.failures.iter().any(|failure| failure.path.starts_with(&path)),
+						"query {q} verifies alone, so the pair must not fail it: {:?}",
+						error.failures
+					);
+				}
+			}
+		}
+	}
+}
+
+/// AND constraints one climbed level of an opening costs.
+///
+/// The module docs derive the layer-depth trade-off from this number, so a change here means the
 /// trade-off needs re-deriving.
-const LEVEL_AND: usize = 738;
+const LEVEL_AND: usize = 384;
+
+/// AND constraints one climbed level costs each query, when two openings share cores.
+const PAIRED_LEVEL_AND: usize = 377;
 
 /// AND constraints one inner node costs on its own core.
-const NODE_AND: usize = 742;
+const NODE_AND: usize = 384;
 
 /// AND constraints one inner node costs when it shares a core with a second node.
 const PAIRED_NODE_AND: usize = 380;
@@ -746,9 +891,8 @@ fn opening_cost(tree_depth: usize, layer_depth: usize, leaf_size: usize) -> (usi
 
 #[test]
 fn verify_opening_follows_the_documented_cost_model() {
-	// Invariant: an opening's AND cost is affine in the number of climbed levels, and it carries
-	// the whole cost — the selects that order each pair and pick the layer entry lower to mask
-	// ANDs, so an opening needs no field multiplication at all.
+	// Invariant: an opening's AND cost is affine in the number of climbed levels, and its select
+	// cost is exactly the pair ordering plus the layer lookup.
 	//
 	// Fixture state: depth 20 trees with one-element leaves, at five layer depths.
 	// Each shape is measured again one level deeper, so the difference isolates one level.
@@ -756,15 +900,21 @@ fn verify_opening_follows_the_documented_cost_model() {
 		let (and, bmul) = opening_cost(20, layer_depth, 1);
 		let (deeper_and, deeper_bmul) = opening_cost(21, layer_depth, 1);
 
-		// Nothing here multiplies: the mux is a mask AND and hashing is bitwise throughout.
-		assert_eq!(bmul, 0, "BMUL at layer depth {layer_depth}");
-		assert_eq!(deeper_bmul, 0, "BMUL one level deeper, at layer depth {layer_depth}");
+		// Ordering a pair is eight selects, one per wire of each side.
+		// Picking the layer entry is four selects per lookup node, and a 2^L-wide lookup has
+		// 2^L - 1 of them, so this count is exact rather than a bound.
+		assert_eq!(
+			bmul,
+			8 * (20 - layer_depth) + 4 * ((1 << layer_depth) - 1),
+			"BMUL at layer depth {layer_depth}"
+		);
+		// A deeper tree at the same layer depth climbs one more level, hence orders one more pair.
+		assert_eq!(deeper_bmul - bmul, 8, "one more level orders one more pair");
 
-		// Per climbed level the AND cost is one node hash plus the eight selects that order the
-		// pair, one per wire of each side, at every layer depth.
+		// Per climbed level the AND cost is one node hash and nothing else, at every layer depth.
 		assert_eq!(
 			deeper_and - and,
-			LEVEL_AND + 8,
+			LEVEL_AND,
 			"AND per climbed level at layer depth {layer_depth}"
 		);
 
@@ -779,13 +929,72 @@ fn verify_opening_follows_the_documented_cost_model() {
 	assert!(wide > narrow, "a sixteen-element leaf hashes more blocks than a one-element leaf");
 }
 
+/// The cost of verifying two openings of the same tree shape in shared cores.
+fn opening_cost_2x(tree_depth: usize, layer_depth: usize, leaf_size: usize) -> (usize, usize) {
+	cost(|builder| {
+		// One set of wires per query, over the one layer both climbs land on.
+		let indices: [Wire; 2] = array::from_fn(|_| builder.add_inout());
+		let values = [(); 2].map(|()| element_wires(builder, leaf_size));
+		let branch = [(); 2].map(|()| digest_wires(builder, tree_depth - layer_depth));
+		let layer: Vec<Digest> = (0..1usize << layer_depth)
+			.map(|_| array::from_fn(|_| builder.add_inout()))
+			.collect();
+		verify_opening_2x(
+			builder,
+			indices,
+			[&values[0], &values[1]],
+			layer_depth,
+			tree_depth,
+			&layer,
+			[&branch[0], &branch[1]],
+		);
+	})
+}
+
 #[test]
-fn two_lane_packing_nearly_halves_a_node() {
-	// Invariant: two inner nodes sharing one compression core cost about what one node costs on
-	// its own, since a gate costs one constraint whatever its operand width.
+fn verify_opening_2x_follows_the_documented_cost_model() {
+	// Invariant: pairing two climbs halves what a level costs each of them, and changes nothing
+	// about the selects, since ordering a pair and picking a layer entry stay per query.
 	//
-	//     one node  on its own core :  the low 32-bit lane works, the high one idles
-	//     two nodes on a shared core:  both lanes work, one node each
+	// Fixture state: depth 20 trees with one-element leaves, at five layer depths.
+	// Each shape is measured again one level deeper, so the difference isolates one level.
+	for layer_depth in [0usize, 1, 4, 7, 8] {
+		let (and, bmul) = opening_cost_2x(20, layer_depth, 1);
+		let (deeper_and, deeper_bmul) = opening_cost_2x(21, layer_depth, 1);
+
+		// Two queries, each ordering one pair per level and picking one layer entry.
+		assert_eq!(
+			bmul,
+			2 * (8 * (20 - layer_depth) + 4 * ((1 << layer_depth) - 1)),
+			"BMUL at layer depth {layer_depth}"
+		);
+		assert_eq!(deeper_bmul - bmul, 16, "one more level orders one more pair per query");
+
+		// One shared node hash per level, so each query pays half of it.
+		assert_eq!(
+			(deeper_and - and) / 2,
+			PAIRED_LEVEL_AND,
+			"AND per climbed level per query at layer depth {layer_depth}"
+		);
+
+		// Printed so the figures quoted in the module docs can be re-read off a test run.
+		println!("verify_opening_2x depth=20 layer={layer_depth} leaf=1: AND={and} BMUL={bmul}");
+	}
+
+	// Sharing cores must be what pays for itself, so a pair costs less than two lone climbs.
+	let (paired, _) = opening_cost_2x(20, 7, 1);
+	let (solo, _) = opening_cost(20, 7, 1);
+	println!("two solo openings: AND={}, one paired: AND={paired}", 2 * solo);
+	assert!(paired < 2 * solo, "a shared core must beat two separate ones");
+}
+
+#[test]
+fn a_shared_core_barely_beats_two_lone_nodes() {
+	// Invariant: a lone node already spends both 32-bit lanes on its own split halves.
+	// So a second node sharing the core saves the split's overhead, not half the work.
+	//
+	//     one node  on its own core :  both lanes work, one half of one node each
+	//     two nodes on a shared core:  both lanes work, one whole node each
 	let (single, _) = cost(|builder| {
 		// Two children in, one node digest out, pinned to a public claim.
 		let inputs = digest_wires(builder, 2);
@@ -809,11 +1018,11 @@ fn two_lane_packing_nearly_halves_a_node() {
 }
 
 #[test]
-fn two_lane_packing_nearly_halves_a_single_block_leaf() {
-	// Invariant: two narrow leaves hashed in separate lanes cost about what one costs alone.
+fn a_shared_core_barely_beats_two_lone_leaves() {
+	// Invariant: two narrow leaves in separate lanes cost a little under two lone leaves.
 	//
 	// Fixture state: one element is 16 bytes, so a padded one-element leaf is a single block.
-	// Equal block counts let the two lanes run end to end with no leftover single-lane core.
+	// Equal block counts let the two lanes run end to end with no leftover core.
 	let leaf_cost = |n_leaves: usize| {
 		cost(|builder| {
 			// One element per leaf, so the leaf count is also the element count.
@@ -837,8 +1046,8 @@ fn two_lane_packing_nearly_halves_a_single_block_leaf() {
 	let (paired, _) = leaf_cost(2);
 	println!("leaf_digest: AND={single}, leaf_digest_2x: AND={paired}");
 
-	// The one-eighth margin covers merging the two lanes and splitting them apart again.
-	assert!(paired < single + single / 8, "two paired leaves must cost about one lone leaf");
+	// A pair must beat two lone leaves, and by more than rounding.
+	assert!(paired < 2 * single - single / 16, "a paired leaf must beat a lone one");
 }
 
 #[test]

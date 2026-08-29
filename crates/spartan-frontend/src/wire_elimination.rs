@@ -195,19 +195,21 @@ impl<F: Field> WireEliminationPass<F> {
 			};
 
 			// The zero constraint says `operand == 0`, so adding any multiple of it to a use site
-			// leaves that site's meaning alone. Choosing the multiple that cancels the pivot is what
-			// makes it a substitution: with the pivot at `d` here and `c` in the constraint, adding
-			// `(d / c) * operand` sends its coefficient to `d + d == 0` in characteristic 2.
+			// leaves that site's meaning alone. Choosing the multiple that cancels the pivot is
+			// what makes it a substitution: with the pivot at `d` here and `c` in the
+			// constraint, adding `(d / c) * operand` sends its coefficient to `d + d == 0` in
+			// characteristic 2.
 			//
 			// When every coefficient is one this is `d / c == 1` and the merge is the unscaled one
-			// this pass did before coefficients existed. It is only for scaled terms that the factor
-			// is doing anything -- but without it the pivot survives the merge with coefficient
-			// `d + c` while being marked pruned, which silently drops it from the system.
-			// The pivot's coefficient cannot be zero: every operand constructor normalises and
-			// zero terms are dropped, so a term that is present has a non-zero coefficient. Stated
-			// here because the inverse below is `invert_or_zero`, which would turn a broken
-			// invariant into a silent no-op substitution -- the pivot would then be marked pruned
-			// while still referenced, and `finalize`'s index mapping would quietly drop it.
+			// this pass did before coefficients existed. It is only for scaled terms that the
+			// factor is doing anything -- but without it the pivot survives the merge with
+			// coefficient `d + c` while being marked pruned, which silently drops it from the
+			// system. The pivot's coefficient cannot be zero: every operand constructor
+			// normalises and zero terms are dropped, so a term that is present has a non-zero
+			// coefficient. Stated here because the inverse below is `invert_or_zero`, which
+			// would turn a broken invariant into a silent no-op substitution -- the pivot would
+			// then be marked pruned while still referenced, and `finalize`'s index mapping would
+			// quietly drop it.
 			debug_assert!(
 				pivot_coefficient != F::ZERO,
 				"a term with a zero coefficient should have been normalised away"
@@ -249,7 +251,7 @@ impl<F: Field> WireEliminationPass<F> {
 mod tests {
 	use std::{iter, iter::successors};
 
-	use binius_field::{BinaryField128bGhash as B128, Field, PackedField};
+	use binius_field::{Field, Ghash128b as B128, PackedField};
 
 	use super::*;
 	use crate::circuit_builder::{CircuitBuilder, ConstraintBuilder, WitnessGenerator};

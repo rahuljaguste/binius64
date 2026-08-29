@@ -17,7 +17,8 @@
 //! - [`Verifier`] - Main verification interface; call [`Verifier::setup`] with a constraint system,
 //!   then [`Verifier::verify`] with a proof and public inputs
 //! - [`IOPVerifier`] - Core IOP verification logic, independent of the compilation strategy
-//! - [`VerificationError`] - Error type returned when proof verification fails
+//! - [`Pcs`] - Which polynomial commitment scheme opens the trace, chosen at setup
+//! - [`Error`] - Error type returned when proof verification fails
 //!
 //! # Design philosophy
 //!
@@ -38,6 +39,9 @@ pub mod delegated_batch;
 pub mod delegated_claim;
 pub mod deployment;
 mod error;
+pub mod monster_eval;
+mod pcs;
+mod pcs_compiler;
 pub mod protocols;
 pub mod reduction;
 pub mod ring_switch;
@@ -46,7 +50,9 @@ mod verify;
 pub mod zk_config;
 
 pub use binius_hash as hash;
-pub use binius_iop::{fri, merkle_tree};
+pub use binius_iop::{fri, merkle_tree, whir};
 pub use binius_transcript as transcript;
 pub use error::*;
+pub use pcs::*;
+pub use pcs_compiler::*;
 pub use verify::*;

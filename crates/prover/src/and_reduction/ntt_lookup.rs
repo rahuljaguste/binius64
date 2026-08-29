@@ -51,9 +51,8 @@ use std::{array, marker::PhantomData};
 
 use binius_core::Word;
 use binius_field::{
-	AESTowerField8b as B8, BinaryField, BinaryField1b as B1, Divisible,
-	PackedAESBinaryField64x8b as Packed64xB8, PackedField, WithUnderlier, arch::M128,
-	util::expand_subset_sums_array,
+	BinaryField, BinaryField1b as B1, Divisible, PackedAESBinaryField64x8b as Packed64xB8,
+	PackedField, Rijndael8b as B8, UnderlierView, arch::M128, util::expand_subset_sums_array,
 };
 use binius_math::{
 	BinarySubspace, FieldBuffer,
@@ -207,7 +206,8 @@ where
 		}
 
 		// Forward NTT the zero-padded coefficients.
-		self.extrapolation.forward_transform(values.to_mut(), 0, 0);
+		self.extrapolation
+			.forward_transform(values.as_mut_view(), 0, 0);
 
 		values
 	}

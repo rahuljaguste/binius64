@@ -36,16 +36,15 @@ pub enum Error {
 	ZeroLogInvRate,
 	#[error("constraint system error: {0}")]
 	ConstraintSystem(#[from] ConstraintSystemError),
-	#[error("invalid proof: {0}")]
-	Verification(#[from] VerificationError),
 	#[error("shift reduction error: {0}")]
 	ShiftReduction(#[from] shift::Error),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum VerificationError {
-	#[error("public input check failed")]
-	PublicInputCheckFailed,
-	#[error("final evaluation check of sumcheck and FRI reductions failed")]
-	EvaluationInconsistency,
+	#[error(
+		"no WHIR rate ladder over a 2^{log_msg_len} message at inverse rate 2^{log_inv_rate} \
+		 reaches {security_bits} bits"
+	)]
+	NoWHIRLadder {
+		log_msg_len: usize,
+		log_inv_rate: usize,
+		security_bits: usize,
+	},
 }

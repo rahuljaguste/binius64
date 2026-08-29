@@ -9,15 +9,14 @@ use binius_core::word::Word;
 use binius_field::{BinaryField, PackedField};
 use binius_ip_prover::channel::IPProverChannel;
 use binius_math::{
-	BinarySubspace, multilinear::eq::eq_ind_partial_eval, univariate::lagrange_evals,
+	BinarySubspace, multilinear::eq::eq_ind_partial_eval, univariate::EvaluationDomain,
 };
 use binius_prover::{
-	fold_word::fold_words,
+	fold_word::BitAxisFolder,
 	protocols::shift::{
 		KeyCollection, KeySegment, OperatorClaims, PreparedOperatorClaims, ShiftChallengePoint,
 		ShiftIndOutput, ShiftIndSumcheck, ShiftOutput,
-		monster::build_monster_segments,
-		phase_1::{Phase1Output, SparseShiftRows, build_g, run_phase_1_sumcheck},
+		phase_1::{Phase1Output, SparseShiftRows},
 		phase_2::run_sumcheck,
 	},
 };
@@ -69,13 +68,15 @@ where
 {
 	// One batching coefficient per operation, drawn from the channel.
 	// SOUNDNESS: `prepare` draws in the order the verifier draws in; do not reorder it.
-	let prepared = claims.prepare(|| channel.sample());
+	let prepared = claims.prepare(channel);
 
 	// Phase 1: accumulate the g rows once per key segment. The public words are constants shared
 	// by every instance, so the single-instance builder folds them directly from their bits; the
 	// hidden words are already folded over instances. This scalar path drives the single-instance
 	// phase-1 sumcheck.
-	let public = build_g::<F, F>(public_words, &key_collection.public, &prepared);
+	let public = key_collection
+		.public
+		.build_g::<F, F>(public_words, &prepared);
 	let hidden =
 		build_g_from_folded_words(folded_witness.words(), &key_collection.hidden, &prepared);
 	// `g` is the sum of its rows, so the two segments' rows concatenate rather than merge.
@@ -85,7 +86,7 @@ where
 	]);
 	// The oblong weights, which phase 1 pushes through both shift slots and phase 3 runs its rounds
 	// over directly.
-	let oblong_weights = lagrange_evals(domain_subspace, prepared.bitand.r_zhat_prime);
+	let oblong_weights = domain_subspace.lagrange_evals_buffer(prepared.bitand.r_zhat_prime);
 	let Phase1Output {
 		r_j,
 		inner: inner_shift,
@@ -93,13 +94,7 @@ where
 		psi,
 		gamma,
 		g_eval,
-	} = run_phase_1_sumcheck::<F, F, _, _>(
-		g,
-		oblong_weights.as_ref(),
-		prepared.batched_eval(),
-		channel,
-		alloc,
-	);
+	} = g.run_phase_1_sumcheck(oblong_weights.as_ref(), prepared.batched_eval(), channel, alloc);
 
 	// Phases 2 and 3 bind the two bit indices the shift indicators chain through, working back up
 	// the chain — see the single-instance prover for what each run carries.
@@ -132,12 +127,11 @@ where
 
 	let r_j_tensor = eq_ind_partial_eval::<F>(&r_j);
 	// The public fold is a raw-word fold; the hidden fold contracts the already-oblong bits.
-	let public_folded = fold_words::<F, P, _>(alloc, public_words, r_j_tensor.as_ref());
+	let public_folded = BitAxisFolder::new(r_j_tensor.as_ref()).fold::<P, _>(alloc, public_words);
 	let hidden_folded = folded_witness.fold_bits::<P>(r_j_tensor.as_ref(), alloc);
 
-	let (public_monster, hidden_monster) = build_monster_segments::<F, P, _>(
+	let (public_monster, hidden_monster) = key_collection.build_monster_segments::<F, P, _>(
 		alloc,
-		key_collection,
 		&prepared,
 		shift_ind_eval,
 		&inner_shift,
@@ -160,7 +154,7 @@ where
 
 /// Accumulates the phase-1 "g" rows of one key segment, from instance-folded words.
 ///
-/// This is the batched analogue of the single-instance [`build_g`].
+/// This is the batched analogue of the single-instance key-segment method.
 /// It consumes a key segment's words already folded over the instance axis.
 /// So each word is a [`FoldedWord`], whose bits are field elements rather than a packed `u64`.
 ///
@@ -169,7 +163,7 @@ where
 /// The two coincide when the folded bit is 0 or 1.
 ///
 /// Use this for the hidden (committed) segment, whose words are folded over instances.
-/// Use [`build_g`] for the public segment, whose words are shared constants.
+/// Use the single-instance method for the public segment, whose words are shared constants.
 /// Collecting both results' rows gives the complete g multilinear.
 ///
 /// # Arguments
@@ -188,7 +182,7 @@ where
 /// rows[key.dense_shift_idx * Word::BITS + bit] += folded_bit * acc(key)
 /// ```
 ///
-/// where `acc(key)` is the key's lambda-weighted partial evaluation tensor.
+/// where `acc(key)` is the key's batching-weighted partial evaluation tensor.
 /// Every word carrying that key accumulates into the same row.
 ///
 /// This scalar implementation ignores the single-instance builder's packing and parallelism.
@@ -208,11 +202,11 @@ pub fn build_g_from_folded_words<F: BinaryField>(
 		for key in keys {
 			let operator_data = &prepared[key.operation];
 
-			// The lambda-weighted partial evaluation tensor for this shifted word.
+			// The batching-weighted partial evaluation tensor for this shifted word.
 			let acc = key.accumulate(
 				&segment.constraint_indices,
-				operator_data.r_x_prime_tensor.as_ref(),
-				&operator_data.lambda_powers,
+				operator_data.weighted_r_x_prime_tensor.as_ref(),
+				&prepared.operand_weights,
 			);
 
 			let base = key.dense_shift_idx as usize * Word::BITS;
@@ -238,14 +232,13 @@ mod tests {
 		constraint_system::{AndConstraint, InoutSegment},
 		word::Word,
 	};
-	use binius_field::{AESTowerField8b, Field, PackedBinaryGhash1x128b, Random};
+	use binius_field::{Field, PackedBinaryGhash1x128b, Random, Rijndael8b};
 	use binius_math::{
 		multilinear::{eq::eq_ind_partial_eval_scalars, evaluate::evaluate},
 		test_utils::random_scalars,
-		univariate::lagrange_evals_scalars,
 	};
 	use binius_prover::protocols::shift::{
-		DenseShiftEncoding, OperatorData, build_key_collection, monster::shift_operator_row,
+		DenseShiftEncoding, KeyCollection, OperatorData, monster::shift_operator_row,
 		outer::decode_shift,
 	};
 	use binius_transcript::ProverTranscript;
@@ -281,10 +274,11 @@ mod tests {
 	) -> [B128; 3] {
 		let columns = OperandColumns::build(table, constants, and_constraints, &GlobalAllocator);
 		let [a, b] = columns.as_slices();
-		let lagrange = lagrange_evals_scalars::<B128, B128>(domain_subspace, &r_z);
+		let lagrange = domain_subspace.lagrange_evals::<B128>(&r_z);
 		let row_point: Vec<B128> = r_rho.iter().chain(r_x).copied().collect();
 		let operand_eval = |column: &[Word]| {
-			let folded_column = fold_words::<B128, P, _>(&GlobalAllocator, column, &lagrange);
+			let folded_column =
+				BitAxisFolder::new(&lagrange).fold::<P, _>(&GlobalAllocator, column);
 			evaluate(&folded_column, &row_point)
 		};
 		// The batch witness stores only the `A` and `B` columns.
@@ -303,7 +297,7 @@ mod tests {
 		r_rho: &[B128],
 		words: std::ops::Range<usize>,
 	) -> Vec<FoldedWord<B128>> {
-		let eq = eq_ind_partial_eval_scalars::<B128>(r_rho);
+		let eq = eq_ind_partial_eval_scalars(r_rho);
 		let mut folded = vec![[B128::ZERO; Word::BITS]; words.len()];
 		for (rho, &weight) in eq.iter().enumerate() {
 			// Reconstruct this instance independently of the fold, then fold its chosen word range.
@@ -340,11 +334,10 @@ mod tests {
 
 		let cs = c.circuit.constraint_system().clone();
 		cs.validate().unwrap();
-		let key_collection = build_key_collection(&cs, InoutSegment::Hidden);
+		let key_collection = KeyCollection::build(&cs, InoutSegment::Hidden);
 
 		// The univariate bit challenge, the constraint challenge, and the instance challenge.
-		let domain_subspace =
-			BinarySubspace::<AESTowerField8b>::with_dim(Word::LOG_BITS).isomorphic();
+		let domain_subspace = BinarySubspace::<Rijndael8b>::with_dim(Word::LOG_BITS).isomorphic();
 		let r_z = B128::random(&mut rng);
 		let r_x = random_scalars::<B128>(&mut rng, cs.log_and_constraints().unwrap_or(0));
 		// The Zero claim closes at its own constraint point, as wide as the ZERO set. Its value is
@@ -430,10 +423,12 @@ mod tests {
 			&cs,
 			InoutSegment::Hidden,
 			public_eval,
-			&verifier_zero,
-			&verifier_bitand,
-			&verifier_intmul,
-			&verifier_bmul,
+			[
+				&verifier_zero.r_x_prime,
+				&verifier_bitand.r_x_prime,
+				&verifier_intmul.r_x_prime,
+				&verifier_bmul.r_x_prime,
+			],
 			&domain_subspace,
 			&r_z,
 			&verifier_output,
@@ -491,11 +486,10 @@ mod tests {
 
 		let cs = c.circuit.constraint_system().clone();
 		cs.validate().unwrap();
-		let key_collection = build_key_collection(&cs, InoutSegment::Hidden);
+		let key_collection = KeyCollection::build(&cs, InoutSegment::Hidden);
 
 		// The univariate bit challenge, the constraint challenge, and the instance challenge.
-		let domain_subspace =
-			BinarySubspace::<AESTowerField8b>::with_dim(Word::LOG_BITS).isomorphic();
+		let domain_subspace = BinarySubspace::<Rijndael8b>::with_dim(Word::LOG_BITS).isomorphic();
 		let r_z = B128::random(&mut rng);
 		let r_x = random_scalars::<B128>(&mut rng, cs.log_and_constraints().unwrap_or(0));
 		let r_rho = random_scalars::<B128>(&mut rng, log_instances);
@@ -535,14 +529,16 @@ mod tests {
 			intmul: OperatorData::zero_claim(r_z),
 			binmul: OperatorData::zero_claim(r_z),
 		};
-		let prepared = claims.prepare(|| B128::random(&mut rng));
+		let prepared = claims.prepare(&mut ProverTranscript::<StdChallenger>::default());
 
 		// The g rows: the public segment folds from raw constant words via the single-instance
 		// builder, the hidden segment from the instance-folded words. The h multilinear comes
 		// from the single-instance prover.
-		let public = build_g::<B128, B128>(public_words, &key_collection.public, &prepared);
+		let public = key_collection
+			.public
+			.build_g::<B128, B128>(public_words, &prepared);
 		let hidden = build_g_from_folded_words(&hidden_folded, &key_collection.hidden, &prepared);
-		let psi = lagrange_evals(&domain_subspace, r_z);
+		let psi = domain_subspace.lagrange_evals_buffer(r_z);
 
 		// `g` is zero outside the rows the segments name, so the inner product is those rows
 		// alone. A term names a shift *pair*, and its `h` row is the operator applied twice: the

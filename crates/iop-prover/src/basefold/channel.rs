@@ -307,7 +307,7 @@ fn prove_batch_zk_basefold<A, F, P, NTT, Channel>(
 			};
 
 			let mut store = MleStore::new(n_i, alloc);
-			let message_col = store.push(message.to_ref());
+			let message_col = store.push(message.as_view());
 			let transparent_col = store.push_owned(transparent);
 			let inner = SharedSumcheckProver::new(
 				store,
@@ -365,7 +365,7 @@ fn prove_batch_zk_basefold<A, F, P, NTT, Channel>(
 			// 2^{log_repeat} chunks of size 2^{n_i + log_lift}.
 			// Borrow as a slice before the closure: the allocator's buffer type is only `Send`, so
 			// a closure capturing the owned buffer would not be `Sync` as `for_each` requires.
-			place_repeated(combined.to_mut(), witness_prime.to_ref(), eq_i, n_i + log_lift);
+			place_repeated(combined.as_mut_view(), witness_prime.as_view(), eq_i, n_i + log_lift);
 
 			// Repeat dims contribute 1; only the lift dims contribute an eq-to-zero factor.
 			s_prime += eq_i * alpha_i * eq_ind_zero(&point[n_i..][..log_lift]);
@@ -438,8 +438,8 @@ where
 				assert_eq!(relation.transparent.log_len(), batched.transparent.log_len());
 
 				accumulate_scaled_buffer(
-					batched.transparent.to_mut(),
-					relation.transparent.to_ref(),
+					batched.transparent.as_mut_view(),
+					relation.transparent.as_view(),
 					P::broadcast(coeff),
 				);
 				batched.claim += coeff * relation.claim;
@@ -466,8 +466,8 @@ where
 ///
 /// * `src.log_len() <= log_block <= dst.log_len()`
 fn place_repeated<P: PackedField>(
-	mut dst: FieldSliceMut<P>,
-	src: FieldSlice<P>,
+	mut dst: FieldSliceMut<'_, P>,
+	src: FieldSlice<'_, P>,
 	scalar: P::Scalar,
 	log_block: usize,
 ) {
@@ -479,7 +479,7 @@ fn place_repeated<P: PackedField>(
 		let chunk_packed = 1usize << (log_block - P::LOG_WIDTH);
 		dst.as_mut().par_chunks_mut(chunk_packed).for_each(|chunk| {
 			let chunk_buf = FieldSliceMut::from_slice(log_block, chunk);
-			accumulate_scaled_buffer(chunk_buf, src.to_ref(), scalar_broadcast);
+			accumulate_scaled_buffer(chunk_buf, src.as_view(), scalar_broadcast);
 		});
 	} else {
 		// Lane `k` of every element sits at position `k % 2^log_block` of its block, and carries
@@ -504,8 +504,8 @@ fn place_repeated<P: PackedField>(
 }
 
 fn accumulate_scaled_buffer<P: PackedField>(
-	mut dst: FieldSliceMut<P>,
-	src: FieldSlice<P>,
+	mut dst: FieldSliceMut<'_, P>,
+	src: FieldSlice<'_, P>,
 	scalar_broadcast: P,
 ) {
 	if src.log_len() >= P::LOG_WIDTH {
@@ -594,7 +594,7 @@ where
 		&self.oracle_specs[self.queue.len()..]
 	}
 
-	fn send_oracle(&mut self, buffer: FieldSlice<P>) -> Self::Oracle {
+	fn send_oracle(&mut self, buffer: FieldSlice<'_, P>) -> Self::Oracle {
 		let remaining = self.remaining_oracle_specs();
 		assert!(!remaining.is_empty(), "send_oracle called but no remaining oracle specs");
 
@@ -617,7 +617,7 @@ where
 				&self.fri_params,
 				index,
 				self.ntt,
-				buffer.to_ref(),
+				buffer.as_view(),
 				&mut self.rng,
 				&self.alloc,
 			);
@@ -628,7 +628,7 @@ where
 					&self.fri_params,
 					index,
 					self.ntt,
-					buffer.to_ref(),
+					buffer.as_view(),
 					&self.alloc,
 				),
 				None,
@@ -640,7 +640,7 @@ where
 		let leaf_size = 1 << self.fri_params.input_oracles()[index].log_batch_size();
 		let commitment = self
 			.channel
-			.send_merkle_commitment(codeword.to_ref(), leaf_size);
+			.send_merkle_commitment(codeword.as_view(), leaf_size);
 		drop(merkle_scope);
 
 		self.committed_oracles.push(CommittedOracleData {
@@ -690,9 +690,8 @@ mod tests {
 
 	use binius_compute::GlobalAllocator;
 	use binius_field::{
-		BinaryField, BinaryField128bGhash, BinaryField128bGhash as B128, Field,
-		PackedBinaryGhash1x128b, PackedBinaryGhash2x128b, PackedBinaryGhash4x128b, PackedField,
-		Random,
+		BinaryField, Field, Ghash128b, Ghash128b as B128, PackedBinaryGhash1x128b,
+		PackedBinaryGhash2x128b, PackedBinaryGhash4x128b, PackedField, Random,
 	};
 	use binius_hash::{StdDigest, StdHashSuite};
 	use binius_iop::{
@@ -723,14 +722,12 @@ mod tests {
 		security_bits.div_ceil(log_inv_rate)
 	}
 
-	fn make_ntt(
-		log_domain_size: usize,
-	) -> NeighborsLastSingleThread<GaoMateerOnTheFly<BinaryField128bGhash>> {
+	fn make_ntt(log_domain_size: usize) -> NeighborsLastSingleThread<GaoMateerOnTheFly<Ghash128b>> {
 		let domain_context = GaoMateerOnTheFly::generate(log_domain_size);
 		NeighborsLastSingleThread::new(domain_context)
 	}
 
-	fn make_merkle_scheme() -> BinaryMerkleTreeScheme<BinaryField128bGhash, StdHashSuite> {
+	fn make_merkle_scheme() -> BinaryMerkleTreeScheme<Ghash128b, StdHashSuite> {
 		BinaryMerkleTreeScheme::new()
 	}
 
@@ -751,7 +748,7 @@ mod tests {
 
 	#[test]
 	fn test_basefold_channel_single_oracle() {
-		type F = BinaryField128bGhash;
+		type F = Ghash128b;
 		type P = PackedBinaryGhash1x128b;
 
 		let mut rng = StdRng::seed_from_u64(0);
@@ -786,7 +783,7 @@ mod tests {
 				GlobalAllocator,
 			);
 
-		let oracle = prover_channel.send_oracle(buffer.to_ref());
+		let oracle = prover_channel.send_oracle(buffer.as_view());
 		assert_eq!(oracle.index, 0);
 
 		prover_channel.prove_oracle_relation(oracle, transparent_poly.clone(), eval_claim);
@@ -817,7 +814,7 @@ mod tests {
 
 	#[test]
 	fn test_basefold_channel_two_oracles() {
-		type F = BinaryField128bGhash;
+		type F = Ghash128b;
 		type P = PackedBinaryGhash1x128b;
 
 		let mut rng = StdRng::seed_from_u64(0);
@@ -855,8 +852,8 @@ mod tests {
 				GlobalAllocator,
 			);
 
-		let oracle_1 = prover_channel.send_oracle(buffer_1.to_ref());
-		let oracle_2 = prover_channel.send_oracle(buffer_2.to_ref());
+		let oracle_1 = prover_channel.send_oracle(buffer_1.as_view());
+		let oracle_2 = prover_channel.send_oracle(buffer_2.as_view());
 
 		prover_channel.prove_oracle_relation(oracle_1, transparent_poly_1.clone(), eval_claim_1);
 		prover_channel.prove_oracle_relation(oracle_2, transparent_poly_2.clone(), eval_claim_2);
@@ -903,11 +900,11 @@ mod tests {
 	/// Runs a full prove/verify cycle of the Batched ZK BaseFold channel over oracles of the given
 	/// sizes. If `tamper`, the verifier's claim on the first oracle is corrupted; verification must
 	/// then fail. Returns whether verification accepted.
-	fn run_zk_channel<P: PackedField<Scalar = BinaryField128bGhash>>(
+	fn run_zk_channel<P: PackedField<Scalar = Ghash128b>>(
 		n_vars_list: &[usize],
 		tamper: bool,
 	) -> bool {
-		type F = BinaryField128bGhash;
+		type F = Ghash128b;
 
 		let mut rng = StdRng::seed_from_u64(0);
 		let data: Vec<(FieldBuffer<P>, FieldBuffer<P>, F)> = n_vars_list
@@ -943,7 +940,7 @@ mod tests {
 
 		let oracles: Vec<_> = data
 			.iter()
-			.map(|(buffer, _, _)| prover_channel.send_oracle(buffer.to_ref()))
+			.map(|(buffer, _, _)| prover_channel.send_oracle(buffer.as_view()))
 			.collect();
 		for (oracle, (buffer, transparent, claim)) in iter::zip(oracles, &data) {
 			prover_channel.prove_oracle_relation(oracle, transparent.clone(), *claim);
@@ -985,11 +982,11 @@ mod tests {
 
 	/// Like `run_zk_channel` but with per-oracle `(n_vars, is_zk)` flags, exercising the mixed
 	/// ZK/non-ZK opening. If `tamper`, the verifier's claim on the first oracle is corrupted.
-	fn run_mixed_channel<P: PackedField<Scalar = BinaryField128bGhash>>(
+	fn run_mixed_channel<P: PackedField<Scalar = Ghash128b>>(
 		specs: &[(usize, bool)],
 		tamper: bool,
 	) -> bool {
-		type F = BinaryField128bGhash;
+		type F = Ghash128b;
 
 		let mut rng = StdRng::seed_from_u64(0);
 		let data: Vec<(FieldBuffer<P>, FieldBuffer<P>, F)> = specs
@@ -1032,7 +1029,7 @@ mod tests {
 
 		let oracles: Vec<_> = data
 			.iter()
-			.map(|(buffer, _, _)| prover_channel.send_oracle(buffer.to_ref()))
+			.map(|(buffer, _, _)| prover_channel.send_oracle(buffer.as_view()))
 			.collect();
 		for (oracle, (buffer, transparent, claim)) in iter::zip(oracles, &data) {
 			prover_channel.prove_oracle_relation(oracle, transparent.clone(), *claim);
@@ -1119,7 +1116,7 @@ mod tests {
 			}
 
 			let mut actual = initial;
-			place_repeated(actual.to_mut(), src.to_ref(), scalar, log_block);
+			place_repeated(actual.as_mut_view(), src.as_view(), scalar, log_block);
 
 			for index in 0..1usize << log_dst {
 				assert_eq!(
@@ -1153,7 +1150,7 @@ mod tests {
 			assert!(
 				PackedBinaryGhash4x128b::LOG_WIDTH > 1,
 				"the fixture needs a packed element wider than the `[0, 1]` batch's lift block"
-			)
+			);
 		};
 		for sizes in [[0, 1], [1, 2]] {
 			assert!(
@@ -1221,7 +1218,7 @@ mod tests {
 	/// arrival position is corrupted; verification must then fail. Returns whether verification
 	/// accepted.
 	fn run_multi_relation_channel(specs: &[(usize, bool, usize)], tamper: Option<usize>) -> bool {
-		type F = BinaryField128bGhash;
+		type F = Ghash128b;
 		type P = PackedBinaryGhash1x128b;
 
 		let mut rng = StdRng::seed_from_u64(0);
@@ -1284,7 +1281,7 @@ mod tests {
 
 		let oracles = data
 			.iter()
-			.map(|(buffer, _)| prover_channel.send_oracle(buffer.to_ref()))
+			.map(|(buffer, _)| prover_channel.send_oracle(buffer.as_view()))
 			.collect::<Vec<_>>();
 		for &(index, round) in &arrivals {
 			let (transparent, claim) = &data[index].1[round];

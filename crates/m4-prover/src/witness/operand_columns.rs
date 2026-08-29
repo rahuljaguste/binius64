@@ -13,7 +13,7 @@ use binius_core::{
 };
 use binius_field::{Field, PackedField};
 use binius_math::{FieldBuffer, FieldVec};
-use binius_prover::fold_word::fold_words;
+use binius_prover::fold_word::BitAxisFolder;
 use binius_utils::rayon::{prelude::*, task_size::IndexedParallelIteratorExt};
 use binius_verifier::config::B128;
 
@@ -155,10 +155,10 @@ impl<A: Allocator, const ARITY: usize> OperandColumns<A, ARITY> {
 		// Fold each word's bits at the univariate challenge, giving one scalar per row.
 		// Scalars keep the row indexing flat for the constraint fold below.
 		//
-		// `fold_words` rounds the row count up to a power of two and zero-extends to it, so the
+		// The fold rounds the row count up to a power of two and zero-extends to it, so the
 		// result spans the padded constraint axis even though the column itself stops at the last
 		// real constraint. Only the real rows are folded; the padding is never touched.
-		let folded_rows = fold_words::<B128, B128, _>(alloc, column, lagrange);
+		let folded_rows = BitAxisFolder::new(lagrange).fold::<B128, _>(alloc, column);
 		let folded_rows = folded_rows.as_ref();
 
 		// Invariant: the tensor carries one weight per padded constraint row.
@@ -431,7 +431,7 @@ impl<'a> ValueWords<'a> {
 			// * the row holds one word per instance, so it is exactly as long as the stripe;
 			// * `MaybeUninit<Word>` has the same memory representation as `Word`.
 			TermWords::Plain(row) => unsafe {
-				ptr::copy_nonoverlapping(row.as_ptr(), out.as_mut_ptr() as *mut Word, out.len())
+				ptr::copy_nonoverlapping(row.as_ptr(), out.as_mut_ptr() as *mut Word, out.len());
 			},
 			TermWords::Shifted {
 				row,
@@ -522,12 +522,11 @@ mod tests {
 	use assert_matches::assert_matches;
 	use binius_compute::{BufferPool, GlobalAllocator};
 	use binius_core::constraint_system::{AndConstraint, Shift, ShiftVariant, ValueVec};
-	use binius_field::{AESTowerField8b as B8, PackedBinaryGhash1x128b, Random};
+	use binius_field::{PackedBinaryGhash1x128b, Random, Rijndael8b as B8};
 	use binius_frontend::{Circuit, CircuitBuilder, Wire};
 	use binius_ip::channel::Error as ChannelError;
 	use binius_math::{
-		BinarySubspace, FieldBuffer, multilinear::evaluate::evaluate,
-		univariate::lagrange_evals_scalars,
+		BinarySubspace, FieldBuffer, multilinear::evaluate::evaluate, univariate::EvaluationDomain,
 	};
 	use binius_prover::{and_reduction, fold_word::BitAxisFolder};
 	use binius_transcript::{ProverTranscript, VerifierTranscript};
@@ -682,7 +681,7 @@ mod tests {
 		let univariate_domain = BinarySubspace::<B8>::with_dim(Word::LOG_BITS + 1)
 			.isomorphic::<B128>()
 			.reduce_dim(SKIPPED_VARS);
-		let lagrange = lagrange_evals_scalars(&univariate_domain, &z_challenge);
+		let lagrange = univariate_domain.lagrange_evals(&z_challenge);
 		let folded: FieldBuffer<B128> = BitAxisFolder::new(&lagrange).fold(&GlobalAllocator, col);
 		evaluate(&folded, eval_point)
 	}

@@ -48,9 +48,11 @@ pub fn eval_transparent<F: FieldOps + From<F::Scalar> + 'static>(
 
 /// Evaluates the wiring MLE for a specific segment at a point (r_x, r_y).
 ///
-/// `r_x_tensor` is the eq-indicator partial evaluation at r_x, i.e.
-/// `eq_ind_partial_eval_scalars(r_x)`. Accepting it as a parameter avoids redundant
-/// computation when evaluating multiple segments with the same r_x.
+/// `r_x_tensor` is the equality indicator expanded at r_x, one scalar per vertex.
+/// Accepting it as a parameter avoids recomputing it for every segment sharing that r_x.
+///
+/// The operand carries a coefficient per wire (`244b7ef7`), which upstream's own wiring does not,
+/// so the constraint type stays parameterised over the scalar here.
 pub fn evaluate_segment_wiring_mle<F: FieldOps + From<F::Scalar>>(
 	mul_constraints: &[MulConstraint<F::Scalar, WitnessIndex>],
 	segment: WitnessSegment,

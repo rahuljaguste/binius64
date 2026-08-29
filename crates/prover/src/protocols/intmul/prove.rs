@@ -44,7 +44,7 @@ use super::{
 	error::Error,
 	witness::{Witness, limb_index, two_valued_field_buffer},
 };
-use crate::fold_word::{fold_across_words, fold_words};
+use crate::fold_word::{BitAxisFolder, WordAxisFolder};
 
 /// Proves the integer multiplication (IntMul) reduction over the four operand columns.
 ///
@@ -118,9 +118,9 @@ where
 	///
 	/// This method consumes a `Witness` in order to reduce integer multiplication statement to
 	/// evaluation claims on 1-bit multilinears. More formally:
-	///  * `witness` contains po2-sized integer arrays  `a`, `b`, `c_lo` and `c_hi` that satisfy `a
-	///    * b = c_lo | c_hi << Word::BITS`, as well as the layers of the constant- and
-	///      variable-base GKR product check circuits
+	///  * `witness` contains po2-sized integer arrays `a`, `b`, `c_lo` and `c_hi` that satisfy `a *
+	///    b = c_lo | c_hi << Word::BITS`, as well as the layers of the constant- and variable-base
+	///    GKR product check circuits
 	///  * The proving consists of five phases:
 	///    - Phase 1: GKR tree roots for B & C are evaluated at a sampled point, after which
 	///      reductions are performed to obtain evaluation claims on $(b * (G^{a_i} - 1) + 1)^{2^i}$
@@ -138,7 +138,8 @@ where
 	///
 	/// The output of this protocol is a set of evaluation claims on the `b` selectors representing
 	/// all of `a`, `b`, `c_lo` and `c_hi` as column-major bit matrices, at a common evaluation
-	/// point. The logup* pushforward commitment is opened through the channel inside phase 5.
+	/// point. The logup* pushforward commitment carries its two relations into the channel inside
+	/// phase 5.
 	pub fn prove(&mut self, witness: Witness<'_, 'alloc, A, P>) -> IntMulOutput<F> {
 		let Witness {
 			a_exponents,
@@ -173,7 +174,7 @@ where
 		let Phase1Output {
 			eval_point: phase1_eval_point,
 			b_leaves_evals,
-		} = self.phase1(&initial_eval_point, b_prodcheck, b_leaves.to_ref(), exp_eval);
+		} = self.phase1(&initial_eval_point, b_prodcheck, b_leaves.as_view(), exp_eval);
 
 		// Phase 2
 		let Phase2Output {
@@ -220,7 +221,7 @@ where
 			a_exponents,
 			c_lo_exponents,
 			c_hi_exponents,
-			tables[0].to_ref(),
+			tables[0].as_view(),
 		)
 	}
 
@@ -238,7 +239,7 @@ where
 		a_exponents: &[Word],
 		c_lo_exponents: &[Word],
 		c_hi_exponents: &[Word],
-		table: FieldSlice<P>,
+		table: FieldSlice<'_, P>,
 	) -> IntMulOutput<F> {
 		let alloc = self.alloc;
 		let n_vars = b_eval_point.len();
@@ -281,9 +282,9 @@ where
 		drop(columns_guard);
 
 		// Read the N_LIMB_COLUMNS looked-up columns from the shared table via the committed multi-
-		// looker logup* reduction. The pushforward oracle is committed inside; its opening relation
-		// is returned to the caller. The reduction returns one index claim per column, all at the
-		// shared content point.
+		// looker logup* reduction. The pushforward oracle is committed inside; its opening
+		// relations are returned to the caller. The reduction returns one index claim per column,
+		// all at the shared content point.
 		let lookers = izip!(&index_columns, &twisted_claims)
 			.map(|(index, (twisted_point, twisted_eval))| Looker {
 				index,
@@ -292,14 +293,15 @@ where
 			})
 			.collect::<Vec<_>>();
 		let log_cols = log2_ceil_usize(N_LIMB_COLUMNS);
-		// Every limb column reads the one shared power table, so the reduction runs over a
-		// single-table list.
-		let logup_proof = logup_star::prove(
+		// The power table is succinct, so the transparent reduction runs: the pushforward is opened
+		// against the table itself instead of a sumcheck reducing the two to a shared point. Every
+		// limb column reads that one shared table.
+		let logup_proof = logup_star::prove_transparent(
 			[logup_star::TableLookup { table, lookers }],
 			self.channel,
 			self.alloc,
 		);
-		let [table_output] = logup_proof.tables.as_slice() else {
+		let [column_index_evals] = logup_proof.index_eval_claims.as_slice() else {
 			unreachable!("the reduction runs over the one power table")
 		};
 
@@ -319,11 +321,11 @@ where
 		// Collapse the per-column claims into a single claim on the eq(ρ)-folded column V by
 		// sampling ρ, so the final unification runs over the content variables only.
 		let rho = self.channel.sample_many(log_cols);
-		let mut padded_column_evals = table_output.index_eval_claims.clone();
+		let mut padded_column_evals = column_index_evals.clone();
 		padded_column_evals.resize(1 << log_cols, F::ZERO);
 		let folded_index_claim =
 			evaluate(&FieldBuffer::<P>::from_values(&padded_column_evals), &rho);
-		let rho_tensor = eq_ind_partial_eval_scalars::<F>(&rho);
+		let rho_tensor = eq_ind_partial_eval_scalars(&rho);
 		let fold_guard = tracing::debug_span!("Fold index columns by rho").entered();
 		// Each row folds through the embedding table directly, in parallel:
 		//     V[i] = sum_j rho_tensor[j] * iota(index_j[i])
@@ -368,8 +370,8 @@ where
 		// B(x) = sum_i eq(r_I^b, i) * b(i, x), then re-randomize its claim B(r_2) = b_recomb from
 		// `b_eval_point` (r_2) to the shared point via a single-claim MLE-eval check.
 		assert!(b_exponents.len() <= 1 << n_vars);
-		let b_tensor = eq_ind_partial_eval_scalars::<F>(r_ib);
-		let b_folded = fold_words::<_, P, _>(alloc, b_exponents, &b_tensor);
+		let b_tensor = eq_ind_partial_eval_scalars(r_ib);
+		let b_folded = BitAxisFolder::new(&b_tensor).fold::<P, _>(alloc, b_exponents);
 		let b_sumcheck_prover = MleToSumCheckDecorator::new(multilinear_eval_prover(
 			alloc,
 			b_folded,
@@ -400,11 +402,16 @@ where
 		// verifier binds the stacked-index claim via the GF(2)-linearity of the embedding, the `b`
 		// evals via sum_i eq(r_I^b, i) * b(i, r_out) = B(r_out), and the parity bits directly.
 		let output_guard = tracing::debug_span!("Compute output bit evals").entered();
-		let per_bit_evals = |exponents: &[Word]| fold_across_words::<_, P>(exponents, r_out);
-		let a_evals = per_bit_evals(a_exponents);
-		let c_lo_evals = per_bit_evals(c_lo_exponents);
-		let c_hi_evals = per_bit_evals(c_hi_exponents);
-		let b_evals = per_bit_evals(b_exponents);
+		// All four columns fold against the same point, so the lookup tables and the per-chunk
+		// weights are built once and shared.
+		let folder = WordAxisFolder::<F>::new(r_out);
+		let [a_evals, b_evals, c_lo_evals, c_hi_evals] =
+			[a_exponents, b_exponents, c_lo_exponents, c_hi_exponents]
+				.into_par_iter()
+				.map(|exponents| folder.fold_par(exponents))
+				.collect::<Vec<_>>()
+				.try_into()
+				.expect("iterator over exact number of elements");
 		drop(output_guard);
 
 		self.channel.send_many(&a_evals);
@@ -434,7 +441,7 @@ where
 		&mut self,
 		eval_point: &[F],
 		b_prover: ProdcheckProver<'alloc, A, P>,
-		b_leaves: FieldSlice<P>,
+		b_leaves: FieldSlice<'_, P>,
 		b_root_eval: F,
 	) -> Phase1Output<F> {
 		let n_vars = eval_point.len();
@@ -459,7 +466,7 @@ where
 		let leaf_guard = tracing::debug_span!("Compute base layer partial evals").entered();
 		let x_tensor = eq_ind_partial_eval(x_point);
 		let b_leaves_evals = b_leaves
-			.chunks_par(n_vars)
+			.par_chunks(n_vars)
 			.map(|b_leaf| inner_product_buffers(&b_leaf, &x_tensor))
 			.collect::<Vec<_>>();
 		drop(leaf_guard);
@@ -508,7 +515,7 @@ where
 		// terms by eq_k(γ, ·). γ is sampled before the batched sumcheck so the round polynomials
 		// are fixed against it.
 		let gamma = self.channel.sample_many(Word::LOG_BITS);
-		let eq_weights = eq_ind_partial_eval_scalars::<F>(&gamma);
+		let eq_weights = eq_ind_partial_eval_scalars(&gamma);
 		// `SelectorMlecheckProver` reads the exponent bits through the `Bitwise` bitmask
 		// abstraction, which is implemented for the primitive integer types. `Word` is
 		// `repr(transparent)` over `u64`, so reinterpret the slice in place.

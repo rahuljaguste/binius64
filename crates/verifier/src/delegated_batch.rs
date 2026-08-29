@@ -11,19 +11,23 @@
 //!
 //! ## The decomposition the argument runs over
 //!
-//! The monster is not linear in its lambdas — operand slot `k` of an operation carries
-//! `lambda^(k+1)` — but it is linear in a claim-weight tensor that factors per axis. Writing
-//! `basis_op` for the operation's 0/1 term indicator over the axes
+//! The monster is not linear in the challenges that batch its operations and operand slots, but it
+//! is linear in a claim-weight tensor that factors per axis. Writing `basis_op` for the operation's
+//! 0/1 term indicator over the axes
 //! `(operand slot | constraint | word+segment | shift amount | shift variant)`:
 //!
 //! ```text
-//!   M(p) = sum_op <basis_op, pow(lambda_op) (x) eq(r_x'_op) (x) eq(r_w) (x) eq(r_s) (x) eq(r_v)>
+//!   M(p) = sum_op w_op * <basis_op, eq(r_k) (x) eq(r_x'_op) (x) eq(r_w) (x) eq(r_s) (x) eq(r_v)>
 //! ```
 //!
-//! where `pow(lambda)` is `(lambda, lambda^2, ..)` on the operand axis and `r_w` is the claim's
-//! word-index point `r_y ++ r_segment`. `basis_op` depends only on the constraint system, so with
-//! a batching challenge `alpha` the N claims' weight tensors sum into one weight per operation,
-//! and the whole batch is `sum_op <basis_op, W_op>`.
+//! where `w_op` is the operation axis's equality weight, `eq(r_k)` the operand axis's, and `r_w` is
+//! the claim's word-index point `r_y ++ r_segment`. `basis_op` depends only on the constraint
+//! system, so with a batching challenge `alpha` the N claims' weight tensors sum into one weight
+//! per operation, and the whole batch is `sum_op <basis_op, W_op>`.
+//!
+//! The two batching axes used to be four coefficients `lambda_op`, with operand slot `k` carrying
+//! `lambda^(k+1)`. Upstream replaced that with the pair of equality indicators above, which is why
+//! nothing here raises a challenge to a power any more.
 //!
 //! The widened reduction gives a term two shift slots, and a claim's point carries an eq run per
 //! slot. **Both are axes here.** The argument used to sumcheck the inner slot alone and read the
@@ -75,8 +79,9 @@
 //!
 //! Both claim kinds enter through explicit lowerings into [`BasisClaim`] — a value plus per-group
 //! rank-1 weight tensors — so the batch itself never infers a claim's kind from its shape or
-//! position. A monster claim's operand weights are its lambda's powers; a collapsed claim's are
-//! an equality tensor, with `rho^pos * W` on the coefficient. Closure is what makes the tree
+//! position. A monster claim's operand weights are the operand axis's equality tensor and its
+//! coefficient the operation axis's weight; a collapsed claim's operand weights are likewise an
+//! equality tensor, with `rho^pos * W` on the coefficient. Closure is what makes the tree
 //! bottom out: a collapsed claim is again a [`BasisClaim`] over the same bases, so each level
 //! re-batches everything below it and the root discharges one claim per chain.
 
@@ -85,7 +90,7 @@ use binius_core::{
 	word::Word,
 };
 use binius_field::{
-	BinaryField, BinaryField128bGhash as B128,
+	BinaryField, Ghash128b as B128,
 	field::FieldOps,
 	util::{FieldFn, powers},
 };
@@ -98,9 +103,11 @@ use binius_utils::checked_arithmetics::log2_ceil_usize;
 
 use crate::{
 	deployment::PinnedConstraintSystem,
+	monster_eval::{
+		BasisSelector, MonsterEvalLayout, evaluate_monster_basis, evaluate_monster_basis_in,
+	},
 	protocols::shift::{
-		BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, MonsterEvalLayout, MonsterOperandScalars,
-		ZERO_ARITY, evaluate_monster_basis, evaluate_monster_basis_in,
+		BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, LOG_MAX_ARITY, LOG_OPERATION_COUNT, ZERO_ARITY,
 	},
 };
 
@@ -175,15 +182,23 @@ pub enum Error {
 /// The flat layout is the one [`MonsterEvalLayout`] fixes:
 ///
 /// ```text
-///   lambdas[4] | r_x' per operation.. | r_s | r_v | r_s_outer | r_v_outer | r_y | r_segment  ||  value
+///   op_batch[2] | operand_batch[3] | r_x' per operation.. | r_s | r_v | r_s_outer | r_v_outer | r_y | r_segment  ||  value
 /// ```
 ///
 /// `r_w` keeps `r_y` and the trailing segment selector together, since every use here treats the
 /// word index and the segment as one axis.
 #[derive(Clone, Debug)]
 pub struct DelegatedClaim<F> {
-	/// The four batching coefficients, in `[Zero, BitAnd, IntMul, BinMul]` order.
-	pub lambdas: [F; 4],
+	/// The operation axis's batching challenges, whose equality indicator weights the four
+	/// operations in `[Zero, BitAnd, IntMul, BinMul]` order.
+	///
+	/// This used to be four coefficients, one per operation, with the operand slots carrying that
+	/// coefficient's powers. Upstream now batches both axes with equality indicators instead, so
+	/// the head is two runs of challenges rather than four coefficients, and a claim's weights are
+	/// two tensor expansions rather than a power map.
+	pub operation_batch: [F; LOG_OPERATION_COUNT],
+	/// The operand axis's batching challenges, shared by all four operations.
+	pub operand_batch: [F; LOG_MAX_ARITY],
 	/// Each operation's constraint point, same order.
 	pub r_x_primes: [Vec<F>; 4],
 	/// The inner shift slot's amount challenges — the slot the batch sumchecks over.
@@ -215,7 +230,9 @@ impl<F: Clone> DelegatedClaim<F> {
 			off += len;
 			section
 		};
-		let lambdas: [F; 4] = take(4).try_into().ok()?;
+		let operation_batch: [F; LOG_OPERATION_COUNT] =
+			take(LOG_OPERATION_COUNT).try_into().ok()?;
+		let operand_batch: [F; LOG_MAX_ARITY] = take(LOG_MAX_ARITY).try_into().ok()?;
 		let r_x_primes = [
 			take(layout.zero_r_x_prime_len),
 			take(layout.bitand_r_x_prime_len),
@@ -231,7 +248,8 @@ impl<F: Clone> DelegatedClaim<F> {
 		let value = take(1).pop()?;
 		debug_assert_eq!(off, elems.len());
 		Some(Self {
-			lambdas,
+			operation_batch,
+			operand_batch,
 			r_x_primes,
 			r_s,
 			r_v,
@@ -250,7 +268,7 @@ impl<F: Clone> DelegatedClaim<F> {
 #[derive(Clone, Copy, Debug)]
 pub struct OperationSlot {
 	/// The operation's index in `[Zero, BitAnd, IntMul, BinMul]` order, which is how a claim's
-	/// `lambdas` and `r_x_primes` are indexed.
+	/// operation weights and `r_x_primes` are indexed.
 	pub index: usize,
 	/// How many operand slots the operation has.
 	pub arity: usize,
@@ -313,8 +331,9 @@ pub fn live_operations(
 /// operand slot, and an equality-indicator point per remaining axis group.
 ///
 /// The claim asserts its value equals `sum coefficient * <basis_op, operand_scalars (x) eq(x) (x)
-/// eq(w) (x) eq(s) (x) eq(v)>` over its operations. A monster claim's operand scalars are its
-/// lambda's powers and its coefficient is one; an inherited collapsed claim's operand scalars are
+/// eq(w) (x) eq(s) (x) eq(v)>` over its operations. A monster claim's operand scalars are the
+/// operand axis's equality tensor and its coefficient the operation axis's weight; an inherited
+/// collapsed claim's operand scalars are
 /// an equality tensor over its terminal's operand axis and its coefficient carries `rho^pos *
 /// W_op`. The batch never needs to know which it was given: the kinds are distinguished where
 /// they are parsed and lowered, by type, not here by position.
@@ -342,8 +361,9 @@ impl<E: FieldOps> OperationWeight<E> {
 	/// The weight tensor's evaluation at one terminal point, split into its axis sections.
 	///
 	/// `eq_kk` is the expansion of the terminal's operand-axis section; the operand scalars dot
-	/// against it, which is the small vector's multilinear extension there — for lambda powers,
-	/// the power map's MLE, which is where the monster's non-linearity in lambda lives.
+	/// against it, which is the small vector's multilinear extension there — for an equality
+	/// tensor, that tensor's own MLE, which is where the monster's non-linearity in the batching
+	/// challenges lives.
 	#[allow(clippy::too_many_arguments)]
 	fn eval_at(
 		&self,
@@ -390,9 +410,13 @@ pub struct BasisClaim<E> {
 impl<E: FieldOps> DelegatedClaim<E> {
 	/// Lowers a monster claim into the batch's vocabulary, occupying `group` of `n_groups`.
 	///
-	/// Per live operation: coefficient one, the lambda's powers on the operand slots, and the
-	/// claim's own sections on the other axes — `r_s`, `r_v` and `r_w` shared across operations,
-	/// as the monster draws them.
+	/// Per live operation: the operation axis's equality weight as the coefficient, the operand
+	/// axis's equality expansion on the operand slots, and the claim's own sections on the other
+	/// axes — `r_s`, `r_v` and `r_w` shared across operations, as the monster draws them.
+	///
+	/// The two expansions factor the monster's own batching weight, which is what makes a claim
+	/// linear in them: upstream evaluates `<operation_weights,
+	/// [op.batched_eval(operand_weights)]>`, and this is that inner product written per operation.
 	pub fn to_basis_claim(
 		&self,
 		group: usize,
@@ -405,14 +429,13 @@ impl<E: FieldOps> DelegatedClaim<E> {
 		// ones and the coefficient carries nothing. This used to be the other way round: the outer
 		// runs collapsed to the scalar `eq_0(r_s_outer) * eq_0(r_v_outer)`, which is the identity
 		// entry's weight and is correct only when every term sits at that entry.
+		let operation_weights = eq_ind_partial_eval_scalars(&self.operation_batch);
+		let operand_weights = eq_ind_partial_eval_scalars(&self.operand_batch);
 		let weights = live_operations(constraint_system, &layout)
 			.iter()
 			.map(|slot| OperationWeight {
-				coefficient: E::one(),
-				operand_scalars: powers(self.lambdas[slot.index].clone())
-					.skip(1)
-					.take(slot.arity)
-					.collect(),
+				coefficient: operation_weights[slot.index].clone(),
+				operand_scalars: operand_weights[..slot.arity].to_vec(),
 				x: self.r_x_primes[slot.index].clone(),
 				w: self.r_w.clone(),
 				s: self.r_s.clone(),
@@ -807,24 +830,6 @@ impl<E> CollapsedEvalClaim<'_, E> {
 	}
 }
 
-/// Slot weights isolating one operation: the given weights there, zeros everywhere else.
-fn operand_scalars_for<E: FieldOps>(index: usize, weights: Vec<E>) -> MonsterOperandScalars<E> {
-	let mut scalars = MonsterOperandScalars {
-		zero: vec![E::zero(); ZERO_ARITY],
-		bitand: vec![E::zero(); BITAND_ARITY],
-		intmul: vec![E::zero(); INTMUL_ARITY],
-		binmul: vec![E::zero(); BINMUL_ARITY],
-	};
-	match index {
-		0 => scalars.zero = weights,
-		1 => scalars.bitand = weights,
-		2 => scalars.intmul = weights,
-		3 => scalars.binmul = weights,
-		_ => panic!("four operations"),
-	}
-	scalars
-}
-
 /// The number of field elements the batched terminal's public-value input holds, over a chain of
 /// groups.
 ///
@@ -990,7 +995,7 @@ impl<'a> BatchedBasisEvalFn<'a> {
 			InoutSegment,
 			&OperationSlot,
 			&[E],   /* flat point */
-			Vec<E>, /* eq_kk */
+			Vec<E>, /* the operand axis's equality point */
 		) -> E,
 	) -> E {
 		assert_eq!(
@@ -1006,7 +1011,11 @@ impl<'a> BatchedBasisEvalFn<'a> {
 		for &(constraint_system, inout) in &self.groups {
 			let layout = MonsterEvalLayout::for_constraint_system(constraint_system, inout);
 			let section_offsets = {
-				let zero = 4;
+				// The point opens with the operation- and operand-batching runs, so the first
+				// operator section starts past both. It used to be four lambdas, one per
+				// operation; upstream's eq-indicator batching made it two runs of a different
+				// total length, which is why this is the constants rather than a literal.
+				let zero = LOG_OPERATION_COUNT + LOG_MAX_ARITY;
 				let bitand = zero + layout.zero_r_x_prime_len;
 				let intmul = bitand + layout.bitand_r_x_prime_len;
 				let binmul = intmul + layout.intmul_r_x_prime_len;
@@ -1035,21 +1044,24 @@ impl<'a> BatchedBasisEvalFn<'a> {
 				let (v_star, rest) = rest.split_at(layout.r_v_len);
 				let (s_outer_star, v_outer_star) = rest.split_at(layout.r_s_len);
 
-				// The pair's basis at its terminal point: the flat monster point with this
-				// operation's sections filled, the lambda slots dead, and the group's other
-				// operations' `r_x'` sections read but weighted by zero.
-				let mut flat = vec![E::zero(); layout.point_len()];
-				flat[section_offsets[slot.index]..section_offsets[slot.index] + slot.r_x_prime_len]
+				// The pair's basis at its terminal point: the monster point from the operator
+				// sections onward, with this operation's filled and the group's others read but
+				// weighted to nothing by the selector. The batching head is the selector's, so it
+				// is not part of this vector.
+				let head = LOG_OPERATION_COUNT + LOG_MAX_ARITY;
+				let mut flat = vec![E::zero(); layout.point_len() - head];
+				flat[section_offsets[slot.index] - head
+					..section_offsets[slot.index] - head + slot.r_x_prime_len]
 					.clone_from_slice(x_star);
-				flat[off_s..off_s + layout.r_s_len].clone_from_slice(s_star);
-				flat[off_v..off_v + layout.r_v_len].clone_from_slice(v_star);
-				flat[off_s_outer..off_s_outer + layout.r_s_len].clone_from_slice(s_outer_star);
-				flat[off_v_outer..off_v_outer + layout.r_v_len].clone_from_slice(v_outer_star);
-				flat[off_w..off_w + layout.r_y_len + 1].clone_from_slice(w_star);
-				let eq_kk = eq_ind_partial_eval_scalars(kk_star);
-
-				acc +=
-					basis(constraint_system, inout, &slot, &flat, eq_kk) * weight_eval * rho_power;
+				flat[off_s - head..off_s - head + layout.r_s_len].clone_from_slice(s_star);
+				flat[off_v - head..off_v - head + layout.r_v_len].clone_from_slice(v_star);
+				flat[off_s_outer - head..off_s_outer - head + layout.r_s_len]
+					.clone_from_slice(s_outer_star);
+				flat[off_v_outer - head..off_v_outer - head + layout.r_v_len]
+					.clone_from_slice(v_outer_star);
+				flat[off_w - head..off_w - head + layout.r_y_len + 1].clone_from_slice(w_star);
+				acc += basis(constraint_system, inout, &slot, &flat, kk_star.to_vec())
+					* weight_eval * rho_power;
 			}
 		}
 		debug_assert_eq!(off, vals.len());
@@ -1059,17 +1071,23 @@ impl<'a> BatchedBasisEvalFn<'a> {
 
 impl<F: BinaryField> FieldFn<F> for BatchedBasisEvalFn<'_> {
 	fn call<E: FieldOps<Scalar = F> + From<F>>(&self, vals: &[E]) -> E {
-		self.evaluate(vals, |constraint_system, inout, slot, flat, eq_kk| {
-			let scalars = operand_scalars_for(slot.index, eq_kk[..slot.arity].to_vec());
-			evaluate_monster_basis_in(constraint_system, inout, flat, &scalars)
+		self.evaluate(vals, |constraint_system, inout, slot, flat, operand_point| {
+			let selector = BasisSelector {
+				operation: slot.index,
+				operand_point,
+			};
+			evaluate_monster_basis_in(constraint_system, inout, flat, &selector)
 				.expect("the flat point was built to the layout's length")
 		})
 	}
 
 	fn call_native(&self, vals: &[F]) -> F {
-		self.evaluate(vals, |constraint_system, inout, slot, flat, eq_kk| {
-			let scalars = operand_scalars_for(slot.index, eq_kk[..slot.arity].to_vec());
-			evaluate_monster_basis(constraint_system, inout, flat, &scalars)
+		self.evaluate(vals, |constraint_system, inout, slot, flat, operand_point| {
+			let selector = BasisSelector {
+				operation: slot.index,
+				operand_point,
+			};
+			evaluate_monster_basis(constraint_system, inout, flat, &selector)
 				.expect("the flat point was built to the layout's length")
 		})
 	}

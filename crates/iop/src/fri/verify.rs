@@ -108,6 +108,28 @@ where
 			);
 		}
 
+		// A verification is where the query count and the codeword width stop being numbers and
+		// start being audits, so both are checked here rather than at parameter construction —
+		// which WHIR's size estimation and its saturating budgets also walk without ever drawing
+		// a query.
+		//
+		// Zero queries is a verifier that checks nothing and accepts everything.
+		assert!(
+			params.n_test_queries() > 0,
+			"precondition: a FRI verification must draw at least one test query"
+		);
+		// Query indices are sampled with `sample_bits`, which consumes four stream bytes and so
+		// yields at most 32 bits — on the native side and in circuit alike, by construction. A
+		// codeword wider than 2^32 would therefore have every query confined to its low 2^32
+		// positions, the rest never audited, and NOTHING would object: the two sides agree on the
+		// truncated index, so no test and no verifier notices. Refuse to verify instead.
+		assert!(
+			params.rs_code().log_len() <= u32::BITS as usize,
+			"query indices are sampled at 32 bits, so a codeword of 2^{} would leave most of it \
+			 unaudited",
+			params.rs_code().log_len(),
+		);
+
 		// The committed codeword's Merkle tree has one coset per leaf, so its depth is the number
 		// of index bits.
 		let index_bits = params.index_bits();

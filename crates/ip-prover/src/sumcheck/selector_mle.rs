@@ -1,11 +1,10 @@
 // Copyright 2023-2025 Irreducible Inc.
 // Copyright 2026 The Binius Developers
 
+use binius_compute::BufferData;
 use binius_field::{Field, PackedField, WideMul};
 use binius_ip::sumcheck::RoundCoeffs;
-use binius_math::{
-	FieldBuffer, field_buffer::BufferData, multilinear::fold::fold_highest_var_inplace,
-};
+use binius_math::{FieldBuffer, multilinear::fold::fold_highest_var_inplace};
 use binius_utils::{bitwise::Bitwise, rayon::prelude::*};
 use itertools::izip;
 
@@ -130,7 +129,7 @@ where
 
 		// The fold below reads both halves concurrently from many rayon tasks.
 		// Borrowed halves cross that boundary for any backing store the buffer is built on.
-		let (selected_0, selected_1) = self.selected.split_half_ref();
+		let (selected_0, selected_1) = self.selected.split_half();
 
 		let packed_prime_evals = (0..chunk_count)
 			.into_par_iter()
@@ -269,7 +268,7 @@ mod tests {
 	use binius_field::FieldOps;
 	use binius_ip::sumcheck::verify;
 	use binius_math::{
-		multilinear::{eq::eq_ind, evaluate::evaluate as multilinear_evaluate},
+		multilinear::{eq::eq_ind, evaluate::evaluate},
 		test_utils::{Packed128b, random_scalars},
 	};
 	use binius_transcript::{ProverTranscript, fiat_shamir::HasherChallenger};
@@ -323,7 +322,7 @@ mod tests {
 				let masked = izip!(&selected_scalars, selector_scalars)
 					.map(|(&selected, &selector)| selected * selector + (F::ONE - selector))
 					.collect_vec();
-				let value = multilinear_evaluate(&FieldBuffer::<P>::from_values(&masked), point);
+				let value = evaluate(&FieldBuffer::<P>::from_values(&masked), point);
 				Claim {
 					point: point.clone(),
 					value,
@@ -376,20 +375,13 @@ mod tests {
 
 		// The claimed evaluations must match direct evaluation of the multilinears at the challenge
 		// point.
-		assert_eq!(
-			selected_eval,
-			multilinear_evaluate(&selected, &reduced_point),
-			"selected evaluation"
-		);
+		assert_eq!(selected_eval, evaluate(&selected, &reduced_point), "selected evaluation");
 		for (i, (&selector_eval, selector_scalars)) in
 			izip!(selector_evals, &selector_columns).enumerate()
 		{
 			assert_eq!(
 				selector_eval,
-				multilinear_evaluate(
-					&FieldBuffer::<P>::from_values(selector_scalars),
-					&reduced_point
-				),
+				evaluate(&FieldBuffer::<P>::from_values(selector_scalars), &reduced_point),
 				"selector {i} evaluation"
 			);
 		}

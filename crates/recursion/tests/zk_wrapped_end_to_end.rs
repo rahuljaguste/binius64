@@ -152,7 +152,7 @@ fn replay(
 	statement: &[Word],
 	proof: &[u8],
 	recorded: &Recorded,
-	filler: &mut WitnessFiller,
+	filler: &mut WitnessFiller<'_>,
 ) {
 	let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof.to_vec());
 	let filler_channel = WitnessFillerChannel::<_, StdChallenger, Blake3Merkle>::new(

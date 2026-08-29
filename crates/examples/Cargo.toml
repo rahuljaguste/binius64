@@ -14,6 +14,7 @@ binius-circuits = { path = "../circuits" }
 binius-core = { path = "../core" }
 binius-frontend = { path = "../frontend" }
 binius-hash = { path = "../hash" }
+binius-hash-prover = { path = "../hash-prover" }
 binius-prover = { path = "../prover", default-features = false }
 binius-transcript = { path = "../transcript" }
 binius-utils = { path = "../utils", features = ["platform-diagnostics"] }
@@ -83,10 +84,17 @@ harness = false
 name = "sha512"
 harness = false
 
+[[bench]]
+name = "sha3"
+harness = false
+
+[[bench]]
+name = "sha3_512"
+harness = false
+
 [features]
 default = []
 perfetto = ["tracing-profile/perfetto"]
-rayon = ["binius-utils/rayon"]
 
 # Tutorial examples
 [[example]]

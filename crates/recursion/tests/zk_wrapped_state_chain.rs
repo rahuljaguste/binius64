@@ -155,7 +155,7 @@ fn replay_leaves(
 	fx: &ZkFixture,
 	leaves: &[&Leaf],
 	recorded: &Recorded,
-	filler: &mut WitnessFiller,
+	filler: &mut WitnessFiller<'_>,
 ) {
 	let mut remaining = recorded.inputs.clone();
 	for leaf in leaves {

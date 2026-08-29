@@ -71,8 +71,8 @@ pub mod xmss;
 /// adversary", which this is not:
 ///
 /// - **Classical.** The hashes here are *tweaked* — keyed by `(public_param, tweak_type,
-///   sub_position, index)` via [`hashing::tweak_hash`] — so the notion the construction rests on
-///   is target-collision / second-preimage resistance at ~`2^n` = 2^128, not plain collision
+///   sub_position, index)` via [`hashing::tweak_hash`] — so the notion the construction rests on is
+///   target-collision / second-preimage resistance at ~`2^n` = 2^128, not plain collision
 ///   resistance at ~`2^(n/2)`. That is the whole reason the tweak is there.
 /// - **Quantum.** Grover halves the preimage exponent, so ~`2^(n/2)` = **2^64**. That is NIST
 ///   category 1, comparable to AES-128 — the same level SPHINCS+ assigns to a 16-byte `n`.

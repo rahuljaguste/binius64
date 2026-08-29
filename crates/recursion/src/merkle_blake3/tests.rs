@@ -11,11 +11,10 @@ use std::array;
 
 use binius_circuits::blake3::{CHUNK_END, CHUNK_START, IV, PARENT, ROOT, ref_compress};
 use binius_core::Word;
-use binius_field::BinaryField128bGhash as B128;
+use binius_field::Ghash128b as B128;
 use binius_frontend::{CircuitBuilder, CircuitStat, PopulateError, WitnessFiller};
 use binius_hash::{
-	Blake3Compression, Blake3HashSuite, CompressionFunction, binary_merkle_tree::HashSuite,
-	hash_serialize,
+	Blake3Compression, Blake3HashSuite, CompressionFunction, HashSuite, hash_serialize,
 };
 use binius_iop::merkle_tree::MerkleTreeScheme;
 use binius_iop_prover::merkle_tree::{MerkleTreeProver, prover::BinaryMerkleTreeProver};
@@ -71,7 +70,7 @@ fn digest_wires(builder: &CircuitBuilder, n: usize) -> Vec<Digest> {
 }
 
 /// Writes one field element into each element's pair of wires.
-fn fill_elements(w: &mut WitnessFiller, wires: &[Element], values: &[B128]) {
+fn fill_elements(w: &mut WitnessFiller<'_>, wires: &[Element], values: &[B128]) {
 	// A count mismatch would leave wires unwritten, which reads later as a wrong value.
 	assert_eq!(wires.len(), values.len(), "one element per value");
 	// Splitting a value across its two wires is the packing convention, not a choice here.
@@ -81,7 +80,7 @@ fn fill_elements(w: &mut WitnessFiller, wires: &[Element], values: &[B128]) {
 }
 
 /// Writes one 32-byte digest into each digest's wires.
-fn fill_digests(w: &mut WitnessFiller, wires: &[Digest], bytes: &[[u8; 32]]) {
+fn fill_digests(w: &mut WitnessFiller<'_>, wires: &[Digest], bytes: &[[u8; 32]]) {
 	// As with elements, an unwritten wire would masquerade as a corrupted digest.
 	assert_eq!(wires.len(), bytes.len(), "one digest per byte string");
 	// The byte order each wire holds is fixed by the digest convention.
@@ -1050,10 +1049,7 @@ fn two_lane_packing_still_saves_a_fifth_per_leaf() {
 	// the old "about one lone leaf" would now be false, so assert what is true and leave the
 	// margin visible.
 	assert!(paired < 2 * single, "pairing must still beat two lone leaves");
-	assert!(
-		paired / 2 < single - single / 8,
-		"pairing must save at least an eighth per leaf"
-	);
+	assert!(paired / 2 < single - single / 8, "pairing must save at least an eighth per leaf");
 }
 
 #[test]

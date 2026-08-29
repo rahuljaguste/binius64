@@ -19,8 +19,8 @@ use binius_core::{
 	constraint_system::{ConstraintSystem, InoutSegment},
 	word::Word,
 };
-use binius_field::BinaryField128bGhash as B128;
-use binius_hash::binary_merkle_tree::HashSuite;
+use binius_field::Ghash128b as B128;
+use binius_hash::HashSuite;
 use binius_iop::{
 	basefold::compiler::BaseFoldVerifierCompiler,
 	channel::OracleSpec,
@@ -58,8 +58,8 @@ use crate::{
 /// - `log_code_len` in `60..64`: the shift amount is legal, so *neither* profile complains, but
 ///   `F::BYTE_SIZE` is `2^4` and the result overflows `usize` silently. Setup returns `Ok` with
 ///   corrupt FRI parameters. This is the worst band: no diagnostic in any profile.
-/// - `log_inv_rate >= 2^31`: the `as i32` negation in
-///   [`binius_iop::fri::calculate_n_test_queries`] overflows.
+/// - `log_inv_rate >= 2^31`: the `as i32` negation in [`binius_iop::fri::calculate_n_test_queries`]
+///   overflows.
 ///
 /// So the quantity to stay under is 60, not `F::DEGREE`. What keeps the sum there on this path is
 /// that `usize` deserializes from four bytes (see `binius_utils::serialization`), capping the

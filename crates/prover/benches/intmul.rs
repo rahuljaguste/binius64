@@ -1,7 +1,7 @@
 // Copyright 2025-2026 The Binius Developers
 use binius_compute::BufferPool;
 use binius_core::word::Word;
-use binius_field::{BinaryField128bGhash, Field, PackedBinaryGhash1x128b};
+use binius_field::{Field, Ghash128b, PackedBinaryGhash1x128b};
 use binius_hash::StdHashSuite;
 use binius_iop::{
 	basefold::compiler::BaseFoldVerifierCompiler, channel::OracleSpec, fri::MinProofSizeStrategy,
@@ -35,7 +35,7 @@ use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, 
 use rand::prelude::*;
 
 type P = PackedBinaryGhash1x128b;
-type F = BinaryField128bGhash;
+type F = Ghash128b;
 
 /// Number of exponents is `2^LOG_NUM`.
 const LOG_NUM: usize = 14;
@@ -133,7 +133,7 @@ fn bench_intmul_prove(c: &mut Criterion) {
 					intmul_prover.prove(witness.take().expect("set in setup"));
 				},
 				BatchSize::SmallInput,
-			)
+			);
 		},
 	);
 
@@ -156,7 +156,7 @@ fn bench_intmul_prove(c: &mut Criterion) {
 					intmul_prover.prove(witness);
 				},
 				BatchSize::SmallInput,
-			)
+			);
 		},
 	);
 
@@ -187,7 +187,7 @@ fn bench_intmul_phases(c: &mut Criterion) {
 		let mut transcript = ProverTranscript::new(StdChallenger::default());
 		let mut prover = IntMulProver::<_, P, _>::new(0, &mut transcript, &alloc);
 		let w = Witness::<_, P>::new(&alloc, &a, &b, &c_lo, &c_hi).unwrap();
-		prover.phase1(&initial_eval_point, w.b_prodcheck, witness.b_leaves.to_ref(), exp_eval)
+		prover.phase1(&initial_eval_point, w.b_prodcheck, witness.b_leaves.as_view(), exp_eval)
 	};
 	let phase2 = frobenius_twist(Word::LOG_BITS, &phase1.eval_point, &phase1.b_leaves_evals);
 	let phase3 = {
@@ -229,7 +229,12 @@ fn bench_intmul_phases(c: &mut Criterion) {
 			|b_prodcheck| {
 				let mut transcript = ProverTranscript::new(StdChallenger::default());
 				let mut prover = IntMulProver::<_, P, _>::new(0, &mut transcript, &alloc);
-				prover.phase1(&initial_eval_point, b_prodcheck, witness.b_leaves.to_ref(), exp_eval)
+				prover.phase1(
+					&initial_eval_point,
+					b_prodcheck,
+					witness.b_leaves.as_view(),
+					exp_eval,
+				)
 			},
 			BatchSize::SmallInput,
 		);
@@ -311,7 +316,7 @@ fn bench_intmul_phases(c: &mut Criterion) {
 					witness.a_exponents,
 					witness.c_lo_exponents,
 					witness.c_hi_exponents,
-					witness.tables[0].to_ref(),
+					witness.tables[0].as_view(),
 				)
 			},
 			BatchSize::SmallInput,
@@ -342,14 +347,14 @@ fn bench_intmul_components(c: &mut Criterion) {
 	// exponents).
 	group.bench_function("b_leaves", |bencher| {
 		bencher.iter(|| {
-			compute_b_leaves::<_, F, P>(&alloc, witness.a_root.to_ref(), witness.b_exponents)
+			compute_b_leaves::<_, F, P>(&alloc, witness.a_root.as_view(), witness.b_exponents)
 		});
 	});
 
 	// Computing a product tree over the leaves.
 	group.bench_function("product_tree", |bencher| {
 		bencher.iter_batched(
-			|| FieldBuffer::clone_from_slice(&alloc, witness.b_leaves.to_ref()),
+			|| FieldBuffer::from_view_in(&alloc, witness.b_leaves.as_view()),
 			|b_leaves| ProdcheckProver::<_, P>::new(Word::LOG_BITS, &alloc, b_leaves),
 			BatchSize::SmallInput,
 		);
@@ -367,7 +372,7 @@ fn bench_intmul_components(c: &mut Criterion) {
 		let mut transcript = ProverTranscript::new(StdChallenger::default());
 		let mut prover = IntMulProver::<_, P, _>::new(0, &mut transcript, &alloc);
 		let w = Witness::<_, P>::new(&alloc, &a, &b, &c_lo, &c_hi).unwrap();
-		prover.phase1(&initial_eval_point, w.b_prodcheck, witness.b_leaves.to_ref(), exp_eval)
+		prover.phase1(&initial_eval_point, w.b_prodcheck, witness.b_leaves.as_view(), exp_eval)
 	};
 	let phase2 = frobenius_twist(Word::LOG_BITS, &phase1.eval_point, &phase1.b_leaves_evals);
 
@@ -385,7 +390,7 @@ fn bench_intmul_components(c: &mut Criterion) {
 					})
 					.collect();
 				let gamma = random_scalars::<F>(&mut rng, Word::LOG_BITS);
-				let eq_weights = eq_ind_partial_eval_scalars::<F>(&gamma);
+				let eq_weights = eq_ind_partial_eval_scalars(&gamma);
 				(witness.a_root.clone(), claims, eq_weights)
 			},
 			|(a_root, claims, eq_weights)| {

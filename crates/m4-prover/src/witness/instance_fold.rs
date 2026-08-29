@@ -8,13 +8,9 @@ use binius_compute::{Allocator, VecLike};
 use binius_core::{ValueTable, word::Word};
 use binius_field::{BinaryField, PackedField};
 use binius_math::{FieldVec, inner_product::inner_product};
-use binius_prover::fold_word::WordFolder;
+pub use binius_prover::fold_word::FoldedWord;
+use binius_prover::fold_word::WordAxisFolder;
 use binius_utils::{checked_arithmetics::log2_ceil_usize, rayon::prelude::*};
-
-/// One 64-bit word with its bit axis expanded into full field elements.
-///
-/// Each bit position becomes one element, so the word is carried in oblong form.
-pub type FoldedWord<F> = [F; Word::BITS];
 
 /// The committed witness of a batch, with its instance axis collapsed at a point.
 ///
@@ -76,7 +72,7 @@ impl<F: BinaryField, A: Allocator> FoldedWitness<F, A> {
 
 		// The bit lookup tables and per-chunk weights depend only on the point.
 		// Build them once here, then share them across every word position.
-		let folder = WordFolder::<F>::new(r_rho);
+		let folder = WordAxisFolder::<F>::new(r_rho);
 		let n_words = table.n_hidden_words();
 
 		// Invariant: the stored words split evenly into one chunk per committed word.
@@ -174,7 +170,7 @@ mod tests {
 		},
 		test_utils::random_scalars,
 	};
-	use binius_prover::fold_word::fold_words;
+	use binius_prover::fold_word::BitAxisFolder;
 	use binius_utils::checked_arithmetics::log2_ceil_usize;
 	use binius_verifier::config::B128;
 	use rand::prelude::*;
@@ -311,7 +307,7 @@ mod tests {
 			let lhs = folded.evaluate(r_bit, r_wire);
 
 			// Route B: collapse each word's bits against the bit coordinates first.
-			let bit_tensor = eq_ind_partial_eval_scalars::<B128>(r_bit);
+			let bit_tensor = eq_ind_partial_eval_scalars(r_bit);
 
 			// Gather every instance's committed words, instance-major, each run zero-padded to the
 			// width of the word axis:
@@ -329,7 +325,8 @@ mod tests {
 				committed.extend_from_slice(&vv.combined_witness()[offset..]);
 				committed.resize(committed.len() + padded_words - n_committed, Word::ZERO);
 			}
-			let folded_words = fold_words::<B128, P, _>(&GlobalAllocator, &committed, &bit_tensor);
+			let folded_words =
+				BitAxisFolder::new(&bit_tensor).fold::<P, _>(&GlobalAllocator, &committed);
 
 			// Route B evaluates over (word, instance), so the point is reordered to match.
 			let mut point = r_wire.to_vec();

@@ -139,9 +139,9 @@ where
 	let contributions = iter::zip(&tables, iter::zip(&pushforward_eval_claims, &table_eval_claims))
 		.flat_map(|(table, (y_eval, t_eval))| {
 			let (own_point, padding_point) = rho.split_at(table.pushforward_eval_point.len());
-			let weighted_y = y_eval.clone() * eq_ind_zero::<C::Elem>(padding_point);
+			let weighted_y = y_eval.clone() * eq_ind_zero(padding_point);
 			[
-				weighted_y.clone() * eq_ind::<C::Elem>(own_point, table.pushforward_eval_point),
+				weighted_y.clone() * eq_ind(own_point, table.pushforward_eval_point),
 				weighted_y * t_eval.clone(),
 			]
 		})

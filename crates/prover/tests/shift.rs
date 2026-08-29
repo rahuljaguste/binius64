@@ -11,18 +11,18 @@ use binius_core::{
 	},
 	word::Word,
 };
-use binius_field::{AESTowerField8b, BinaryField};
+use binius_field::{BinaryField, Rijndael8b};
 use binius_frontend::{CircuitBuilder, Wire};
 use binius_ip_prover::channel::IPProverChannel;
 use binius_math::{
 	BinarySubspace,
 	inner_product::{inner_product, inner_product_buffers},
 	multilinear::eq::eq_ind_partial_eval,
-	univariate::lagrange_evals,
+	univariate::EvaluationDomain,
 };
 use binius_prover::{
-	fold_word::fold_words,
-	protocols::shift::{OperatorClaims, OperatorData, build_key_collection, prove},
+	fold_word::BitAxisFolder,
+	protocols::shift::{self, KeyCollection, OperatorClaims, OperatorData},
 };
 use binius_transcript::ProverTranscript;
 use binius_utils::checked_arithmetics::log2_ceil_usize;
@@ -299,13 +299,13 @@ fn evaluate_image<F: BinaryField>(
 	r_zhat_prime: F,
 	r_x_prime_tensor: &[F],
 ) -> F {
-	let l_tilde = lagrange_evals(subspace, r_zhat_prime);
+	let l_tilde = subspace.lagrange_evals_buffer(r_zhat_prime);
 	let univariate = image
 		.iter()
 		.map(|&word| {
 			(0..64)
 				.filter(|&i| (word >> i) & Word::ONE == Word::ONE)
-				.map(|i| l_tilde[i as usize])
+				.map(|i| l_tilde.get(i as usize))
 				.sum()
 		})
 		.collect::<Vec<_>>();
@@ -317,15 +317,15 @@ pub fn evaluate_witness<F: BinaryField>(words: &[Word], r_j: &[F], r_y: &[F]) ->
 	let r_j_tensor = eq_ind_partial_eval::<F>(r_j);
 	let r_y_tensor = eq_ind_partial_eval::<F>(r_y);
 
-	let r_j_witness = fold_words::<_, F, _>(&GlobalAllocator, words, r_j_tensor.as_ref());
+	let r_j_witness = BitAxisFolder::new(r_j_tensor.as_ref()).fold::<F, _>(&GlobalAllocator, words);
 
 	inner_product_buffers(&r_j_witness, &r_y_tensor)
 }
 
 #[test]
 fn test_shift_prove_and_verify() {
-	use binius_field::{BinaryField128bGhash, Field, PackedBinaryGhash2x128b, Random};
-	type F = BinaryField128bGhash;
+	use binius_field::{Field, Ghash128b, PackedBinaryGhash2x128b, Random};
+	type F = Ghash128b;
 	type P = PackedBinaryGhash2x128b;
 	let mut rng = StdRng::seed_from_u64(0);
 
@@ -359,32 +359,26 @@ fn test_shift_prove_and_verify() {
 		// — mirroring the prover/verifier skip of the IntMul reduction in `binius_prover` /
 		// `binius_verifier`.
 		let intmul_is_empty = cs.imul_constraints.is_empty();
-		let r_x_prime_intmul = if let Some(log_intmul_constraint_count) = cs.log_imul_constraints()
-		{
-			(0..log_intmul_constraint_count as u128)
-				.map(F::new)
-				.collect::<Vec<_>>()
-		} else {
-			Vec::new()
-		};
+		let r_x_prime_intmul = cs
+			.log_imul_constraints()
+			.map_or_else(Vec::new, |log_count| {
+				(0..log_count as u128).map(F::new).collect::<Vec<_>>()
+			});
 
 		// A constraint system may equally have zero BMUL constraints, and the BinMul operator is
 		// then empty for the same reason.
 		let binmul_is_empty = cs.bmul_constraints.is_empty();
-		let r_x_prime_binmul = if let Some(log_binmul_constraint_count) = cs.log_bmul_constraints()
-		{
-			(0..log_binmul_constraint_count as u128)
-				.map(F::new)
-				.collect::<Vec<_>>()
-		} else {
-			Vec::new()
-		};
+		let r_x_prime_binmul = cs
+			.log_bmul_constraints()
+			.map_or_else(Vec::new, |log_count| {
+				(0..log_count as u128).map(F::new).collect::<Vec<_>>()
+			});
 
 		// Sample univariate eval point — the bitand and intmul operators share
 		// `r_zhat_prime` so the verifier can compute `h_op_evals` once for both.
 		let r_zhat_prime = F::random(&mut rng);
 
-		let subspace = BinarySubspace::<AESTowerField8b>::with_dim(Word::LOG_BITS).isomorphic();
+		let subspace = BinarySubspace::<Rijndael8b>::with_dim(Word::LOG_BITS).isomorphic();
 
 		let bitand_evals = compute_bitand_images(&cs.and_constraints, &value_vec).map(|image| {
 			evaluate_image(
@@ -422,7 +416,7 @@ fn test_shift_prove_and_verify() {
 		};
 
 		// Build prover's constraint system
-		let key_collection = build_key_collection(&cs, InoutSegment::Public);
+		let key_collection = KeyCollection::build(&cs, InoutSegment::Public);
 
 		// Create prover transcript and call the prover
 		let mut prover_transcript = ProverTranscript::<StdChallenger>::default();
@@ -454,7 +448,7 @@ fn test_shift_prove_and_verify() {
 			r_x_prime: r_x_prime_binmul.clone(),
 		};
 
-		let prover_output = prove::<F, P, _, _>(
+		let prover_output = shift::prove::<_, P, _, _>(
 			&key_collection,
 			value_vec.public(),
 			value_vec.non_public(),
@@ -506,10 +500,12 @@ fn test_shift_prove_and_verify() {
 			&cs,
 			InoutSegment::Public,
 			public_eval,
-			&verifier_zero_data,
-			&verifier_bitand_data,
-			&verifier_intmul_data,
-			&verifier_binmul_data,
+			[
+				&verifier_zero_data.r_x_prime,
+				&verifier_bitand_data.r_x_prime,
+				&verifier_intmul_data.r_x_prime,
+				&verifier_binmul_data.r_x_prime,
+			],
 			&subspace,
 			&r_zhat_prime,
 			&verifier_output,

@@ -2,11 +2,10 @@
 
 //! A smoke test that the channel records arithmetic into a circuit that compiles.
 
-use binius_field::BinaryField128bGhash as B128;
+use binius_field::Ghash128b as B128;
 use binius_frontend::CircuitStat;
 use binius_ip::channel::IPVerifierChannel;
-use binius_recursion::merkle_gadget::Blake3Merkle;
-use binius_recursion::Binius64BuilderChannel;
+use binius_recursion::{Binius64BuilderChannel, merkle_gadget::Blake3Merkle};
 
 #[test]
 fn records_received_arithmetic_as_constraints() {

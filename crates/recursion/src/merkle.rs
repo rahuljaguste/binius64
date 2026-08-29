@@ -40,75 +40,92 @@
 //! Counts below are AND and BMUL constraints as the frontend compiles them.
 //! Every one is pinned by this module's tests.
 //!
-//! One single-lane block compression is 726 AND constraints.
-//! A gate costs one constraint whatever its width, so two compressions can share one core.
-//! Running them as the two 32-bit lanes of that core brings each to about 380.
-//! Both places that hash independent values take this route:
+//! The Zero column is left out of them, and it is not empty.
+//! Assertions and linear definitions compile into it rather than into AND.
+//! The wiring evaluation walks Zero constraints in the same sum as the BitAnd ones.
+//! So they are not free to the outer proof this gadget compiles into.
+//!
+//! The two columns are not priced alike.
+//! A Zero constraint carries one operand array to that walk where an AND carries three.
+//! So they combine at `AND + ZERO / 3`, and adding them at par overcharges Zero threefold.
+//!
+//! An AND count is a budget for the AND reduction, not a proxy for the shift reduction.
+//! The layer-depth arithmetic below is still safe, though not because it compares AND to AND.
+//! Zero tracks AND at roughly 28% on both sides of that trade, a climbed level and a fold node.
+//! Its break-even therefore lands within rounding of the AND column's, and picks the same depth.
+//! These ratios are measured rather than pinned, unlike every figure in the table.
+//!
+//! One block compression is 368 AND constraints.
+//!
+//! A gate costs one constraint whatever its width.
+//! A compression already spends both 32-bit lanes of every gate, on its own two halves.
+//! So a second compression sharing that core saves only what the split costs, a few percent.
+//!
+//! Every place that hashes independent values still takes this route:
 //!
 //! - folding a layer of digests up to the root above it
 //! - hashing the leaves of a whole committed vector
+//! - climbing two openings' authentication paths in step
 //!
-//! | what is measured                        | AND          | BMUL |
-//! | --------------------------------------- | ------------ | ---- |
-//! | a one-element leaf digest               | 697          | 0    |
-//! | a sixteen-element leaf digest           | 2279         | 0    |
-//! | two one-element leaves sharing a core   | 707 per pair | 0    |
-//! | one inner node on its own core          | 742          | 0    |
-//! | one inner node sharing a core           | 380 per node | 0    |
-//! | one node of a verified layer's fold     | 380 per node | 0    |
-//! | one climbed level of an opening         | 746          | 0    |
-//! | picking the layer entry of an opening   | 4 * 2^L      | 0    |
+//! A climb is sequential, so an opening cannot share cores with itself.
+//! Two openings can, since the queries are independent, which is what the last of those does.
+//! An odd query count leaves one opening climbing on its own.
 //!
-//! The BMUL column is empty throughout, and that is not an accident of this module: ordering a
-//! pair and picking a layer entry are selects, and a select lowers to a mask AND. Nothing an
-//! opening does multiplies.
+//! | what is measured                        | AND           | BMUL          |
+//! | --------------------------------------- | ------------- | ------------- |
+//! | a one-element leaf digest               | 376           | 0             |
+//! | a sixteen-element leaf digest           | 2263          | 0             |
+//! | two one-element leaves sharing a core   | 707 per pair  | 0             |
+//! | one inner node on its own core          | 384           | 0             |
+//! | one inner node sharing a core           | 380 per node  | 0             |
+//! | one node of a verified layer's fold     | 380 per node  | 0             |
+//! | one climbed level of a lone opening     | 384           | 8             |
+//! | one climbed level of a paired opening   | 377 per query | 8 per query   |
+//! | picking the layer entry of an opening   | 0             | 4 * (2^L - 1) |
 //!
 //! Write `D` for the tree depth and `L` for the depth of the layer an opening climbs to.
-//! One opening therefore costs
+//! One opening of a pair therefore costs
 //!
 //! ```text
-//!     AND  = leaf digest + 746 * (D - L) + 4 * 2^L
-//!     BMUL = 0
+//!     AND  = half a shared leaf digest + 377 * (D - L)
+//!     BMUL = 8 * (D - L) + 4 * (2^L - 1)
 //! ```
 //!
-//! and the layer it lands on costs about `380 * (2^L - 1)` AND once, shared by every query.
-//! The per-node figure is asymptotic: cores pair up, so a lone node pays the full 742.
+//! and the layer it lands on costs `380 * (2^L - 1)` AND once, shared by every query.
 //!
 //! ## Choosing the layer depth
 //!
 //! Raising `L` by one level changes the bill per query, out of `n_q` queries, by
 //!
 //! ```text
-//!     -746 + 4 * 2^L + 380 * 2^L / n_q
+//!     AND  :  -377 + 380 * 2^L / n_q
+//!     BMUL :  +4 * 2^L - 8
 //! ```
 //!
-//! One column, so one budget to minimise. Break-even is at
+//! The two columns behave nothing alike.
+//!
+//! - The AND column breaks even at `2^L = 0.99 * n_q`, which is the native rule itself.
+//! - That native rule sets the layer depth to `ceil(log2(n_q))`.
+//! - The BMUL column gains nothing past `L = 1`, since the entry selector grows with the layer.
+//! - The climb it shortens gives back only eight selects a level, which never covers that.
+//!
+//! AND and BMUL fill separate constraint columns, so there is no one budget to minimise.
+//! At `D = 20`, `n_q = 100` and one-element leaves, charging a BMUL like an AND:
 //!
 //! ```text
-//!     2^L = 746 / (4 + 380 / n_q)
+//!     L = 6 :  5876 AND + 364 BMUL
+//!     L = 7 :  5740 AND + 612 BMUL
+//!     L = 8 :  5846 AND + 1116 BMUL
 //! ```
 //!
-//! At `D = 20`, `n_q = 100` and one-element leaves, that puts the optimum at `L = 7`:
+//! AND still leads BMUL several times over, so the AND column decides.
 //!
-//! ```text
-//!     L = 6 :  11397 + 239 = 11636
-//!     L = 7 :  10907 + 483 = 11390
-//!     L = 8 :  10673 + 969 = 11642
-//! ```
-//!
-//! which is exactly `ceil(log2(n_q))`, the rule the native verifier already applies. The two
-//! agreed only by coincidence before, when the climb and the entry selector billed to different
-//! columns; now the circuit's cheapest layer depth and the native one are the same number.
-//!
-//! It still tracks `log2(n_q)` rather than being constant, so a different query count means
-//! re-running the arithmetic above.
-//!
-//! One lever is still open.
-//! A climb is sequential, so an opening cannot share cores with itself.
-//! Two openings can, since the queries are independent.
-//!
-//! Verifying a pair of them in shared cores costs about 380 AND per level per query.
-//! That halves what raising `L` saves, so the AND-optimal `L` drops by roughly one level.
+//! - On AND alone the cheapest choice is `L = 7`.
+//! - Charging BMUL at the same rate moves it to `L = 6`.
+//! - Lone climbs land in the same place, since a level costs them barely 2% more.
+//! - Neither is a constant, since both track `log2(n_q)`.
+//! - A different query count means re-running the arithmetic above.
+//! - Which column is scarce depends on what the rest of the circuit put in each one.
 
 use std::array;
 
@@ -167,7 +184,7 @@ pub fn digest_words(bytes: &[u8; 32]) -> [u64; DIGEST_WORDS] {
 }
 
 /// Writes a 32-byte digest into the wires that carry it.
-pub fn populate_digest(w: &mut WitnessFiller, digest: &Digest, bytes: &[u8; 32]) {
+pub fn populate_digest(w: &mut WitnessFiller<'_>, digest: &Digest, bytes: &[u8; 32]) {
 	// One wire per eight digest bytes, in the packed order the digest convention fixes.
 	for (wire, value) in digest.iter().zip(digest_words(bytes)) {
 		w[*wire] = Word(value);
@@ -183,7 +200,7 @@ pub const fn element_words(value: u128) -> [u64; ELEMENT_WORDS] {
 }
 
 /// Writes a field element into the wires that carry it.
-pub fn populate_element(w: &mut WitnessFiller, element: &Element, value: u128) {
+pub fn populate_element(w: &mut WitnessFiller<'_>, element: &Element, value: u128) {
 	// Two wires per element, low serialized half first.
 	for (wire, word) in element.iter().zip(element_words(value)) {
 		w[*wire] = Word(word);
@@ -274,6 +291,8 @@ pub fn verify_vector(builder: &CircuitBuilder, root: Digest, data: &[Element], b
 /// The digest the climb arrives at must equal the layer entry the remaining index bits address.
 /// That is what ties the opened leaf to the root the layer was verified against.
 ///
+/// [`verify_opening_2x`] climbs two openings at once, for about half the AND cost a level here.
+///
 /// # Why the index is a wire
 ///
 /// A caller may derive the query index in-circuit, so it cannot be a build-time constant.
@@ -346,6 +365,92 @@ pub fn verify_opening(
 	);
 }
 
+/// Verifies two Merkle openings at once, climbing them in the two lanes of shared cores.
+///
+/// A climb is sequential, so an opening cannot share cores with itself.
+/// Two openings can, since the queries are independent at every level:
+///
+/// ```text
+///     level k:  (running digest of query q, sibling k of query q)  ->  its digest at level k + 1
+/// ```
+///
+/// Both queries open the same commitment, so their climbs span the same levels.
+/// Only the hashing is shared: each query orders its own pair by its own index bit, as
+/// [`verify_opening`] does, and matches its own layer entry at the top.
+///
+/// # Panics
+///
+/// Panics unless all of the following hold.
+///
+/// - The layer depth is at most the tree depth.
+/// - The tree depth is below the wire width.
+/// - The layer holds one digest per node at its own depth.
+/// - Both leaves hold the same number of elements.
+/// - Both authentication paths hold one sibling per level between the two depths.
+pub fn verify_opening_2x(
+	builder: &CircuitBuilder,
+	indices: [Wire; 2],
+	values: [&[Element]; 2],
+	layer_depth: usize,
+	tree_depth: usize,
+	layer_digests: &[Digest],
+	branches: [&[Digest]; 2],
+) {
+	assert!(layer_depth <= tree_depth, "precondition: layer_depth must be at most tree_depth");
+	assert!(tree_depth < Word::BITS, "precondition: tree_depth must be below the wire width");
+	assert_eq!(
+		layer_digests.len(),
+		1 << layer_depth,
+		"precondition: layer_digests must have 2^layer_depth entries"
+	);
+	for branch in branches {
+		assert_eq!(
+			branch.len(),
+			tree_depth - layer_depth,
+			"precondition: each branch must have tree_depth - layer_depth siblings"
+		);
+	}
+
+	let builder = builder.subcircuit("verify_opening_2x");
+
+	// Both leaves hold the same number of elements, so the two lanes hash them in lockstep.
+	let mut digests = leaf_digest_2x(&builder.subcircuit("leaf"), values);
+
+	for level in 0..tree_depth - layer_depth {
+		let b = builder.subcircuit(format!("climb[{level}]"));
+
+		// Ordering a pair reads one query's own index bit, so it stays per query.
+		let nodes = array::from_fn(|q| {
+			// A select gate reads bit 63 alone, so lift this level's index bit up to it.
+			let on_right = b.shl(indices[q], (Word::BITS - 1 - level) as u32);
+			let (digest, sibling) = (digests[q], branches[q][level]);
+			// Order the pair by that bit, putting the running digest on the side it names.
+			let left = array::from_fn(|j| b.select(on_right, sibling[j], digest[j]));
+			let right = array::from_fn(|j| b.select(on_right, digest[j], sibling[j]));
+			(left, right)
+		});
+
+		// The two nodes are independent, so one two-lane compression carries both up a level.
+		digests = compress_node_2x(&b, nodes);
+	}
+
+	// The multiplexer reads its candidates as slices, one per layer entry.
+	let entries = layer_digests.iter().map(|d| &d[..]).collect::<Vec<_>>();
+	for (q, digest) in digests.into_iter().enumerate() {
+		// The climb consumed one index bit per level, so the bits above them address the layer.
+		let layer_index = builder.shr(indices[q], (tree_depth - layer_depth) as u32);
+		let selected = multi_wire_multiplex(&builder, &entries, layer_index);
+		// Each query is bound to the entry its own index addresses, hence to the root above it.
+		builder.assert_eq_v(
+			format!("layer_digest[{q}]"),
+			digest,
+			selected
+				.try_into()
+				.expect("the multiplexer returns one wire per digest wire"),
+		);
+	}
+}
+
 /// The digest of one leaf: SHA-256 over its elements, sixteen little-endian bytes each.
 ///
 /// # Panics
@@ -377,8 +482,10 @@ pub fn compress_node(builder: &CircuitBuilder, left: Digest, right: Digest) -> D
 
 /// Two inner Merkle nodes at once, as the two 32-bit lanes of a single compression.
 ///
-/// Nodes at the same level are independent, and a gate costs one constraint whatever its width.
-/// So a pair of nodes costs about what one node costs.
+/// Nodes at the same level are independent, so one core can carry both.
+///
+/// A lone node already fills both lanes with its own split halves.
+/// So the pair saves only that split's overhead, about one percent.
 fn compress_node_2x(builder: &CircuitBuilder, nodes: [(Digest, Digest); 2]) -> [Digest; 2] {
 	// One message block per node, each still a single-lane value in its low 32 bits.
 	let block_0 = node_block(builder, nodes[0].0, nodes[0].1);

@@ -21,7 +21,7 @@ use binius_frontend::{Circuit, CircuitBuilder, Wire, WitnessFiller};
 use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{
-	Prover, delegated_batch::prove_batched_discharge, protocols::shift::build_key_collection,
+	Prover, delegated_batch::prove_batched_discharge, protocols::shift::KeyCollection,
 };
 use binius_recursion::{
 	AggregationRecorder, Recorded, WitnessFillerChannel, merkle_gadget::Blake3Merkle,
@@ -33,7 +33,8 @@ use binius_verifier::{
 	delegated_batch::{ClaimsBound, DelegatedClaim, Error as BatchError, verify_batched_discharge},
 	delegated_claim::{claims, discharge_all},
 	deployment::PinnedConstraintSystem,
-	protocols::shift::{MonsterEvalLayout, evaluate_monster},
+	monster_eval::{MonsterEvalLayout, evaluate_monster},
+	protocols::shift::{LOG_MAX_ARITY, LOG_OPERATION_COUNT},
 };
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -119,6 +120,8 @@ fn record_aggregate(proofs: &[Proved]) -> Recorded {
 		let mut channel = proved
 			.verifier
 			.iop_compiler()
+			.as_basefold()
+			.expect("the recursion path opens with BaseFold")
 			.create_channel(recorder.channel());
 		let inout = channel.observe_words(proved.witness.inout());
 		let claim = proved
@@ -135,7 +138,7 @@ fn record_aggregate(proofs: &[Proved]) -> Recorded {
 }
 
 /// Replays every proof in turn, filling the recorded wires, claims included.
-fn replay_aggregate(proofs: &[Proved], recorded: &Recorded, filler: &mut WitnessFiller) {
+fn replay_aggregate(proofs: &[Proved], recorded: &Recorded, filler: &mut WitnessFiller<'_>) {
 	let mut remaining = recorded.inputs.clone();
 	for proved in proofs {
 		let mut transcript =
@@ -148,6 +151,8 @@ fn replay_aggregate(proofs: &[Proved], recorded: &Recorded, filler: &mut Witness
 		let mut channel = proved
 			.verifier
 			.iop_compiler()
+			.as_basefold()
+			.expect("the recursion path opens with BaseFold")
 			.create_channel(filler_channel);
 		let inout = channel.observe_words(proved.witness.inout());
 		let claim = proved
@@ -228,7 +233,7 @@ fn parse(fixture: &Fixture, claim_elems: &[Vec<B128>]) -> Vec<DelegatedClaim<B12
 /// Proves a batched discharge, binding the claims to the transcript first.
 fn prove_batch(fixture: &Fixture, claim_elems: &[Vec<B128>]) -> Vec<u8> {
 	let inner_cs = fixture.inner.verifier.constraint_system();
-	let key_collection = build_key_collection(inner_cs, InoutSegment::Public);
+	let key_collection = KeyCollection::build(inner_cs, InoutSegment::Public);
 	let claims = parse(fixture, claim_elems);
 
 	let mut transcript = ProverTranscript::new(StdChallenger::default());
@@ -479,6 +484,8 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 		let mut channel = proved
 			.verifier
 			.iop_compiler()
+			.as_basefold()
+			.expect("the recursion path opens with BaseFold")
 			.create_channel(recorder.channel());
 		let inout = channel.observe_words(proved.witness.inout());
 		let claim = proved
@@ -524,6 +531,8 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 			let mut channel = proved
 				.verifier
 				.iop_compiler()
+				.as_basefold()
+				.expect("the recursion path opens with BaseFold")
 				.create_channel(filler_channel);
 			let inout = channel.observe_words(proved.witness.inout());
 			let claim = proved
@@ -542,7 +551,7 @@ fn a_level_collapses_its_childrens_claims_into_one() {
 		assert_eq!(claims.len(), proofs.len());
 
 		// The level's own batch proof, over the claims the replays produced, bound the same way.
-		let key_collection = build_key_collection(&inner_cs, InoutSegment::Public);
+		let key_collection = KeyCollection::build(&inner_cs, InoutSegment::Public);
 		let layout = MonsterEvalLayout::for_constraint_system(&inner_cs, InoutSegment::Public);
 		let parsed: Vec<DelegatedClaim<B128>> = claims
 			.iter()
@@ -783,6 +792,8 @@ fn a_published_claim_missing_from_the_replay_is_loud() {
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
+		.as_basefold()
+		.expect("the recursion path opens with BaseFold")
 		.create_channel(builder_channel);
 	let inout = channel.observe_words(proved.witness.inout());
 	let claim = proved
@@ -807,6 +818,8 @@ fn a_published_claim_missing_from_the_replay_is_loud() {
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
+		.as_basefold()
+		.expect("the recursion path opens with BaseFold")
 		.create_channel(filler_channel);
 	let inout = channel.observe_words(proved.witness.inout());
 	let _ = proved
@@ -837,6 +850,8 @@ fn a_replay_filling_an_unpublished_claim_is_loud() {
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
+		.as_basefold()
+		.expect("the recursion path opens with BaseFold")
 		.create_channel(builder_channel);
 	let inout = channel.observe_words(proved.witness.inout());
 	// The build drops its claim without publishing — the unsound-recording shape the replay
@@ -859,6 +874,8 @@ fn a_replay_filling_an_unpublished_claim_is_loud() {
 	let mut channel = proved
 		.verifier
 		.iop_compiler()
+		.as_basefold()
+		.expect("the recursion path opens with BaseFold")
 		.create_channel(filler_channel);
 	let inout = channel.observe_words(proved.witness.inout());
 	let claim = proved
@@ -912,7 +929,8 @@ fn the_claims_reach_the_batching_challenge() {
 
 /// Corrupting ANY section of a claim's point is rejected — named section by section.
 ///
-/// The sweep above flips index 0, which is a lambda, so it says nothing about the sections further
+/// The sweep above flips index 0, which is a batching challenge, so it says nothing about the
+/// sections further
 /// in. That matters most for the two the outer shift axis added: if `s_outer` or `v_outer` were
 /// read at a fixed point rather than as axes — which is exactly what the argument used to do — a
 /// claim could be moved there for free and every existing test would still pass.
@@ -933,7 +951,8 @@ fn corrupting_any_section_of_a_claims_point_is_rejected() {
 		sections.push((name, *off, len));
 		*off += len;
 	};
-	push("lambdas", 4, &mut off);
+	push("operation_batch", LOG_OPERATION_COUNT, &mut off);
+	push("operand_batch", LOG_MAX_ARITY, &mut off);
 	push("r_x'[zero]", layout.zero_r_x_prime_len, &mut off);
 	push("r_x'[bitand]", layout.bitand_r_x_prime_len, &mut off);
 	push("r_x'[intmul]", layout.intmul_r_x_prime_len, &mut off);

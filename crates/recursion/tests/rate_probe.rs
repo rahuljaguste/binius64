@@ -97,7 +97,10 @@ fn recorded_leaf_cost_by_rate() {
 			)
 			.unwrap();
 			let inout = wrapped.observe_words(witness.inout());
-			let claim = zk.inner_iop_verifier().verify(&inout, &mut wrapped).unwrap();
+			let claim = zk
+				.inner_iop_verifier()
+				.verify(&inout, &mut wrapped)
+				.unwrap();
 			wrapped.check_claim_in_gates(claim);
 			drop(inout);
 			let _ = wrapped.finish().unwrap();

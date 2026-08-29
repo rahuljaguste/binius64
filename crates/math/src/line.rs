@@ -1,18 +1,24 @@
 // Copyright 2024-2025 Irreducible Inc.
+// Copyright 2026 The Binius Developers
+
+//! Extrapolation of the line through two points.
 
 use binius_field::field::FieldOps;
 
 /// Extrapolates a line through two points.
 ///
-/// Given two points (0, x0) and (1, x1), this function evaluates the line through these
-/// points at parameter z using the formula: x0 + (x1 - x0) * z
+/// The two points are `(0, x_0)` and `(1, x_1)`.
+/// The line through them, evaluated at the parameter `z`, is
 ///
-/// # Properties
-/// - When z = 0, returns x0
-/// - When z = 1, returns x1
-/// - The function is linear in z
+/// ```text
+/// x_0 + (x_1 - x_0) * z
+/// ```
+///
+/// The two points are also the halves a variable splits a multilinear into.
+/// Read that way, this binds that variable to `z`.
 #[inline]
 pub fn extrapolate_line<F: FieldOps>(x0: F, x1: F, z: F) -> F {
+	// The line is affine in `z`, so one multiplication and two additions suffice.
 	x0.clone() + (x1 - x0) * z
 }
 
@@ -28,54 +34,36 @@ mod tests {
 	type F = B128;
 
 	#[test]
-	fn test_extrapolate_line_boundary_values() {
+	fn extrapolate_line_reads_the_endpoints_at_zero_and_one() {
 		let mut rng = StdRng::seed_from_u64(0);
 
-		// Test with scalar field
+		// The line is pinned by its two endpoints, which is what fixes the argument order:
+		//
+		//     z = 0  ->  x_0
+		//     z = 1  ->  x_1
 		let x0 = F::random(&mut rng);
 		let x1 = F::random(&mut rng);
-		let zero = F::ZERO;
-		let one = F::ONE;
+		assert_eq!(extrapolate_line(x0, x1, F::ZERO), x0);
+		assert_eq!(extrapolate_line(x0, x1, F::ONE), x1);
 
-		// When z = 0, should return x0
-		assert_eq!(extrapolate_line(x0, x1, zero), x0);
-
-		// When z = 1, should return x1
-		assert_eq!(extrapolate_line(x0, x1, one), x1);
-
-		// Test with packed field
+		// A packed field is a vector of independent lanes, and the same must hold lane by lane.
 		let x0_packed = P::random(&mut rng);
 		let x1_packed = P::random(&mut rng);
-		let zero_packed = P::zero();
-		let one_packed = P::one();
-
-		// When z = 0, should return x0
-		assert_eq!(extrapolate_line(x0_packed, x1_packed, zero_packed), x0_packed);
-
-		// When z = 1, should return x1
-		assert_eq!(extrapolate_line(x0_packed, x1_packed, one_packed), x1_packed);
+		assert_eq!(extrapolate_line(x0_packed, x1_packed, P::zero()), x0_packed);
+		assert_eq!(extrapolate_line(x0_packed, x1_packed, P::one()), x1_packed);
 	}
 
 	#[test]
-	fn test_extrapolate_line_linearity() {
+	fn extrapolate_line_matches_the_closed_form() {
 		let mut rng = StdRng::seed_from_u64(0);
 
-		// Generate random points and values
-		let x0 = F::random(&mut rng);
-		let x1 = F::random(&mut rng);
-		let z0 = F::random(&mut rng);
-		let z1 = F::random(&mut rng);
-		let alpha = F::random(&mut rng);
-
-		// Test linearity property: f(αz0 + (1-α)z1) = αf(z0) + (1-α)f(z1)
-		let z_combined = alpha * z0 + (F::ONE - alpha) * z1;
-
-		let f_z0 = extrapolate_line(x0, x1, z0);
-		let f_z1 = extrapolate_line(x0, x1, z1);
-		let f_combined = extrapolate_line(x0, x1, z_combined);
-
-		let expected = alpha * f_z0 + (F::ONE - alpha) * f_z1;
-
-		assert_eq!(f_combined, expected);
+		// Away from the endpoints the value is the closed form of the line through them.
+		// Drawing `z` from a proper subfield also covers the cheaper subfield multiplication.
+		for _ in 0..10 {
+			let x0 = F::random(&mut rng);
+			let x1 = F::random(&mut rng);
+			let z = F::from(rng.next_u64() as u128);
+			assert_eq!(extrapolate_line(x0, x1, z), x0 + (x1 - x0) * z);
+		}
 	}
 }

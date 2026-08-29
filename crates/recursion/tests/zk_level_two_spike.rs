@@ -204,7 +204,11 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 	// for the monster alone. Delegation is what makes a second level possible at all, which is the
 	// property this half of the spike is really testing.
 	let builder_channel = Binius64BuilderChannel::<Blake3Merkle>::new();
-	let mut channel_2 = verifier_1.iop_compiler().create_channel(builder_channel);
+	let mut channel_2 = verifier_1
+		.iop_compiler()
+		.as_basefold()
+		.expect("the recursion path opens with BaseFold")
+		.create_channel(builder_channel);
 	let inout_2 = channel_2.observe_words(level_1_witness.inout());
 	let claim_2 = verifier_1
 		.iop_verifier()
@@ -251,7 +255,11 @@ fn level_one_over_a_zk_leaf_can_be_proved() {
 			&mut filler_2,
 			recorded_2.inputs.clone(),
 		);
-		let mut channel = verifier_1.iop_compiler().create_channel(filler_channel);
+		let mut channel = verifier_1
+			.iop_compiler()
+			.as_basefold()
+			.expect("the recursion path opens with BaseFold")
+			.create_channel(filler_channel);
 		let inout = channel.observe_words(level_1_witness.inout());
 		let claim = verifier_1
 			.iop_verifier()

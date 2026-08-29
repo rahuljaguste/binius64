@@ -30,15 +30,14 @@ use binius_core::{
 	constraint_system::{ConstraintSystem, InoutSegment, ValueVec},
 	word::Word,
 };
-use binius_field::{BinaryField128bGhash as B128, Field};
+use binius_field::{Field, Ghash128b as B128};
 use binius_frontend::{
 	Circuit, CircuitBuilder, CircuitStat, Wire, Wire as CircuitWire, WitnessFiller,
 };
 use binius_hash::Blake3HashSuite;
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{
-	delegated_batch::prove_batched_discharge, protocols::shift::build_key_collection,
-	zk_config::ZKProver,
+	delegated_batch::prove_batched_discharge, protocols::shift::KeyCollection, zk_config::ZKProver,
 };
 use binius_recursion::{
 	AggregationRecorder, DelegatedClaimWires, PublicValuePolicy, Recorded, WitnessFillerChannel,
@@ -50,10 +49,10 @@ use binius_spartan_verifier::wrapper::ZKWrappedVerifierChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	config::StdChallenger,
-	delegated_batch::ClaimsBound,
-	delegated_batch::{DelegatedClaim, collapsed_claim_words, discharge_collapsed},
+	delegated_batch::{ClaimsBound, DelegatedClaim, collapsed_claim_words, discharge_collapsed},
 	deployment::PinnedConstraintSystem,
-	protocols::shift::{MonsterEvalLayout, WiringEvalClaim, evaluate_monster},
+	monster_eval::{MonsterEvalLayout, evaluate_monster},
+	protocols::shift::WiringEvalClaim,
 	zk_config::ZKVerifier,
 };
 use rand::{SeedableRng, rngs::StdRng};
@@ -212,7 +211,7 @@ fn replay_leaves(
 	fx: &ZkFixture,
 	leaves: &[Leaf],
 	recorded: &Recorded,
-	filler: &mut WitnessFiller,
+	filler: &mut WitnessFiller<'_>,
 	policy: PublicValuePolicy,
 ) -> Vec<Vec<(Vec<B128>, B128)>> {
 	let mut remaining = recorded.inputs.clone();
@@ -649,7 +648,7 @@ fn two_zk_leaves_with_the_inner_monster_collected_and_discharged() {
 				.expect("a collected inner-monster claim must parse against the inner layout")
 		})
 		.collect();
-	let key_collection = build_key_collection(inner_cs, InoutSegment::Public);
+	let key_collection = KeyCollection::build(inner_cs, InoutSegment::Public);
 	let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 	prover_transcript
 		.observe()

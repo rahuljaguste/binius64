@@ -28,7 +28,7 @@ use binius_ip::channel::WordIPVerifierChannel;
 use binius_prover::{
 	Prover,
 	delegated_batch::{prove_batched_basis_discharge, prove_batched_discharge},
-	protocols::shift::build_key_collection,
+	protocols::shift::KeyCollection,
 };
 use binius_recursion::{
 	AggregationRecorder, Recorded, WitnessFillerChannel,
@@ -42,13 +42,12 @@ use binius_transcript::{ProverTranscript, VerifierTranscript};
 use binius_verifier::{
 	Verifier,
 	config::{B128, StdChallenger},
-	delegated_batch::ClaimsBound,
 	delegated_batch::{
-		BasisClaim, CollapsedClaim, DelegatedClaim, Error as BatchError, collapsed_claim_words,
-		discharge_collapsed,
+		BasisClaim, ClaimsBound, CollapsedClaim, DelegatedClaim, Error as BatchError,
+		collapsed_claim_words, discharge_collapsed,
 	},
 	deployment::PinnedConstraintSystem,
-	protocols::shift::MonsterEvalLayout,
+	monster_eval::MonsterEvalLayout,
 };
 
 const LOG_INV_RATE: usize = 1;
@@ -124,6 +123,8 @@ fn record_level_1(leaf: &Proved) -> Recorded {
 		let mut channel = leaf
 			.verifier
 			.iop_compiler()
+			.as_basefold()
+			.expect("the recursion path opens with BaseFold")
 			.create_channel(recorder.channel());
 		let inout = channel.observe_words(leaf.witness.inout());
 		let claim = leaf
@@ -161,7 +162,12 @@ fn fill_level_1(recorded: &Recorded, leaf: &Proved) -> ValueVec {
 			&mut filler,
 			remaining,
 		);
-		let mut channel = leaf.verifier.iop_compiler().create_channel(filler_channel);
+		let mut channel = leaf
+			.verifier
+			.iop_compiler()
+			.as_basefold()
+			.expect("the recursion path opens with BaseFold")
+			.create_channel(filler_channel);
 		let inout = channel.observe_words(leaf.witness.inout());
 		let claim = leaf
 			.verifier
@@ -172,7 +178,7 @@ fn fill_level_1(recorded: &Recorded, leaf: &Proved) -> ValueVec {
 		remaining = channel.finish().unwrap().into_remaining();
 	}
 
-	let key_collection = build_key_collection(leaf_cs, InoutSegment::Public);
+	let key_collection = KeyCollection::build(leaf_cs, InoutSegment::Public);
 	let layout = MonsterEvalLayout::for_constraint_system(leaf_cs, InoutSegment::Public);
 	let parsed: Vec<DelegatedClaim<B128>> = claims
 		.iter()
@@ -277,7 +283,11 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 	let mut bound_wires = Vec::new();
 	let mut lowered_wires = Vec::new();
 	for child in [&child_a, &child_b] {
-		let mut channel = verifier_1.iop_compiler().create_channel(recorder.channel());
+		let mut channel = verifier_1
+			.iop_compiler()
+			.as_basefold()
+			.expect("the recursion path opens with BaseFold")
+			.create_channel(recorder.channel());
 		let statement = channel.observe_words(child.witness.inout());
 		// The fresh claim: the wiring claim the child verification hands back.
 		let fresh = binius_recursion::DelegatedClaimWires::from(
@@ -318,8 +328,8 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 	let recorded_2 = recorder.build();
 
 	// --- level 2, replayed over real child proofs and a real grouped batch proof ---
-	let key_collection_1 = build_key_collection(&cs_1, InoutSegment::Public);
-	let key_collection_0 = build_key_collection(&leaf_cs, InoutSegment::Public);
+	let key_collection_1 = KeyCollection::build(&cs_1, InoutSegment::Public);
+	let key_collection_0 = KeyCollection::build(&leaf_cs, InoutSegment::Public);
 	let replay_level_2 = |children: [&Proved; 2]| -> Result<WitnessFiller<'_>, BatchError> {
 		let mut filler = recorded_2.circuit.new_witness_filler();
 		let mut remaining = recorded_2.inputs.clone();
@@ -332,7 +342,11 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 				&mut filler,
 				remaining,
 			);
-			let mut channel = verifier_1.iop_compiler().create_channel(filler_channel);
+			let mut channel = verifier_1
+				.iop_compiler()
+				.as_basefold()
+				.expect("the recursion path opens with BaseFold")
+				.create_channel(filler_channel);
 			let statement = channel.observe_words(child.witness.inout());
 			let fresh = verifier_1
 				.iop_verifier()
@@ -404,6 +418,8 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 		let mut channel = leaf_a
 			.verifier
 			.iop_compiler()
+			.as_basefold()
+			.expect("the recursion path opens with BaseFold")
 			.create_channel(builder_channel);
 		let inout = channel.observe_words(leaf_a.witness.inout());
 		let claim = leaf_a
@@ -495,7 +511,11 @@ fn a_two_level_chain_batches_both_kinds_and_publishes_one_claim() {
 				&mut sink,
 				recorded_2.inputs.clone(),
 			);
-			let mut channel = verifier_1.iop_compiler().create_channel(filler_channel);
+			let mut channel = verifier_1
+				.iop_compiler()
+				.as_basefold()
+				.expect("the recursion path opens with BaseFold")
+				.create_channel(filler_channel);
 			let inout = channel.observe_words(child_a.witness.inout());
 			let fresh = verifier_1
 				.iop_verifier()

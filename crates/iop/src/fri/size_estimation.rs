@@ -5,14 +5,18 @@ use binius_field::BinaryField;
 use super::common::FRIParams;
 use crate::merkle_tree::MerkleTreeScheme;
 
-/// Computes the exact byte-size of a FRI proof (including the initial commitment) without running
-/// the prover.
+/// Exact byte-size of a FRI proof, including the initial commitment.
 ///
-/// This accounts for:
-/// - **Message channel**: the initial codeword commitment and all round commitments (digests
-///   observed by Fiat-Shamir).
-/// - **Decommitment channel**: the terminal codeword, Merkle layer digests, per-query branch
-///   digests, and per-query coset field values.
+/// The size follows from the parameters alone, so the prover need not run.
+///
+/// Counted on the message channel:
+/// - the initial codeword commitment;
+/// - one commitment per fold round.
+///
+/// Counted on the decommitment channel:
+/// - the terminal codeword, sent in the clear;
+/// - the Merkle layer digests and the per-query branch digests;
+/// - the field elements of every opened coset.
 pub fn proof_size<F, VCS>(params: &FRIParams<F>, vcs: &VCS) -> usize
 where
 	F: BinaryField,

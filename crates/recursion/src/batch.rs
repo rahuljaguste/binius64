@@ -27,14 +27,14 @@
 use std::borrow::BorrowMut;
 
 use binius_core::constraint_system::{ConstraintSystem, InoutSegment};
-use binius_field::BinaryField128bGhash as B128;
+use binius_field::Ghash128b as B128;
 use binius_transcript::{VerifierTranscript, fiat_shamir::Challenger};
 use binius_verifier::{
 	delegated_batch::{
 		BasisClaim, DelegatedClaim, Error as BatchError, verify_batched_basis_discharge,
 		verify_batched_discharge,
 	},
-	protocols::shift::MonsterEvalLayout,
+	monster_eval::MonsterEvalLayout,
 };
 
 use crate::{

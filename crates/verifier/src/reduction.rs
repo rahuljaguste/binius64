@@ -23,7 +23,7 @@ use binius_core::{
 	constraint_system::{ConstraintSystem, InoutSegment},
 	word::Word,
 };
-use binius_field::{AESTowerField8b as B8, ExtensionField, FieldOps};
+use binius_field::{ExtensionField, FieldOps, Rijndael8b as B8};
 use binius_iop::channel::IOPVerifierChannel;
 use binius_ip::{
 	channel::{IPVerifierChannel, WordIPVerifierChannel},
@@ -31,12 +31,12 @@ use binius_ip::{
 };
 use binius_math::{
 	BinarySubspace,
-	inner_product::inner_product_scalars,
+	inner_product::inner_product,
 	multilinear::{
 		eq::{eq_ind, eq_ind_zero},
 		evaluate::evaluate_inplace_scalars,
 	},
-	univariate::{evaluate_univariate, lagrange_evals_scalars},
+	univariate::{EvaluationDomain, evaluate_univariate},
 };
 
 use crate::{
@@ -246,7 +246,7 @@ where
 
 	// Collapse the multiplications' per-bit operand claims to the oblong form BitAnd already has.
 	// The Lagrange weights fold them at the univariate challenge BitAnd just drew.
-	let lagrange = lagrange_evals_scalars::<B128, Channel::Elem>(&shift_domain, &z_challenge);
+	let lagrange = shift_domain.lagrange_evals::<Channel::Elem>(&z_challenge);
 	let bitand_claim = OperationClaim::new([a_eval, b_eval, c_eval], r_x_and, r_rho_and);
 	let intmul_claim =
 		intmul_output.map(|output| OperationClaim::from_intmul(output, &lagrange, log_instances));
@@ -300,10 +300,12 @@ where
 			cs,
 			inout,
 			public_eval,
-			&zero,
-			&bitand,
-			&intmul,
-			&binmul,
+			[
+				&zero.r_x_prime,
+				&bitand.r_x_prime,
+				&intmul.r_x_prime,
+				&binmul.r_x_prime,
+			],
 			&shift_domain,
 			&z_challenge,
 			&shift,
@@ -462,8 +464,7 @@ impl<F: FieldOps> OperationClaim<F, INTMUL_ARITY> {
 			c_lo_evals,
 			c_hi_evals,
 		} = intmul_output;
-		let oblong =
-			|evals: [F; Word::BITS]| inner_product_scalars(evals, lagrange.iter().cloned());
+		let oblong = |evals: [F; Word::BITS]| inner_product(evals, lagrange.iter().cloned());
 		let (r_rho, r_x) = r_out_mul.split_at(log_instances);
 		Self::new(
 			[
@@ -494,8 +495,7 @@ impl<F: FieldOps> OperationClaim<F, BINMUL_ARITY> {
 			c_lo_evals,
 			c_hi_evals,
 		} = binmul_output;
-		let oblong =
-			|evals: [F; Word::BITS]| inner_product_scalars(evals, lagrange.iter().cloned());
+		let oblong = |evals: [F; Word::BITS]| inner_product(evals, lagrange.iter().cloned());
 		let (r_rho, r_x) = r_out_binmul.split_at(log_instances);
 		Self::new(
 			[

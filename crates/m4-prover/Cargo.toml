@@ -14,6 +14,7 @@ binius-core = { path = "../core" }
 binius-field = { path = "../field" }
 binius-frontend = { path = "../frontend" }
 binius-hash = { path = "../hash" }
+binius-hash-prover = { path = "../hash-prover" }
 binius-iop-prover = { path = "../iop-prover" }
 binius-ip = { path = "../ip" }
 binius-compute = { path = "../compute" }
@@ -29,7 +30,6 @@ digest.workspace = true
 # Enabled by the `test-circuits` feature only.
 k256 = { workspace = true, features = ["arithmetic"], optional = true }
 rand = { workspace = true, optional = true }
-thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
@@ -46,7 +46,6 @@ tracing-subscriber = { workspace = true }
 
 [features]
 default = []
-rayon = ["binius-utils/rayon"]
 # Circuits over primitives, shared by this crate's proving benchmarks and timing tests.
 test-circuits = ["dep:binius-circuits", "dep:k256", "dep:rand"]
 

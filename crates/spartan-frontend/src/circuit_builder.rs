@@ -42,10 +42,11 @@ pub trait CircuitBuilder {
 	/// `sum_i coefficient_i * wire_i`, as one linear constraint rather than a chain of
 	/// multiplications.
 	///
-	/// Scaling a wire by a compile-time constant is linear, but `mul` cannot see that: it folds to a
-	/// free derived wire only when *both* sides are public, and a constant times a private wire is
-	/// not. Every such product therefore became a multiplication constraint. Expressing the whole
-	/// combination at once lets the coefficients ride in the operand, where they cost nothing.
+	/// Scaling a wire by a compile-time constant is linear, but `mul` cannot see that: it folds to
+	/// a free derived wire only when *both* sides are public, and a constant times a private wire
+	/// is not. Every such product therefore became a multiplication constraint. Expressing the
+	/// whole combination at once lets the coefficients ride in the operand, where they cost
+	/// nothing.
 	///
 	/// Every implementation must allocate exactly one wire, and make it derived on exactly the same
 	/// condition as [`add`](Self::add) and [`mul`](Self::mul) do — all inputs public. The witness
@@ -304,8 +305,8 @@ impl<F: Field> ConstraintBuilder<F> {
 	///
 	/// Companion to [`Self::probe_counts`], for the same reason. Derived wires are what the public
 	/// segment is mostly made of, and the public segment is what the outer constraint system's size
-	/// tracks, so attributing them to the verifier phase that allocated them is the only way to know
-	/// which phase to attack.
+	/// tracks, so attributing them to the verifier phase that allocated them is the only way to
+	/// know which phase to attack.
 	pub const fn probe_wire_counts(&self) -> (usize, usize, usize, usize) {
 		(
 			self.ir.derived_alloc.n_wires as usize,
@@ -321,7 +322,7 @@ impl<F: Field> CircuitBuilder for ConstraintBuilder<F> {
 	type Field = F;
 
 	fn assert_zero(&mut self, wire: Self::Wire) {
-		self.ir.zero_constraints.push(wire.into())
+		self.ir.zero_constraints.push(wire.into());
 	}
 
 	fn assert_eq(&mut self, lhs: Self::Wire, rhs: Self::Wire) {
@@ -829,7 +830,7 @@ impl<F: Field, LayoutRef: Deref<Target = WitnessLayout<F>>> CircuitBuilder
 mod tests {
 	use std::iter::successors;
 
-	use binius_field::{BinaryField128bGhash as B128, Field, PackedField};
+	use binius_field::{Field, Ghash128b as B128, PackedField};
 
 	use super::*;
 

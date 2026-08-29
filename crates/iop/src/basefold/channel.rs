@@ -149,8 +149,9 @@ where
 /// evaluations α_i.
 ///
 /// Phase B collapses the oracle-index variables up front at sampled batching challenges `r'`: the
-/// combined target is `s' = Σ_i e[i]·α_i·∏_{j≥n_i}(1 - r_j)` with `e = eq_ind_partial_eval(r')`,
-/// and the single combined FRI (`fri_params`) opens all `k` committed `[π_i ‖ ω_i]` codewords.
+/// combined target is `s' = Σ_i e[i]·α_i·∏_{j≥n_i}(1 - r_j)` with `e` the indicator expanded at
+/// `r'`, and the single combined FRI (`fri_params`) opens all `k` committed `[π_i ‖ ω_i]`
+/// codewords.
 fn verify_batch_zk_basefold<F, Channel>(
 	channel: &mut Channel,
 	oracle_specs: &[OracleSpec],
@@ -189,8 +190,8 @@ where
 	let sigmas = channel.recv_many(n_zk)?;
 	let gamma = (!sigmas.is_empty()).then(|| channel.sample());
 
-	// Masked claim per relation: ZK → s_i' = extrapolate_line(claim, σ_i, γ); non-ZK → s_i' =
-	// claim.
+	// Masked claim per relation.
+	// A ZK oracle folds its claim with σ_i on γ, and a non-ZK one keeps s_i' = claim.
 	let mut sigma_iter = sigmas.into_iter();
 	let sum_primes = izip!(&relations, oracle_specs)
 		.map(|(relation, spec)| {

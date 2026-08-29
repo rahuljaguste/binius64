@@ -3,7 +3,7 @@
 
 use std::error::Error;
 
-use binius_examples::{ExampleCircuit, setup};
+use binius_examples::{ExampleCircuit, PcsType, setup_with_pcs};
 use binius_frontend::{Circuit, CircuitBuilder};
 use binius_hash::StdHashSuite;
 use binius_prover::{OptimalPackedB128, Prover};
@@ -121,7 +121,11 @@ pub fn run_cs_benchmark_with_extra_groups<B, F>(
 	let example = B::build_example_circuit(params, &mut builder).unwrap();
 	let circuit = builder.build();
 	let cs = circuit.constraint_system().clone();
-	let (verifier, prover) = setup::<StdHashSuite>(cs, benchmark.log_inv_rate(), None).unwrap();
+	// The scheme comes from the environment, so one binary measures either of them.
+	let pcs = PcsType::from_env();
+	println!("  PCS: {pcs:?}");
+	let (verifier, prover) =
+		setup_with_pcs::<StdHashSuite>(cs, benchmark.log_inv_rate(), pcs.into(), None).unwrap();
 
 	// Track memory for witness generation
 	peak_alloc.reset_peak_memory();
@@ -168,7 +172,7 @@ pub fn run_cs_benchmark_with_extra_groups<B, F>(
 					.unwrap();
 				circuit.populate_wire_witness(&mut filler).unwrap();
 				filler.into_value_vec()
-			})
+			});
 		});
 
 		group.finish();
@@ -186,7 +190,7 @@ pub fn run_cs_benchmark_with_extra_groups<B, F>(
 				let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
 				prover.prove(&witness, &mut prover_transcript).unwrap();
 				prover_transcript
-			})
+			});
 		});
 
 		group.finish();
@@ -221,8 +225,8 @@ pub fn run_cs_benchmark_with_extra_groups<B, F>(
 				verifier
 					.verify(witness.inout(), &mut verifier_transcript)
 					.unwrap();
-				verifier_transcript.finalize().unwrap()
-			})
+				verifier_transcript.finalize().unwrap();
+			});
 		});
 
 		group.finish();

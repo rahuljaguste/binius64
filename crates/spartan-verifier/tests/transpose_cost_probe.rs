@@ -11,7 +11,7 @@
 //! Operands carry coefficients now, so those scalings are linear constraints and the gadget is its
 //! membership check plus `2 * degree` of them. The figures below are what that is worth.
 
-use binius_field::{BinaryField1b as B1, BinaryField128bGhash as B128, ExtensionField, Field};
+use binius_field::{BinaryField1b as B1, ExtensionField, Field, Ghash128b as B128};
 use binius_spartan_frontend::{
 	circuit_builder::{CircuitBuilder, ConstraintBuilder},
 	compiler::compile,

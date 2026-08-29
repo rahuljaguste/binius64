@@ -82,7 +82,7 @@ where
 		for _ in 0..k {
 			let prev_layer = layers.last().expect("layers is non-empty");
 			let next_log_len = prev_layer.log_len() - 1;
-			let (half_0, half_1) = prev_layer.split_half_ref();
+			let (half_0, half_1) = prev_layer.split_half();
 
 			// Each layer is half the width of the one below it, down to a single word.
 			// The last layers are too small to be worth splitting.
@@ -926,7 +926,7 @@ mod tests {
 
 		// The reduced point is [selector (log_n_provers), witness vars (content_len + n_layers)],
 		// where the witness-var coordinates are in each witness's own variable order — so
-		// `evaluate(witness_i, witness_challenges)` is the per-prover content evaluation that the
+		// `witness_i.evaluate(witness_challenges)` is the per-prover content evaluation that the
 		// selector-weighted sum recombines.
 		let final_point = &verifier_output.point;
 		assert_eq!(final_point.len(), log_n_provers + n_layers + content_len);

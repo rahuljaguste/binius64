@@ -15,6 +15,7 @@ type F = OptimalB128;
 type P = OptimalPackedB128;
 
 fn bench_cube<Cube: Hypercube>(group: &mut BenchmarkGroup<'_, WallTime>, cube: &str, point: &[F]) {
+	// One instantiation per basis, since the basis is a type parameter.
 	let id = BenchmarkId::new(cube, format!("n_vars={}", point.len()));
 	group.bench_function(id, |b| {
 		b.iter(|| eq_ind_partial_eval::<Cube, P>(point));

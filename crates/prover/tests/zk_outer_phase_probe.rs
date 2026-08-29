@@ -44,7 +44,7 @@ use binius_core::{
 	constraint_system::{ConstraintSystem, InoutSegment},
 	word::Word,
 };
-use binius_field::BinaryField128bGhash as B128;
+use binius_field::Ghash128b as B128;
 use binius_frontend::{CircuitBuilder, Wire};
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_math::BinarySubspace;
@@ -112,7 +112,7 @@ mod timeline {
 	};
 
 	use binius_core::word::Word;
-	use binius_field::BinaryField128bGhash as B128;
+	use binius_field::Ghash128b as B128;
 	use binius_iop::channel::{IOPVerifierChannel, OracleSpec, TransparentEvalFn};
 	use binius_ip::channel::{
 		IPVerifierChannel, WordIPVerifierChannel, n_packed_elems, select_word, subset_sum_word,
@@ -125,9 +125,10 @@ mod timeline {
 	pub struct TimelineChannel {
 		builder: Rc<RefCell<ConstraintBuilder<B128>>>,
 		/// (event kind, mul count, zero count, derived-wire count), one entry per channel event,
-		/// taken on entry — so each entry's deltas against the previous one belong to the arithmetic
-		/// between them. Derived wires are tracked alongside constraints because they are what the
-		/// public segment is made of, and the public segment is the outer CS's dominant term.
+		/// taken on entry — so each entry's deltas against the previous one belong to the
+		/// arithmetic between them. Derived wires are tracked alongside constraints because they
+		/// are what the public segment is made of, and the public segment is the outer CS's
+		/// dominant term.
 		pub log: Vec<(&'static str, usize, usize, usize)>,
 		/// Derived wires allocated inside (subset_sum, select, pack_words). These are compute
 		/// helpers rather than transcript events, so they fall between two snapshots and would
@@ -475,7 +476,7 @@ fn phase_probe() {
 	}
 
 	// The AND-check univariate-skip domain, exactly as `reduce_constraints` builds it.
-	let domain = BinarySubspace::<binius_field::AESTowerField8b>::default()
+	let domain = BinarySubspace::<binius_field::Rijndael8b>::default()
 		.isomorphic::<B128>()
 		.reduce_dim(Word::LOG_BITS + 1);
 	for log_n in [8usize, 12, 16] {

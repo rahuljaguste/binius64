@@ -1,16 +1,17 @@
 // Copyright 2025 Irreducible Inc.
 // Copyright 2026 The Binius Developers
 
-use std::{iter, ops::Deref};
+use std::{array, iter, ops::Deref};
 
 use binius_compute::{Allocator, VecLike};
 use binius_core::word::Word;
 use binius_field::{
-	ExtensionField, Field, PackedBinaryField128x1b, PackedField, cast_base,
+	ExtensionField, PackedField,
 	linear_transformation::{
 		BytewiseLookupTransformationFactory, InputWrappingTransformationFactory,
 		LinearTransformationFactory, OutputWrappingTransformationFactory, Transformation,
 	},
+	packed_extension,
 };
 use binius_ip_prover::{
 	channel::IPProverChannel,
@@ -28,15 +29,9 @@ use binius_verifier::{
 use itertools::izip;
 
 use crate::{
-	fold_word::{fold_row_group, row_fold_tables},
+	bit_matrix::{ColumnSums, LOG_WEIGHTS_PER_TABLE, RowFoldTables},
 	prove::pack_witness,
 };
-
-/// Base-2 log of the row group one subset-sum table covers.
-///
-/// Eight rows is the widest group whose lookup index still fits one byte.
-/// One table load then replaces eight conditional additions.
-const LOG_SPLIT_CHUNK_BITS: usize = 3;
 
 /// Base-2 log of the low-factor length the tensor split targets.
 ///
@@ -48,9 +43,7 @@ const LOG_SPLIT_CHUNK_BITS: usize = 3;
 pub const LOG_SPLIT_BLOCK: usize = <B128 as ExtensionField<B1>>::LOG_DEGREE;
 
 /// Number of subset-sum tables one chunk of the split fold uses.
-const N_ROW_TABLES: usize = 1 << (LOG_SPLIT_BLOCK - LOG_SPLIT_CHUNK_BITS);
-/// Rows one subset-sum table covers.
-const ROW_GROUP: usize = 1 << LOG_SPLIT_CHUNK_BITS;
+const N_ROW_TABLES: usize = 1 << (LOG_SPLIT_BLOCK - LOG_WEIGHTS_PER_TABLE);
 
 /// Folds the 1-bit rows of a matrix against an equality tensor supplied as two factors.
 ///
@@ -118,7 +111,7 @@ where
 	// So every row past its end is weighted zero, whatever bits that row holds:
 	// rows past the end of a block read as zero, and a matrix narrower than one packed
 	// element leaves lanes that are not rows at all.
-	let lo_tables = row_fold_tables::<B128, N_ROW_TABLES>(eq_lo.as_ref());
+	let lo_tables = RowFoldTables::<B128, N_ROW_TABLES>::new(eq_lo.as_ref());
 
 	// A sub-width low factor still occupies its one packed element, so the block is that element.
 	let block_packed_len = 1 << eq_lo.log_len().saturating_sub(P::LOG_WIDTH);
@@ -134,32 +127,29 @@ where
 				//
 				// A matrix row is 128 single-bit columns, which is one full-width packed row.
 				let mut rows = P::iter_slice(mat_block);
-				let mut columns = [[B128::ZERO; ROW_GROUP]; N_ROW_TABLES];
+				let mut sums = ColumnSums::zero();
 
-				for table in &lo_tables {
-					// Gather this group's rows out of the packed elements they sit in.
-					// Rows past the end of the block stay zero, and lanes past the last row
-					// carry weight zero, so neither contributes.
-					// A field element and a 128-bit row of single-bit scalars share one underlier,
-					// so each view is free.
-					let mut group = [PackedBinaryField128x1b::default(); ROW_GROUP];
-					iter::zip(&mut group, &mut rows)
-						.for_each(|(dst, src)| *dst = cast_base::<B1, _>(src));
+				// Gather each group's rows out of the packed elements they sit in, lazily, so a
+				// group is folded as soon as it is complete.
+				// Rows past the end of the block stay zero, and lanes past the last row carry
+				// weight zero, so neither contributes.
+				// A field element and a 128-bit row of single-bit scalars share one underlier, so
+				// each view is free.
+				lo_tables.fold_into(
+					iter::repeat_with(|| {
+						array::from_fn(|_| {
+							rows.next()
+								.map(packed_extension::cast_base::<B1, _>)
+								.unwrap_or_default()
+						})
+					})
+					.take(N_ROW_TABLES),
+					&mut sums,
+				);
 
-					fold_row_group(&group, table, &mut columns);
-				}
-
-				// Scale by this block's high-factor entry and merge, unpacking the nesting into
-				// bit-position order.
+				// Scale by this block's high-factor entry and merge.
 				// That is 128 multiplies per block, one per row.
-				{
-					let acc = acc.as_mut();
-					for (i, group) in columns.iter().enumerate() {
-						for (j, &column) in group.iter().enumerate() {
-							acc[(i << LOG_SPLIT_CHUNK_BITS) | j] += eq_hi_val * column;
-						}
-					}
-				}
+				sums.add_scaled_to(eq_hi_val, acc.as_mut());
 				acc
 			},
 		)
@@ -293,7 +283,7 @@ pub struct RingSwitchOutput<A: Allocator, P: PackedField> {
 ///   log of the extension degree of B128 over B1 (= 7)
 pub fn prove<A, P, Channel>(
 	alloc: &A,
-	packed_witness: FieldSlice<P>,
+	packed_witness: FieldSlice<'_, P>,
 	eval_point: &[B128],
 	channel: &mut Channel,
 ) -> RingSwitchOutput<A, P>
@@ -388,7 +378,7 @@ pub fn prove_public_eval<A, P, Channel>(
 	let RingSwitchOutput {
 		rs_eq_ind,
 		sumcheck_claim,
-	} = prove(alloc, packed.to_ref(), &[r_j, r_y_public].concat(), channel);
+	} = prove(alloc, packed.as_view(), &[r_j, r_y_public].concat(), channel);
 
 	// The reduced claim is the sum of the two multilinears' product over the hypercube, which is
 	// what the trace's opening hands to BaseFold. Here it is discharged by the sumcheck alone: the
@@ -401,8 +391,8 @@ pub fn prove_public_eval<A, P, Channel>(
 mod test {
 	use binius_compute::GlobalAllocator;
 	use binius_field::{
-		BinaryField128bGhash, ExtensionField, PackedBinaryGhash2x128b, PackedBinaryGhash4x128b,
-		PackedField, PackedSubfield, cast_ext,
+		ExtensionField, Field, Ghash128b, PackedBinaryGhash2x128b, PackedBinaryGhash4x128b,
+		PackedField, PackedSubfield, packed_extension,
 	};
 	use binius_math::{
 		FieldBuffer,
@@ -415,7 +405,7 @@ mod test {
 
 	use super::*;
 
-	type F = BinaryField128bGhash;
+	type F = Ghash128b;
 
 	// The row fold, written straight from its definition:
 	//
@@ -600,7 +590,7 @@ mod test {
 			bit_matrix
 				.as_ref()
 				.iter()
-				.map(|&bits_packed| cast_ext::<B1, P>(bits_packed))
+				.map(|&bits_packed| packed_extension::cast_ext::<B1, P>(bits_packed))
 				.collect(),
 		);
 		let (eq_lo, eq_hi) = expand_tensor_factors(suffix);

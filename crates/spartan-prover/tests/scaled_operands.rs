@@ -25,15 +25,14 @@
 //! path the wrapper actually uses — secret inputs, scaled operands — with the outputs compared
 //! against the native transpose.
 //!
-//! The vacuity guard matters as much as the assertions: `scaled_circuit_really_carries_coefficients`
-//! fails if the compiled system contains no non-one coefficient, so these cannot quietly stop
-//! testing what they claim to.
+//! The vacuity guard matters as much as the assertions:
+//! `scaled_circuit_really_carries_coefficients` fails if the compiled system contains no non-one
+//! coefficient, so these cannot quietly stop testing what they claim to.
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use binius_field::{
-	BinaryField1b as B1, BinaryField128bGhash as B128, ExtensionField, Field, Random,
-	arch::OptimalPackedB128,
+	BinaryField1b as B1, ExtensionField, Field, Ghash128b as B128, Random, arch::OptimalPackedB128,
 };
 use binius_hash::StdHashSuite;
 use binius_math::{multilinear::eq::eq_ind_partial_eval, test_utils::random_scalars};
@@ -253,7 +252,9 @@ fn tampered_scaled_witness_rejected() {
 	let mut rng = StdRng::seed_from_u64(2);
 	let mut pt = ProverTranscript::new(StdChallenger::default());
 	let prove_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-		prover.prove(&witness, &mut rng, &mut pt).map_err(|e| e.to_string())
+		prover
+			.prove(&witness, &mut rng, &mut pt)
+			.map_err(|e| e.to_string())
 	}));
 	match prove_res {
 		Ok(Ok(())) => {
@@ -288,9 +289,13 @@ fn verifier_side_coefficient_corruption_rejected() {
 				.iter()
 				.find(|(k, w)| *k != B128::ONE && w.segment != WitnessSegment::Public)
 			{
-				let new_terms = terms
-					.iter()
-					.map(|&(k, w)| if w == wire { (coeff + B128::ONE, w) } else { (k, w) });
+				let new_terms = terms.iter().map(|&(k, w)| {
+					if w == wire {
+						(coeff + B128::ONE, w)
+					} else {
+						(k, w)
+					}
+				});
 				*op = Operand::from_terms(new_terms);
 				corrupted = true;
 				break 'outer;
@@ -335,7 +340,9 @@ fn verifier_side_coefficient_corruption_rejected() {
 
 	let mut rng = StdRng::seed_from_u64(3);
 	let mut pt = ProverTranscript::new(StdChallenger::default());
-	prover.prove(&witness, &mut rng, &mut pt).expect("prove under the true system");
+	prover
+		.prove(&witness, &mut rng, &mut pt)
+		.expect("prove under the true system");
 	let mut vt = pt.into_verifier();
 	let res = verifier_bad.verify(&public, &mut vt);
 	assert!(
@@ -407,7 +414,9 @@ fn symbolic_wiring_walk_matches_concrete() {
 	// entries and r_y coords, then run the SAME generic function with CircuitElem.
 	let mut cb = ConstraintBuilder::<B128>::new();
 	let lambda_w = cb.alloc_inout();
-	let r_x_ws: Vec<_> = (0..r_x_tensor.as_ref().len()).map(|_| cb.alloc_inout()).collect();
+	let r_x_ws: Vec<_> = (0..r_x_tensor.as_ref().len())
+		.map(|_| cb.alloc_inout())
+		.collect();
 	let r_y_ws: Vec<_> = (0..log_private).map(|_| cb.alloc_inout()).collect();
 	let out_w = cb.alloc_inout();
 	let rc = Rc::new(RefCell::new(cb));
@@ -452,8 +461,14 @@ fn symbolic_wiring_walk_matches_concrete() {
 	let wrc = Rc::new(RefCell::new(wg));
 	{
 		let lambda_e = WitnessElem::wire(&wrc, lambda_ww);
-		let r_x_es: Vec<_> = r_x_wws.iter().map(|&w| WitnessElem::wire(&wrc, w)).collect();
-		let r_y_es: Vec<_> = r_y_wws.iter().map(|&w| WitnessElem::wire(&wrc, w)).collect();
+		let r_x_es: Vec<_> = r_x_wws
+			.iter()
+			.map(|&w| WitnessElem::wire(&wrc, w))
+			.collect();
+		let r_y_es: Vec<_> = r_y_wws
+			.iter()
+			.map(|&w| WitnessElem::wire(&wrc, w))
+			.collect();
 		let out = evaluate_segment_wiring_mle(
 			&constraints,
 			WitnessSegment::Private,
@@ -474,7 +489,9 @@ fn symbolic_wiring_walk_matches_concrete() {
 		}
 	}
 	let wg = Rc::try_unwrap(wrc).unwrap().into_inner();
-	let witness = wg.build().expect("recorded circuit must accept the concrete values");
+	let witness = wg
+		.build()
+		.expect("recorded circuit must accept the concrete values");
 	cs.validate(&witness);
 }
 
@@ -510,7 +527,9 @@ fn square_transpose_secret_wire_path_computes_the_transpose() {
 	let got: Vec<B128> = outs.iter().map(|w| w.val()).collect();
 	assert_eq!(got, expected, "gadget wire path computed a wrong transpose");
 
-	let witness = wg.build().expect("witness must satisfy the gadget's own checks");
+	let witness = wg
+		.build()
+		.expect("witness must satisfy the gadget's own checks");
 	cs.validate(&witness);
 
 	// Guard against vacuity: the compiled system must contain scaled terms.

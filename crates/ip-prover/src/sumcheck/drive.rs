@@ -90,7 +90,7 @@ impl<F: Field, Prover: SumcheckProver<F>> RoundProver<F> for SumcheckRounds<Prov
 	}
 
 	fn fold(&mut self, challenge: F) {
-		self.0.fold(challenge)
+		self.0.fold(challenge);
 	}
 
 	fn finish(self) -> Vec<F> {
@@ -116,7 +116,7 @@ impl<F: Field, Prover: MleCheckProver<F>> RoundProver<F> for MleCheckRounds<Prov
 	}
 
 	fn fold(&mut self, challenge: F) {
-		self.0.fold(challenge)
+		self.0.fold(challenge);
 	}
 
 	fn finish(self) -> Vec<F> {
@@ -202,16 +202,13 @@ where
 	batch_with_coeff(provers, batch_coeff, channel)
 }
 
-/// Drives a group of provers with a batching coefficient the caller already drew.
+/// The round loop of [`batch`], once its batching coefficient has been drawn.
 ///
 /// The group's round polynomials are combined into one, so it costs a single round proof per
 /// variable. An empty group runs zero rounds.
 ///
-/// The coefficient must come from the same channel immediately before this call, so that the
-/// transcript matches the one [`batch`] would have produced.
-///
 /// The group arrives materialized because every round walks all of it.
-pub fn batch_with_coeff<F, Prover>(
+fn batch_with_coeff<F, Prover>(
 	mut provers: Vec<Prover>,
 	batch_coeff: F,
 	channel: &mut impl IPProverChannel<F>,
@@ -232,9 +229,7 @@ where
 		}
 
 		// Horner-fold round polynomials into a single batched polynomial.
-		let batched_round_coeffs = all_round_coeffs
-			.into_iter()
-			.rfold(RoundCoeffs::default(), |acc, coeffs| acc * batch_coeff + &coeffs);
+		let batched_round_coeffs = RoundCoeffs::batch(all_round_coeffs, &batch_coeff);
 
 		// Commit to the batched round polynomial, then sample the next challenge.
 		Prover::ROUND_PROOF_KIND.send(batched_round_coeffs, channel);

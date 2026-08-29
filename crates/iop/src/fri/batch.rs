@@ -1,10 +1,19 @@
 // Copyright 2026 The Binius Developers
 
+//! Proximity-test oracles, which recover a folded value by opening the cosets it folds.
+//!
+//! FRI drives them round by round.
+//! A WHIR level drives one of them once, since its whole fold is a single round.
+
 use std::iter;
 
 use binius_field::{BinaryField, FieldOps, util::expand_subset_sums};
 use binius_ip::channel::WordIPVerifierChannel;
-use binius_math::{line::extrapolate_line, multilinear, ntt::DomainContext};
+use binius_math::{
+	line::extrapolate_line,
+	multilinear::{self, eq::eq_ind_partial_eval_scalars},
+	ntt::DomainContext,
+};
 
 use crate::merkle_channel::MerkleIPVerifierChannel;
 /// A virtual oracle for a code proximity test.
@@ -106,7 +115,7 @@ impl<F: BinaryField, E: FieldOps<Scalar = F>, C> ProxTestOracle<F, E> for Braked
 /// into a single folded codeword via the outer-challenge tensor expansion. Their query openings are
 /// read sequentially, one oracle's full decommitment after another, and the per-query folded values
 /// are combined as `\sum_i values_i[q] * outer_tensor[i]`, where
-/// `outer_tensor = eq_ind_partial_eval(outer_challenges)`. This mirrors the prover's
+/// `outer_tensor` is the indicator expanded at the outer challenges. This mirrors the prover's
 /// `BatchBrakedownFolder::fold`.
 pub struct BatchBrakedownOracle<E, C> {
 	oracles: Vec<BrakedownOracle<E, C>>,
@@ -140,7 +149,7 @@ impl<F: BinaryField, E: FieldOps<Scalar = F>, C> ProxTestOracle<F, E>
 		// Receive each bundled oracle's openings in commit order (matching the prover), then
 		// combine across oracles by the outer-challenge tensor expansion:
 		// combined[q] = \sum_i values_i[q] * outer_tensor[i].
-		let outer_tensor = multilinear::eq::eq_ind_partial_eval_scalars(&self.outer_challenges);
+		let outer_tensor = eq_ind_partial_eval_scalars(&self.outer_challenges);
 		let mut combined = vec![E::zero(); indices.len()];
 		for (oracle, scalar) in self.oracles.iter().zip(&outer_tensor) {
 			let values = oracle.open_queries(indices, channel)?;

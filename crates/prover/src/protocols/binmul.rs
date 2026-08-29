@@ -10,10 +10,10 @@ use binius_ip_prover::{
 	sumcheck::{ProveSingleOutput, prove_single_mlecheck, quadratic_mlecheck_prover},
 };
 use binius_math::{FieldVec, field_buffer::FieldBuffer};
-use binius_utils::checked_arithmetics::log2_ceil_usize;
+use binius_utils::{checked_arithmetics::log2_ceil_usize, rayon::prelude::*};
 pub use binius_verifier::protocols::binmul::BinMulOutput;
 
-use crate::fold_word::WordFolder;
+use crate::fold_word::WordAxisFolder;
 
 /// Build a packed GHASH-field multilinear table from a `(lo, hi)` pair of word columns.
 ///
@@ -127,13 +127,23 @@ where
 
 	// Send the raw per-bit output evaluations of each word column at r_x. One folder is built for
 	// the shared point and reused across all six columns.
-	let folder = WordFolder::<F>::new(&eval_point);
-	let a_lo_evals = folder.fold(a_lo);
-	let a_hi_evals = folder.fold(a_hi);
-	let b_lo_evals = folder.fold(b_lo);
-	let b_hi_evals = folder.fold(b_hi);
-	let c_lo_evals = folder.fold(c_lo);
-	let c_hi_evals = folder.fold(c_hi);
+	//
+	// Six columns cannot fill a machine on their own, so each column divides its own chunk axis
+	// rather than the six being run against each other.
+	let folder = WordAxisFolder::<F>::new(&eval_point);
+	let [
+		a_lo_evals,
+		a_hi_evals,
+		b_lo_evals,
+		b_hi_evals,
+		c_lo_evals,
+		c_hi_evals,
+	] = [a_lo, a_hi, b_lo, b_hi, c_lo, c_hi]
+		.into_par_iter()
+		.map(|exponents| folder.fold_par(exponents))
+		.collect::<Vec<_>>()
+		.try_into()
+		.expect("iterator over exact number of elements");
 
 	channel.send_many(&a_lo_evals);
 	channel.send_many(&a_hi_evals);
@@ -157,7 +167,7 @@ where
 mod tests {
 	use binius_compute::GlobalAllocator;
 	use binius_core::word::Word;
-	use binius_field::{BinaryField128bGhash, PackedBinaryGhash2x128b, Random};
+	use binius_field::{Ghash128b, PackedBinaryGhash2x128b, Random};
 	use binius_iop::channel::{OracleSpec, naive::NaiveVerifierChannel};
 	use binius_iop_prover::channel::naive::NaiveProverChannel;
 	use binius_math::{inner_product::inner_product_buffers, multilinear::eq::eq_ind_partial_eval};
@@ -171,7 +181,7 @@ mod tests {
 
 	use super::{log2_ceil_usize, prove};
 
-	type F = BinaryField128bGhash;
+	type F = Ghash128b;
 	type P = PackedBinaryGhash2x128b;
 
 	/// The six word columns `(a_lo, a_hi, b_lo, b_hi, c_lo, c_hi)` of a BinMul witness.
@@ -185,11 +195,8 @@ mod tests {
 		let prefix_tensor = eq_ind_partial_eval::<F>(prefix);
 		let suffix_tensor = eq_ind_partial_eval::<F>(suffix);
 
-		let partially_folded_witness = crate::fold_word::fold_words::<_, F, _>(
-			&GlobalAllocator,
-			words,
-			prefix_tensor.as_ref(),
-		);
+		let partially_folded_witness = crate::fold_word::BitAxisFolder::new(prefix_tensor.as_ref())
+			.fold::<F, _>(&GlobalAllocator, words);
 
 		inner_product_buffers(&partially_folded_witness, &suffix_tensor)
 	}

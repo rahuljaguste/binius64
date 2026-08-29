@@ -103,7 +103,7 @@ jobs:
           components: clippy
       - name: Install cargo-nextest
         if: github.event_name != 'push'
-        uses: taiki-e/install-action@v2.85.13
+        uses: taiki-e/install-action@v2.86.5
         with:
           tool: cargo-nextest
       - name: Install lld
@@ -117,7 +117,7 @@ jobs:
       - name: Run platform diagnostics
         if: github.event_name != 'push'
         run: cargo test -p binius-utils --features platform-diagnostics test_platform_diagnostics -- --nocapture
-      # `--all-features` so that feature-gated code (rayon, perfetto, trace_multiplications, …) is
+      # `--all-features` so that feature-gated code (perfetto, trace_multiplications, …) is
       # linted too. Every optional feature in the workspace is off by default, so without this the
       # gated code is never compiled and bitrots silently. The cost is that clippy cannot reuse the
       # Compile step's artifacts, since the feature unification differs.
@@ -131,6 +131,26 @@ jobs:
       - name: Run doctests
         if: github.event_name != 'push'
         run: cargo test --doc --workspace
+
+  unused-deps:
+    name: unused-deps
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@v2.86.5
+        with:
+          tool: cargo-machete@0.8.0
+      # No toolchain setup and no build: machete only parses the manifests and greps the sources,
+      # so the whole job takes seconds and needs nothing from the build cache.
+      #
+      # `--with-metadata` resolves each package through `cargo metadata` instead of reading the
+      # manifests alone. It is not optional here: without it dev-dependencies are never examined,
+      # which is where every unused dependency in this workspace happened to be.
+      - name: Check for unused dependencies
+        run: cargo machete --with-metadata
 
   # Build against wasm32-unknown-unknown target to test that our libraries compile to wasm.
   wasm-vanilla-build:

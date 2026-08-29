@@ -175,7 +175,7 @@ impl<F: BinaryField, P: PackedField<Scalar = F>, A: Allocator> ShiftIndSumcheck<
 	/// # Panics
 	///
 	/// Panics unless the weights hold one entry per bit position of a word.
-	pub fn new(alloc: &A, weights: &[F], point: &ShiftChallengePoint<F>, g_eval: F) -> Self {
+	pub fn new(alloc: &A, weights: &[F], point: &ShiftChallengePoint<'_, F>, g_eval: F) -> Self {
 		assert_eq!(weights.len(), Word::BITS, "the weights are indexed by bit position");
 
 		let shift_ind = point.indicator();
@@ -343,10 +343,10 @@ fn partial_eval_sigmas_transpose<E: FieldOps>(bit: &[E], amount: &[E]) -> Vec<E>
 mod tests {
 	use std::array;
 
-	use binius_field::{BinaryField128bGhash as B128, Field};
+	use binius_field::{Field, Ghash128b as B128};
 	use binius_math::{
 		BinarySubspace, multilinear::eq::eq_ind_partial_eval_scalars, test_utils::random_scalars,
-		univariate::lagrange_evals_scalars,
+		univariate::EvaluationDomain,
 	};
 	use binius_verifier::protocols::shift::evaluate_shift_inds;
 	use rand::{SeedableRng, rngs::StdRng};
@@ -476,7 +476,7 @@ mod tests {
 	#[test]
 	fn claimed_sum_is_the_weighted_indicator_sum() {
 		use binius_compute::GlobalAllocator;
-		use binius_field::{AESTowerField8b, PackedBinaryGhash2x128b, Random};
+		use binius_field::{PackedBinaryGhash2x128b, Random, Rijndael8b};
 
 		type P = PackedBinaryGhash2x128b;
 
@@ -487,9 +487,8 @@ mod tests {
 		let variant = random_scalars::<B128>(&mut rng, LOG_SHIFT_VARIANT_COUNT);
 
 		let g_eval = B128::random(&mut rng);
-		let subspace =
-			BinarySubspace::<AESTowerField8b>::with_dim(Word::LOG_BITS).isomorphic::<B128>();
-		let l_tilde = lagrange_evals_scalars(&subspace, &r_zhat_prime);
+		let subspace = BinarySubspace::<Rijndael8b>::with_dim(Word::LOG_BITS).isomorphic::<B128>();
+		let l_tilde = subspace.lagrange_evals(&r_zhat_prime);
 		let shift = ShiftChallenge::new(amount, variant);
 		let point = ShiftChallengePoint::new(&bit, &shift);
 		let sumcheck = ShiftIndSumcheck::<P, _>::new(&GlobalAllocator, &l_tilde, &point, g_eval);

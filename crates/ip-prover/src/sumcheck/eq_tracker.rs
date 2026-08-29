@@ -144,7 +144,9 @@ impl<F: Field, P: PackedField<Scalar = F>> EqTracker<P> {
 	/// Advances one round, contracting the expansion onto the coordinates that remain.
 	pub fn fold(&mut self, challenge: F) {
 		// Summing the two halves marginalises out the highest variable.
-		self.advance(challenge, |expansion, shrunk| eq_ind_truncate_low_inplace(expansion, shrunk));
+		self.advance(challenge, |expansion, shrunk| {
+			eq_ind_truncate_low_inplace(expansion, shrunk);
+		});
 	}
 
 	/// Advances one round over values the caller has already contracted.
@@ -269,7 +271,8 @@ impl<F: Field, P: PackedField<Scalar = F>> ChunkedEqTracker<P> {
 
 		// Summing the two halves marginalises out that factor's highest variable.
 		if let Some(factor) = factor {
-			eq_ind_truncate_low_inplace(factor, factor.log_len() - 1);
+			let truncated_log_len = factor.log_len() - 1;
+			eq_ind_truncate_low_inplace(factor, truncated_log_len);
 		}
 
 		self.prefix.advance(challenge);

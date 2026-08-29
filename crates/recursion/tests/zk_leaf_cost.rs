@@ -15,7 +15,7 @@
 //!    against.
 
 use binius_core::{constraint_system::ConstraintSystem, word::Word};
-use binius_field::{BinaryField128bGhash as B128, Field};
+use binius_field::{Field, Ghash128b as B128};
 use binius_frontend::{CircuitBuilder, CircuitStat, Wire};
 use binius_hash::Blake3HashSuite;
 use binius_iop::{
@@ -27,8 +27,7 @@ use binius_ip::channel::{
 	Error as IpError, IPVerifierChannel, WordIPVerifierChannel, pack_words_concrete, select_word,
 	subset_sum_word,
 };
-use binius_recursion::merkle_gadget::Blake3Merkle;
-use binius_recursion::Binius64BuilderChannel;
+use binius_recursion::{Binius64BuilderChannel, merkle_gadget::Blake3Merkle};
 use binius_verifier::{Verifier, zk_config::ZKVerifier};
 
 // ---------------------------------------------------------------------------------------------
@@ -221,7 +220,11 @@ impl MerkleIPVerifierChannel<B128> for CountingChannel {
 /// Event trace of the plain (transparent) verify.
 fn trace_plain(verifier: &Verifier<Blake3HashSuite>) -> Counts {
 	let counting = CountingChannel::default();
-	let mut ch = verifier.iop_compiler().create_channel(counting);
+	let mut ch = verifier
+		.iop_compiler()
+		.as_basefold()
+		.expect("this measurement is over the BaseFold opening")
+		.create_channel(counting);
 	let inout = ch.observe_words(&vec![Word::ZERO; verifier.constraint_system().n_inout]);
 	// A counting run proves nothing, so the wiring claim is dropped on purpose.
 	let _ = verifier.iop_verifier().verify(&inout, &mut ch).unwrap();
@@ -299,11 +302,7 @@ fn dump_counts(label: &str, c: &Counts) {
 	);
 	println!(
 		"    claim_recvs={}  subset_sum: calls={} elems={}  select: calls={} elems={}",
-		c.claim_recvs,
-		c.subset_sum_calls,
-		c.subset_sum_elems,
-		c.select_calls,
-		c.select_elems,
+		c.claim_recvs, c.subset_sum_calls, c.subset_sum_elems, c.select_calls, c.select_elems,
 	);
 	println!("    commitments: {:?}", c.commitments);
 	println!("    openings (leaf_size, depth, n_indices): {:?}", c.openings);
@@ -382,7 +381,12 @@ fn measure_at_rate(name: &str, cs: ConstraintSystem, log_inv_rate: usize) {
 
 	// --- plain ---
 	let verifier = Verifier::<Blake3HashSuite>::setup(cs.clone(), log_inv_rate).unwrap();
-	dump_fri_params("plain", verifier.fri_params());
+	dump_fri_params(
+		"plain",
+		verifier
+			.fri_params()
+			.expect("a BaseFold PCS carries FRI parameters"),
+	);
 	let plain_counts = trace_plain(&verifier);
 	dump_counts("plain", &plain_counts);
 
@@ -517,7 +521,11 @@ fn zk_leaf_cost_plain_recorded_baseline() {
 	] {
 		let verifier = Verifier::<Blake3HashSuite>::setup(cs.clone(), LOG_INV_RATE).unwrap();
 		let builder_channel = Binius64BuilderChannel::<Blake3Merkle>::new();
-		let mut ch = verifier.iop_compiler().create_channel(builder_channel);
+		let mut ch = verifier
+			.iop_compiler()
+			.as_basefold()
+			.expect("this measurement is over the BaseFold opening")
+			.create_channel(builder_channel);
 		let inout = ch.observe_words(&vec![Word::ZERO; cs.n_inout]);
 		let claim = verifier.iop_verifier().verify(&inout, &mut ch).unwrap();
 		let recorded = {

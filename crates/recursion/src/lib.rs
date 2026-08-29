@@ -22,6 +22,20 @@
 //! [`bind_public`](Binius64BuilderChannel::bind_public) ties chosen ones to public inputs.
 //! That is what lets whoever checks an outer proof see which statement was verified.
 //!
+//! # Where to start
+//!
+//! [`RecursiveCircuit`] is the whole pipeline behind one type.
+//! It builds the circuit from an inner shape, and fills its witness from an inner proof.
+//!
+//! ```text
+//!   RecursiveCircuit::build(verifier)  ->  the circuit
+//!   RecursiveCircuit::witness(..)      ->  values that satisfy it
+//! ```
+//!
+//! What it returns is an ordinary circuit, so it proves and verifies like any other.
+//! Reach for the channels below it only to choose what a statement exposes, or to record a
+//! verifier this crate does not drive.
+//!
 //! # Status: nothing the channel hands out is free
 //!
 //! Every value a verifier reads here is derived in-circuit, or bound to something that is:
@@ -30,6 +44,7 @@
 //! - the two field gadgets that used to be bare hints
 //! - the Merkle commitments, by [`merkle`]
 //! - the Fiat-Shamir state, by [`challenger`]
+//! - the proof of work, whose nonce is absorbed and whose draw is asserted zero
 //!
 //! An opened leaf is hashed and climbed to a decommitted layer the root fixes.
 //! A committed vector has its tree rebuilt over it.
@@ -45,6 +60,7 @@
 pub mod batch;
 pub mod challenger;
 mod channel;
+mod circuit;
 mod filler;
 mod hints;
 pub mod merkle;
@@ -60,6 +76,7 @@ pub use channel::{
 	AggregationRecorder, Binius64BuilderChannel, Commitment, DelegatedClaimWires,
 	PublicValuePolicy, Recorded,
 };
+pub use circuit::{Discharge, Error, RecursiveCircuit};
 pub use filler::WitnessFillerChannel;
 pub use symbolic::{SymbolicElem, SymbolicWord};
 pub use wrapped_channel::ZKWrappedBuilderChannel;
