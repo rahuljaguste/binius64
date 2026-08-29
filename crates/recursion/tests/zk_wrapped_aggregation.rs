@@ -814,7 +814,7 @@ fn inner_monster_slope_census() {
 			// a fixture that never reached the collection would measure nothing.
 			match policy {
 				PublicValuePolicy::Collect => {
-					assert!(claim.as_ref().is_some_and(|c| c.collected.is_some()))
+					assert!(claim.as_ref().is_some_and(|c| c.collected.is_some()));
 				}
 				_ => assert!(claim.is_none()),
 			}

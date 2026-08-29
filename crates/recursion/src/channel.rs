@@ -469,10 +469,8 @@ impl<M: MerkleGadget> Binius64BuilderChannel<M> {
 	fn joining(shared: Rc<Shared>, label: Option<String>) -> Self {
 		// A standalone recording keeps the root path, so its names are unchanged. A section within
 		// an aggregate is namespaced by which proof — or which discharge — it is.
-		let builder = match label {
-			Some(label) => shared.builder().subcircuit(label),
-			None => shared.builder().clone(),
-		};
+		let builder = label
+			.map_or_else(|| shared.builder().clone(), |label| shared.builder().subcircuit(label));
 		let challenger = Sha256Challenger::new(&builder);
 		Self {
 			shared,
@@ -494,7 +492,13 @@ impl<M: MerkleGadget> Binius64BuilderChannel<M> {
 	/// this one decides for itself how much of the statement is public, and must bind what it
 	/// wants public itself. Calling neither publishes the whole statement, which is what an
 	/// aggregation wants.
-	pub fn statement_bound_separately(mut self) -> Self {
+	///
+	/// Crate-private on purpose: a caller taking this convention and then forgetting to bind
+	/// leaves the statement on witness wires, and a circuit whose statement is witness proves only
+	/// that *some* statement and some proof verify together — which any valid proof of anything
+	/// satisfies. The one caller is [`RecursiveCircuit`](crate::RecursiveCircuit), which binds it
+	/// in the next few lines.
+	pub(crate) const fn statement_bound_separately(mut self) -> Self {
 		self.statement_public = false;
 		self
 	}
@@ -609,8 +613,6 @@ impl<M: MerkleGadget> Binius64BuilderChannel<M> {
 			})
 			.collect()
 	}
-
-	/// Consumes the channel and compiles what it recorded.
 
 	/// Publishes a claim into the circuit's public statement: `[point.. | value]`.
 	///

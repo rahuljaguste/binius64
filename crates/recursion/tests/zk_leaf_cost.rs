@@ -315,6 +315,10 @@ fn dump_counts(label: &str, c: &Counts) {
 /// pinned by `binius_recursion::challenger`'s tests: ~400 AND per observed 64-byte block, 5 AND
 /// per observed word's byte reversal, ~700 AND per 32 sampled bytes (refill compressions), plus
 /// small per-read costs.
+// The cost formulas below are written to be read against the tables they cite, so they stay as
+// written sums rather than the nested `mul_add` calls clippy prefers. Rounding is irrelevant here:
+// these are projections printed for comparison, not values anything asserts on.
+#[allow(clippy::suboptimal_flops)]
 fn challenger_model(c: &Counts) -> String {
 	let observed_bytes =
 		16 * (c.recv_elems + c.observe_elems) + 8 * c.observe_words + 32 * c.commitments.len();
@@ -336,6 +340,10 @@ fn challenger_model(c: &Counts) -> String {
 /// - committed vector: two-lane leaf hashing plus a `380`-per-node rebuild
 ///
 /// Leaf hashing is `697` AND for one 64-byte-padded block plus ~`396` per further block.
+// The cost formulas below are written to be read against the tables they cite, so they stay as
+// written sums rather than the nested `mul_add` calls clippy prefers. Rounding is irrelevant here:
+// these are projections printed for comparison, not values anything asserts on.
+#[allow(clippy::suboptimal_flops)]
 fn merkle_model(c: &Counts) -> String {
 	let scheme = BinaryMerkleTreeScheme::<B128, Blake3HashSuite>::new();
 	let leaf_and = |elems: usize| {

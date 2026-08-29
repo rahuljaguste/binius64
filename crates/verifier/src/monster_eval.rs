@@ -109,6 +109,24 @@ impl MonsterEvalLayout {
 			+ self.r_y_len
 			+ 1
 	}
+
+	/// This layout as the shape upstream's `WiringEvalFn` reads.
+	///
+	/// The two describe the same split; ours names each operator's section, theirs indexes them.
+	pub const fn to_shape(self, inout: InoutSegment) -> WiringEvalShape {
+		WiringEvalShape::new(
+			inout,
+			[
+				self.zero_r_x_prime_len,
+				self.bitand_r_x_prime_len,
+				self.intmul_r_x_prime_len,
+				self.binmul_r_x_prime_len,
+			],
+			self.r_s_len,
+			self.r_v_len,
+			self.r_y_len,
+		)
+	}
 }
 
 /// Evaluates the constraint system's wiring multilinear at a point, natively.
@@ -222,24 +240,4 @@ where
 		&WiringEvalFn::new(constraint_system, layout.to_shape(inout)),
 		&flat,
 	))
-}
-
-impl MonsterEvalLayout {
-	/// This layout as the shape upstream's `WiringEvalFn` reads.
-	///
-	/// The two describe the same split; ours names each operator's section, theirs indexes them.
-	pub const fn to_shape(self, inout: InoutSegment) -> WiringEvalShape {
-		WiringEvalShape::new(
-			inout,
-			[
-				self.zero_r_x_prime_len,
-				self.bitand_r_x_prime_len,
-				self.intmul_r_x_prime_len,
-				self.binmul_r_x_prime_len,
-			],
-			self.r_s_len,
-			self.r_v_len,
-			self.r_y_len,
-		)
-	}
 }

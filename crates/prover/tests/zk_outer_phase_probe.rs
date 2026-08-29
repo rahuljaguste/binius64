@@ -432,18 +432,23 @@ fn phase_timeline() {
 		"the by-kind attribution must account for every mul outside the transposes"
 	);
 
-	// The pin. It moved 735 -> 765 across the upstream merge, and the breakdown says where:
+	// The pin. It moved 735 -> 765 across one upstream merge and 765 -> 766 across the next, and
+	// the breakdown says where:
 	//
-	//     recv 378 over 439 events | assert 259 over 6 | relation 127 over 1
+	//     recv 379 over 439 events | assert 259 over 6 | relation 127 over 1
 	//     recv_public_claim 1 over 1 | recv_oracle 0 | sample 0
 	//
-	// One of those thirty is this probe's own channel: `compute_public_value` used to answer from
-	// a `hint_varsize`, which costs no mul, and the port replaced it with `recv_public_claim`,
-	// which takes an inout element like the real Iron Spartan channel does. The rest is upstream's
-	// reshaped reduction, spread thin across `recv` and `assert` — which is the point of the
-	// assertion: thin and explicable, not a new block.
+	// One of the first thirty is this probe's own channel: `compute_public_value` used to answer
+	// from a `hint_varsize`, which costs no mul, and the port replaced it with
+	// `recv_public_claim`, which takes an inout element like the real Iron Spartan channel does.
+	// The rest was upstream's reshaped reduction, spread thin across `recv` and `assert`.
+	//
+	// The one added since is in `recv`, and is upstream's operand batching: a claim's operand
+	// weights are an equality tensor now rather than a lambda's powers, so the reduction folds one
+	// more received element with a multiplication. It is one constraint over 439 receives, which
+	// is what this assertion exists to say: thin and explicable, not a new block.
 	assert_eq!(
-		outside, 765,
+		outside, 766,
 		"mul constraints outside the two transposes should stay small and deliberate"
 	);
 }

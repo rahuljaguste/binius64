@@ -1079,4 +1079,3 @@ fn verify_layer_costs_one_paired_node_per_inner_node() {
 		}
 	}
 }
-

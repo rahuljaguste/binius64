@@ -65,6 +65,9 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 ///   assert e == zero_const
 ///   z  = 0*s1 + k2*s2              (zero coefficient on a secret wire -> term dropped)
 ///   assert z == zexp               (zexp inout)
+// One wire per named quantity in the diagram above, which is what makes the fixture readable;
+// bundling them into a struct would hide the correspondence this test is about.
+#[allow(clippy::too_many_arguments)]
 fn scaled_circuit<B: CircuitBuilder<Field = B128>>(
 	builder: &mut B,
 	s1: B::Wire,
