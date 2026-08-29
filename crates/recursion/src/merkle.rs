@@ -71,61 +71,68 @@
 //! Two openings can, since the queries are independent, which is what the last of those does.
 //! An odd query count leaves one opening climbing on its own.
 //!
-//! | what is measured                        | AND           | BMUL          |
-//! | --------------------------------------- | ------------- | ------------- |
-//! | a one-element leaf digest               | 376           | 0             |
-//! | a sixteen-element leaf digest           | 2263          | 0             |
-//! | two one-element leaves sharing a core   | 707 per pair  | 0             |
-//! | one inner node on its own core          | 384           | 0             |
-//! | one inner node sharing a core           | 380 per node  | 0             |
-//! | one node of a verified layer's fold     | 380 per node  | 0             |
-//! | one climbed level of a lone opening     | 384           | 8             |
-//! | one climbed level of a paired opening   | 377 per query | 8 per query   |
-//! | picking the layer entry of an opening   | 0             | 4 * (2^L - 1) |
+//! | what is measured                        | AND            | BMUL |
+//! | --------------------------------------- | -------------- | ---- |
+//! | a one-element leaf digest               | 376            | 0    |
+//! | a sixteen-element leaf digest           | 2263           | 0    |
+//! | two one-element leaves sharing a core   | 707 per pair   | 0    |
+//! | one inner node on its own core          | 384            | 0    |
+//! | one inner node sharing a core           | 380 per node   | 0    |
+//! | one node of a verified layer's fold     | 380 per node   | 0    |
+//! | one climbed level of a lone opening     | 392            | 0    |
+//! | one climbed level of a paired opening   | 385 per query  | 0    |
+//! | picking the layer entry of an opening   | 4 * (2^L - 1)  | 0    |
+//!
+//! The BMUL column is empty throughout, and that is not an accident of this module: ordering a
+//! pair and picking a layer entry are selects, and here a select lowers to a mask AND rather than
+//! a GHASH product. Nothing an opening does multiplies. The eight selects a level and the four a
+//! lookup node still cost — they are the difference between the 384 a bare node hash costs and
+//! the 392 a climbed level does — they just land in the AND column.
 //!
 //! Write `D` for the tree depth and `L` for the depth of the layer an opening climbs to.
 //! One opening of a pair therefore costs
 //!
 //! ```text
-//!     AND  = half a shared leaf digest + 377 * (D - L)
-//!     BMUL = 8 * (D - L) + 4 * (2^L - 1)
+//!     AND  = half a shared leaf digest + 385 * (D - L) + 4 * (2^L - 1)
+//!     BMUL = 0
 //! ```
 //!
 //! and the layer it lands on costs `380 * (2^L - 1)` AND once, shared by every query.
 //!
 //! ## Choosing the layer depth
 //!
-//! Raising `L` by one level changes the bill per query, out of `n_q` queries, by
+//! With one column to spend, the choice is an ordinary minimisation. Raising `L` by one level
+//! changes the bill per query, out of `n_q` queries, by
 //!
 //! ```text
-//!     AND  :  -377 + 380 * 2^L / n_q
-//!     BMUL :  +4 * 2^L - 8
+//!     -385 + 4 * 2^L + 380 * 2^L / n_q
 //! ```
 //!
-//! The two columns behave nothing alike.
-//!
-//! - The AND column breaks even at `2^L = 0.99 * n_q`, which is the native rule itself.
-//! - That native rule sets the layer depth to `ceil(log2(n_q))`.
-//! - The BMUL column gains nothing past `L = 1`, since the entry selector grows with the layer.
-//! - The climb it shortens gives back only eight selects a level, which never covers that.
-//!
-//! AND and BMUL fill separate constraint columns, so there is no one budget to minimise.
-//! At `D = 20`, `n_q = 100` and one-element leaves, charging a BMUL like an AND:
+//! — one climbed level saved, the entry lookup doubled, and a doubled share of the layer fold.
+//! That is zero at
 //!
 //! ```text
-//!     L = 6 :  5876 AND + 364 BMUL
-//!     L = 7 :  5740 AND + 612 BMUL
-//!     L = 8 :  5846 AND + 1116 BMUL
+//!     2^L = 385 / (4 + 380 / n_q)
 //! ```
 //!
-//! AND still leads BMUL several times over, so the AND column decides.
+//! At `D = 20`, `n_q = 100` and one-element leaves, that is `2^L = 49`, so the last level worth
+//! taking is the one reaching 32 and not the one reaching 64. Measured per pair, with the layer
+//! fold's share added:
 //!
-//! - On AND alone the cheapest choice is `L = 7`.
-//! - Charging BMUL at the same rate moves it to `L = 6`.
-//! - Lone climbs land in the same place, since a level costs them barely 2% more.
+//! ```text
+//!     L = 5 :  12511 + 236 = 12747
+//!     L = 6 :  11997 + 479 = 12476
+//!     L = 7 :  11739 +  965 = 12704
+//!     L = 8 :  11993 + 1938 = 13931
+//! ```
+//!
+//! - The cheapest choice is `L = 6`.
+//! - The native rule sets the layer depth to `ceil(log2(n_q))`, which is `L = 7` here.
+//! - Following it costs 1.8% more, so the two rules disagree by a rounding error rather than by
+//!   anything worth diverging over — and the channel uses the native rule, so that both sides stop
+//!   climbing at the same level.
 //! - Neither is a constant, since both track `log2(n_q)`.
 //! - A different query count means re-running the arithmetic above.
-//! - Which column is scarce depends on what the rest of the circuit put in each one.
 
 use std::array;
 

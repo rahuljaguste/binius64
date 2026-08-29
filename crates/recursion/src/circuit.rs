@@ -192,7 +192,11 @@ impl RecursiveCircuit {
 				pcs: verifier.pcs(),
 			});
 		};
-		let mut channel = compiler.create_channel(Binius64BuilderChannel::<Sha256Merkle>::new());
+		// This circuit publishes the statement itself, below, so the channel must not also put it
+		// on inout wires — see `Binius64BuilderChannel::statement_public`.
+		let mut channel = compiler.create_channel(
+			Binius64BuilderChannel::<Sha256Merkle>::new().statement_bound_separately(),
+		);
 
 		// Invariant: on this channel `observe_words` reads the length and never the values.
 		//

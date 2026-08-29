@@ -349,14 +349,18 @@ mod tests {
 		},
 		word::Word,
 	};
-	use binius_field::{Ghash128b, PackedBinaryGhash2x128b, Random, util::powers};
+	use binius_field::{Ghash128b, PackedBinaryGhash2x128b, Random};
 	use binius_math::{
-		inner_product::inner_product_buffers, multilinear::eq::eq_ind_partial_eval,
+		inner_product::inner_product_buffers,
+		multilinear::eq::{eq_ind_partial_eval, eq_ind_partial_eval_scalars},
 		test_utils::random_scalars,
 	};
 	use binius_verifier::{
 		monster_eval::{MonsterEvalLayout, evaluate_monster},
-		protocols::shift::{BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, ZERO_ARITY},
+		protocols::shift::{
+			BINMUL_ARITY, BITAND_ARITY, INTMUL_ARITY, LOG_MAX_ARITY, LOG_OPERATION_COUNT,
+			ZERO_ARITY,
+		},
 	};
 	use rand::{RngExt, SeedableRng, rngs::StdRng};
 
@@ -406,7 +410,10 @@ mod tests {
 				let key_collection = KeyCollection::build(cs, inout);
 				let layout = MonsterEvalLayout::for_constraint_system(cs, inout);
 
-				let lambdas: [F; 4] = std::array::from_fn(|_| F::random(&mut rng));
+				// The two batching runs upstream's reduction now samples, in place of the four
+				// lambdas whose powers used to weight the operand slots.
+				let operation_batch = random_scalars::<F>(&mut rng, LOG_OPERATION_COUNT);
+				let operand_batch = random_scalars::<F>(&mut rng, LOG_MAX_ARITY);
 				let r_x_primes: [Vec<F>; 4] = [
 					random_scalars(&mut rng, layout.zero_r_x_prime_len),
 					random_scalars(&mut rng, layout.bitand_r_x_prime_len),
@@ -421,13 +428,23 @@ mod tests {
 				let r_segment = F::random(&mut rng);
 
 				// The weights the shift reduction derives: the expanded constraint points, and the
-				// batching coefficients fanned into one power per operand slot.
+				// two batching axes' equality tensors folded into one scalar per operand slot.
+				//
+				// This multilinear carries no per-operation coefficient, so the operation axis's
+				// weight has to ride the operand scalars. The verifier keeps the two apart —
+				// `<operation_weights, [op.batched_eval(operand_weights)]>` — and multiplying them
+				// here is the same product, associated the other way.
 				let tensors = r_x_primes
 					.each_ref()
 					.map(|point| eq_ind_partial_eval::<F>(point));
 				let arities = [ZERO_ARITY, BITAND_ARITY, INTMUL_ARITY, BINMUL_ARITY];
+				let operation_weights = eq_ind_partial_eval_scalars(&operation_batch);
+				let operand_weights = eq_ind_partial_eval_scalars(&operand_batch);
 				let operand_scalars: [Vec<F>; 4] = std::array::from_fn(|op| {
-					powers(lambdas[op]).skip(1).take(arities[op]).collect()
+					operand_weights[..arities[op]]
+						.iter()
+						.map(|weight| operation_weights[op] * *weight)
+						.collect()
 				});
 				let operator = |op: usize| MonsterOperatorWeights {
 					r_x_prime_tensor: tensors[op].as_ref(),
@@ -465,7 +482,8 @@ mod tests {
 				// slots: the fixture carries genuine pairs, so an outer axis indexed wrongly on
 				// either side moves one of these and not the other.
 				let point = [
-					&lambdas[..],
+					&operation_batch[..],
+					&operand_batch[..],
 					&r_x_primes[0],
 					&r_x_primes[1],
 					&r_x_primes[2],

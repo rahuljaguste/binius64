@@ -12,7 +12,7 @@ use std::array;
 use binius_circuits::blake3::{CHUNK_END, CHUNK_START, IV, PARENT, ROOT, ref_compress};
 use binius_core::Word;
 use binius_field::Ghash128b as B128;
-use binius_frontend::{CircuitBuilder, CircuitStat, PopulateError, WitnessFiller};
+use binius_frontend::{CircuitBuilder, CircuitStat, PopulateError, Wire, WitnessFiller};
 use binius_hash::{
 	Blake3Compression, Blake3HashSuite, CompressionFunction, HashSuite, hash_serialize,
 };
@@ -829,6 +829,103 @@ fn verify_opening_accepts_prover_openings() {
 				run_opening(&opening, layer_depth, log_len, index as u64).unwrap_or_else(|error| {
 					panic!("opening {index} at layer {layer_depth} of 2^{log_len}: {error}")
 				});
+			}
+		}
+	}
+}
+
+/// Builds a circuit that verifies two openings in shared cores, and reports the outcome.
+///
+/// The two openings come from one tree, so they share a layer; each keeps its own claimed index,
+/// which is what a negative test points at the wrong leaf.
+fn run_opening_2x(
+	openings: [&Opening; 2],
+	layer_depth: usize,
+	tree_depth: usize,
+	claimed: [u64; 2],
+) -> Result<(), PopulateError> {
+	let builder = CircuitBuilder::new();
+	let indices: [Wire; 2] = array::from_fn(|_| builder.add_inout());
+	let values = openings.map(|opening| element_wires(&builder, opening.values.len()));
+	let branches = openings.map(|opening| digest_wires(&builder, opening.branch.len()));
+	// One layer, since both climbs land on it.
+	let layer: Vec<Digest> = (0..openings[0].layer.len())
+		.map(|_| array::from_fn(|_| builder.add_inout()))
+		.collect();
+	verify_opening_2x(
+		&builder,
+		indices,
+		[&values[0], &values[1]],
+		layer_depth,
+		tree_depth,
+		&layer,
+		[&branches[0], &branches[1]],
+	);
+
+	let circuit = builder.build();
+	let mut w = circuit.new_witness_filler();
+	for (q, &index) in claimed.iter().enumerate() {
+		w[indices[q]] = Word(index);
+		fill_elements(&mut w, &values[q], &openings[q].values);
+		fill_digests(&mut w, &branches[q], &openings[q].branch);
+	}
+	fill_digests(&mut w, &layer, &openings[0].layer);
+
+	circuit.populate_wire_witness(&mut w)?;
+	circuit
+		.constraint_system()
+		.verify(&w.into_value_vec())
+		.expect("a satisfied circuit must verify");
+	Ok(())
+}
+
+#[test]
+fn verify_opening_2x_matches_two_solo_openings() {
+	let mut rng = StdRng::seed_from_u64(21);
+
+	// Invariant: verifying two openings in shared cores accepts exactly the openings each is
+	// accepted for on its own, and a rejection names the query that earned it.
+	//
+	// The channel routes every pair of queries through this gadget, so it is the form most
+	// openings take — and it had no test of its own: the single-opening tests above pass whatever
+	// the paired assembly does, and an aggregation failing at replay is where the gap surfaced.
+	//
+	// Fixture state: three tree shapes, every layer depth, and every ordered pair of leaves — so
+	// both the equal-index case and every combination of left and right climbs are covered.
+	for (log_len, batch_size) in [(1usize, 2usize), (2, 1), (3, 2)] {
+		let data = random_values(&mut rng, batch_size << log_len);
+		for layer_depth in 0..=log_len {
+			for first in 0..(1usize << log_len) {
+				for second in 0..(1usize << log_len) {
+					let openings = [first, second]
+						.map(|index| prove_opening(&data, batch_size, log_len, layer_depth, index));
+					run_opening_2x(
+						[&openings[0], &openings[1]],
+						layer_depth,
+						log_len,
+						[first as u64, second as u64],
+					)
+					.unwrap_or_else(|error| {
+						panic!(
+							"pair ({first}, {second}) at layer {layer_depth} of 2^{log_len}: \
+							 {error}"
+						)
+					});
+
+					// A wrong index for the second query must be blamed on the second query, which
+					// is what rules out a pair that crossed its two climbs.
+					if (1 << log_len) > 1 {
+						let wrong = ((second + 1) % (1 << log_len)) as u64;
+						let error = run_opening_2x(
+							[&openings[0], &openings[1]],
+							layer_depth,
+							log_len,
+							[first as u64, wrong],
+						)
+						.expect_err("an index the path does not belong to must be rejected");
+						assert_failed_paths(&error, ".verify_opening_2x.layer_digest[1]");
+					}
+				}
 			}
 		}
 	}

@@ -504,9 +504,12 @@ where
 ///
 /// # Preconditions
 ///
-/// Both arguments must be non-zero. Either zero silently yields **zero queries**: a verifier whose
-/// query phase binds nothing, with no consistency check tying the earlier commitments to the
+/// `log_inv_rate` must be non-zero. A rate-1 code silently yields **zero queries**: a verifier
+/// whose query phase binds nothing, with no consistency check tying the earlier commitments to the
 /// terminal codeword.
+///
+/// A zero `security_bits` also yields zero queries, and that one is allowed — see the comment in
+/// the body, and `zero_security_bits_ask_for_no_queries`.
 ///
 /// `log_inv_rate = 0` is the subtle one. It makes the code rate 1, so `per_query_err` is exactly 1
 /// and `-log2(1)` is *negative* zero; the division gives `-inf` and the cast saturates to 0 rather
@@ -1049,11 +1052,15 @@ mod tests {
 		calculate_n_test_queries(96, 0);
 	}
 
-	/// Zero security bits reaches zero queries the direct way.
+	/// Zero security bits is NOT rejected, and the zero it returns is the honest answer.
+	///
+	/// A WHIR level routes its residual budget through here, and that budget saturates at zero
+	/// once the grind already covers the target — a level with nothing left for its rows to cover
+	/// asks for no queries. What must never run with no queries is a FRI *verification*, which is
+	/// guarded where the queries are drawn: see `FRIVerifier::new_batch`.
 	#[test]
-	#[should_panic(expected = "security_bits must be non-zero")]
-	fn zero_security_bits_are_rejected() {
-		calculate_n_test_queries(0, 1);
+	fn zero_security_bits_ask_for_no_queries() {
+		assert_eq!(calculate_n_test_queries(0, 1), 0);
 	}
 
 	#[test]

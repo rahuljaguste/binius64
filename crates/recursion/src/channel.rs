@@ -130,6 +130,20 @@ pub struct Binius64BuilderChannel<M: MerkleGadget = Blake3Merkle> {
 	n_public_elems: usize,
 	/// Proofs of work checked so far, so each gets a distinct name.
 	n_grinds: usize,
+	/// Whether [`WordIPVerifierChannel::observe_words`] allocates the statement on inout wires.
+	///
+	/// Two conventions exist for making the inner statement public, and they must not both run.
+	/// Upstream's [`RecursiveCircuit`](crate::RecursiveCircuit) allocates witness wires here and
+	/// calls [`Self::bind_public`] on them afterwards, which is what lets a caller expose only
+	/// part of a statement. An aggregation records many runs and publishes each run's statement
+	/// whole, so [`AggregationRecorder`] takes the shorter route and allocates the inout wire at
+	/// the point the statement is read.
+	///
+	/// Doing both doubles the public statement — the failure is loud (an outer statement twice the
+	/// expected length) but it costs wires and breaks any discharger slicing the statement by a
+	/// fixed stride. So the channel carries which convention is in force. It defaults to this
+	/// one, and [`Self::statement_bound_separately`] switches to the other.
+	statement_public: bool,
 }
 
 /// One claim for a batched discharge: the point's elements and the claimed value, as the run's
@@ -470,7 +484,19 @@ impl<M: MerkleGadget> Binius64BuilderChannel<M> {
 			n_public: 0,
 			n_public_elems: 0,
 			n_grinds: 0,
+			statement_public: true,
 		}
+	}
+
+	/// Leaves the statement on witness wires, for the caller to publish with [`Self::bind_public`].
+	///
+	/// The other of the two conventions described on [`Self::statement_public`]: a caller taking
+	/// this one decides for itself how much of the statement is public, and must bind what it
+	/// wants public itself. Calling neither publishes the whole statement, which is what an
+	/// aggregation wants.
+	pub fn statement_bound_separately(mut self) -> Self {
+		self.statement_public = false;
+		self
 	}
 
 	/// Allocates a digest as circuit inputs and absorbs its 32 bytes, as a transcript message does.
@@ -798,7 +824,13 @@ impl<M: MerkleGadget> WordIPVerifierChannel<B128> for Binius64BuilderChannel<M> 
 		// which is how the native writes one.
 		let wires = words
 			.iter()
-			.map(|_| self.shared.inout_wire("observe_words"))
+			.map(|_| {
+				if self.statement_public {
+					self.shared.inout_wire("observe_words")
+				} else {
+					self.shared.input_wire("observe_words")
+				}
+			})
 			.collect::<Vec<_>>();
 		self.challenger.observe_words(&wires);
 		wires

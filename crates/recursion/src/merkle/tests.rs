@@ -851,10 +851,14 @@ proptest! {
 ///
 /// The module docs derive the layer-depth trade-off from this number, so a change here means the
 /// trade-off needs re-deriving.
-const LEVEL_AND: usize = 384;
+///
+/// Eight of these are the pair ordering's selects, which lower to mask ANDs rather than to GHASH
+/// products — hence a climbed level costs eight more than the bare node hash below it, and the
+/// BMUL column is empty.
+const LEVEL_AND: usize = 392;
 
 /// AND constraints one climbed level costs each query, when two openings share cores.
-const PAIRED_LEVEL_AND: usize = 377;
+const PAIRED_LEVEL_AND: usize = 385;
 
 /// AND constraints one inner node costs on its own core.
 const NODE_AND: usize = 384;
@@ -900,16 +904,13 @@ fn verify_opening_follows_the_documented_cost_model() {
 		let (and, bmul) = opening_cost(20, layer_depth, 1);
 		let (deeper_and, deeper_bmul) = opening_cost(21, layer_depth, 1);
 
-		// Ordering a pair is eight selects, one per wire of each side.
-		// Picking the layer entry is four selects per lookup node, and a 2^L-wide lookup has
-		// 2^L - 1 of them, so this count is exact rather than a bound.
-		assert_eq!(
-			bmul,
-			8 * (20 - layer_depth) + 4 * ((1 << layer_depth) - 1),
-			"BMUL at layer depth {layer_depth}"
-		);
-		// A deeper tree at the same layer depth climbs one more level, hence orders one more pair.
-		assert_eq!(deeper_bmul - bmul, 8, "one more level orders one more pair");
+		// Ordering a pair is eight selects, one per wire of each side; picking the layer entry is
+		// four selects per lookup node. Both lower to mask ANDs, so an opening multiplies nowhere
+		// and this column is exactly zero rather than a bound.
+		assert_eq!(bmul, 0, "BMUL at layer depth {layer_depth}");
+		// A deeper tree at the same layer depth climbs one more level, hence orders one more pair
+		// — which the AND assertion below prices, since a select is not a multiplication here.
+		assert_eq!(deeper_bmul - bmul, 0, "one more level still multiplies nowhere");
 
 		// Per climbed level the AND cost is one node hash and nothing else, at every layer depth.
 		assert_eq!(
@@ -962,13 +963,10 @@ fn verify_opening_2x_follows_the_documented_cost_model() {
 		let (and, bmul) = opening_cost_2x(20, layer_depth, 1);
 		let (deeper_and, deeper_bmul) = opening_cost_2x(21, layer_depth, 1);
 
-		// Two queries, each ordering one pair per level and picking one layer entry.
-		assert_eq!(
-			bmul,
-			2 * (8 * (20 - layer_depth) + 4 * ((1 << layer_depth) - 1)),
-			"BMUL at layer depth {layer_depth}"
-		);
-		assert_eq!(deeper_bmul - bmul, 16, "one more level orders one more pair per query");
+		// Two queries, each ordering one pair per level and picking one layer entry — all selects,
+		// so all in the AND column.
+		assert_eq!(bmul, 0, "BMUL at layer depth {layer_depth}");
+		assert_eq!(deeper_bmul - bmul, 0, "one more level still multiplies nowhere");
 
 		// One shared node hash per level, so each query pays half of it.
 		assert_eq!(
@@ -1081,3 +1079,4 @@ fn verify_layer_costs_one_paired_node_per_inner_node() {
 		}
 	}
 }
+
